@@ -14,6 +14,9 @@
 - **[The sandbox recipe](sandbox.md)** — the opt-in Claude Code sandbox
   block `cairn-setup claude --sandbox` writes: what the operating system
   denies, what it leaves to the guards, and what the drill measured.
+- **[The audit VM launcher](audit-vm.md)** — the host side of an isolated
+  security audit: an egress proxy that passes only the model endpoint and
+  logs every request, and a launcher that takes the whole run down with it.
 - **[ADRs](adr/)** — the decisions that shaped the code, each carrying the
   condition that would retire it (`removeWhen:`).
 - **[How cairn compares](comparison.md)** — mechanism-by-mechanism against
