@@ -390,6 +390,7 @@ export function shellSegments(command, read = {}, depth = 0) {
   let data = 0;
   const segs = [];
   const subs = []; // bodies of command substitutions, split at the end
+  const ariths = new Set(); // which of them are `$((...))` bodies, by index (#556)
   const pending = []; // heredocs whose bodies start on the next line
   let words = [];
   let quotes = []; // beside `words`: what each word's quoting said (#494)
@@ -435,7 +436,7 @@ export function shellSegments(command, read = {}, depth = 0) {
     if (words.length || redirects.length) {
       const at = commandStart(words);
       segs.push({ words: words.slice(at), quotes: quotes.slice(at), reserved: words.slice(0, at), redirects, heredocs,
-        herestrings, inputs, op });
+        herestrings, inputs, op, ...(read.arith ? { arith: true } : {}) });
       if (budget && !read.guess) budget.segments++;
     }
     words = [];
@@ -448,8 +449,13 @@ export function shellSegments(command, read = {}, depth = 0) {
   const blank = read.anyWhitespace ? (c) => /\s/.test(c) : (c) => c === " " || c === "\t";
   const breaks = read.subshells ? ";&|()" : ";&|";
   // A substitution's text joins the word being read; its body is read as a command line after the line.
-  const substitute = (end, body) => {
-    if (body !== null && read.substitutions) subs.push(body);
+  // (#556: an arithmetic body is noted, so its own words read as `arith` -- a
+  // command only in a shell that fails to parse it as arithmetic)
+  const substitute = (end, body, arith = false) => {
+    if (body !== null && read.substitutions) {
+      if (arith) ariths.add(subs.length);
+      subs.push(body);
+    }
     cur = (cur ?? "") + command.slice(i, end + 1);
     i = end + 1;
   };
@@ -533,6 +539,7 @@ export function shellSegments(command, read = {}, depth = 0) {
         // word, and queue the body to be read as a command line itself
         if (read.substitutions && d === "$" && e === "(") {
           const end = closeParen(command, i + 2);
+          if (command[i + 2] === "(") ariths.add(subs.length); // "$((...))", quoted (#556)
           subs.push(command.slice(i + 2, end));
           s += command.slice(i, end + 1);
           i = end + 1;
@@ -586,7 +593,8 @@ export function shellSegments(command, read = {}, depth = 0) {
     if ((c === "$" || c === "<" || c === ">") && n === "(") {
       const end = closeParen(command, i + 2);
       const body = command.slice(i + 2, end);
-      substitute(end, c === "$" && command[i + 2] === "(" ? body.replace(/^\((.*)\)$/s, "$1") : body);
+      const arith = c === "$" && command[i + 2] === "(";
+      substitute(end, arith ? body.replace(/^\((.*)\)$/s, "$1") : body, arith);
       continue;
     }
 
@@ -714,9 +722,11 @@ export function shellSegments(command, read = {}, depth = 0) {
   // Each body is read once, as a line of its own, one level deeper. Past
   // SUBSTITUTION_DEPTH levels the rest is not read at all (#321): a deep
   // segment stands in for it, and the guards refuse the line on sight.
-  for (const body of subs) {
+  // (#556: only an arithmetic body's own words are `arith`; a substitution inside it runs, and is read plain)
+  const plain = read.arith ? { ...read, arith: false } : read;
+  for (const [k, body] of subs.entries()) {
     if (depth >= SUBSTITUTION_DEPTH) { segs.push(deepSegment()); break; }
-    for (const seg of shellSegments(body, read, depth + 1)) segs.push(seg);
+    for (const seg of shellSegments(body, ariths.has(k) ? { ...plain, arith: true } : plain, depth + 1)) segs.push(seg);
   }
   return segs;
 }

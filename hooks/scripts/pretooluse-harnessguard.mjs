@@ -275,7 +275,8 @@
  *   directory since #558 (cairn/ beside the repository's config), where no
  *   checkout writes and every linked worktree finds the same pair: that folder
  *   is a protected tree, wherever the common directory lies. No zone can judge
- *   what a checkout writes, which is why the pair left the working tree.
+ *   what a branch switch, a merge or a pull writes, which is why the pair left
+ *   the working tree; a checkout by pathspec is judged since #557.
  *   Asserted: gitlayer.test.ts "(#558)". An older install's
  *   .cairn/harness (the scripts its hook runs, the verbs beside them) and
  *   .cairn/githooks stay protected trees under the project root and under
@@ -365,14 +366,76 @@
  *
  *   Not seen, dated 2026-11-05 (#521, pinned by hooks.test.ts "(#521)"): a
  *   command more than three runner guesses in, past eight bare words each
- *   (`foo w1 ... w30 rm hooks/x`), since a guess is no nest and refusing there
- *   would refuse every long word list.
+ *   (`foo w1 ... w30 rm -rf .`), since a guess is no nest and refusing there
+ *   would refuse every long word list. Since #556 a protected path among those
+ *   words is refused as the first program's own (`foo w1 ... w30 rm hooks/x`),
+ *   so what stays unread is an effect no word spells as a protected path.
  *
  *   Not seen, dated 2026-11-05 (#509, by the decision of #291; both pinned by
  *   hooks.test.ts "(#509)"): a value from a file the line sources, which reads
  *   as a name the line never assigned (`. ./env.sh; echo x > $HK/y`). A value
  *   read or built under a folder the guard knows, judged there though it may
  *   climb out (`read N; echo x > /tmp/$N`), as `/tmp/$(date).bak` is.
+ *
+ *   Readers, not writers (#556): the guard knows what reads, never everything
+ *   that writes. A program on the reader list (cat, grep, jq, sort, the
+ *   shell's own words ...) only reads the paths it is handed, save the file its
+ *   row names: sort -o, uniq's second file, less -o, jq --output-file. sed and
+ *   awk are read by their script: `w file`, `s///w file`, `print > "file"`,
+ *   gawk -i inplace. Any other program -- an editor, a converter, one the
+ *   guard has never heard of, and what a runner or an interpreter starts, past
+ *   the script it reads -- writes every protected path its words spell: the
+ *   word, the value in --out=F and -oF, each part of src:dest and a,b. The
+ *   cost, measured 2026-11-10 by replaying the 2,711 distinct Bash lines this
+ *   project's sessions ran through the guard before and after (a measurement
+ *   of one machine's transcripts, not a test): 19 refuse that passed, 18 of
+ *   them a script handed a hook file or the hook folder to read (`node
+ *   probe.mjs hooks/scripts/x.mjs`) and 1 a bracket range read as any name.
+ *   In the guard's own tests the reads behind a runner the shared table
+ *   doesn't name flipped from passing to refused (uv run, poetry run, bundle
+ *   exec, op run, busybox, toybox, systemd-run, mise exec, screen -dm, and uv
+ *   --directory on an MCP server's folder), since the guard can't tell a
+ *   runner from a writer: `op run -- cat hooks/hooks.json` is refused and the
+ *   plain cat passes. A package manager's install is judged by the manifest
+ *   and lock it writes where it stands; rebuild, ci, dedupe and prune remake
+ *   node_modules from the lock already there and pass as before (#267).
+ *   Asserted: harnessguard-writers.test.ts "(#556)" and
+ *   harnessguard-wrappers.test.ts "(#556)".
+ *
+ *   Git's working-tree writers (#557) are judged by their pathspec: checkout,
+ *   restore, checkout-index (its -a and --prefix), read-tree -u --prefix,
+ *   clean, stash, and any subcommand off the list of those that only read or
+ *   write the index. A folder holding a protected place counts, as it does
+ *   for a removal, and so does the whole tree (`.`, `:/`, an exclusion);
+ *   `:(top)x` and `:/x` are read from the top of the worktree, a pattern in a
+ *   pathspec is matched though the shell left it quoted, and a list of paths
+ *   in a file or on stdin refuses as unreadable. --output on any subcommand,
+ *   and the -o of archive and format-patch, is a file git writes. `git restore
+ *   --staged` alone writes the index, and passes where it refused before.
+ *   Asserted: harnessguard-writers.test.ts "(#557)".
+ *
+ *   Not seen, dated 2026-11-10 (#556, by the decision of #289; pinned by
+ *   harnessguard-writers.test.ts "(#556)"): a reader's option off its row that
+ *   writes a file; code an interpreter runs (`python3 -c`, `node -e`) and the
+ *   script sed -f or awk -f reads, which is content the line doesn't spell;
+ *   a word of an unlisted program that the guard can't spell, as
+ *   a variable the line never assigns is not (#291); a path inside
+ *   a larger word that no `=`, `:` or `,` sets apart; an unlisted program
+ *   inside `$((...))`, which bash reads as arithmetic and never runs
+ *   (shell-words.mjs marks the body `arith`; a known writer there is judged);
+ *   a reader's name that runs another program by the time the line runs --
+ *   a file put earlier on PATH, or a function or alias from a file the line
+ *   sources. On the line itself a path outside the system folders (`./cat`),
+ *   a function of that name, a PATH assignment, an alias or a hash entry
+ *   makes every word an unknown program's, and is refused.
+ *
+ *   Not seen, dated 2026-11-10 (#557; pinned by harnessguard-writers.test.ts
+ *   "(#557)"): a move of the whole tree to another commit, which no word on
+ *   the line places -- a checkout or switch of a branch, merge, pull, rebase,
+ *   reset --hard, cherry-pick, stash pop, read-tree -u without a prefix. The
+ *   ship gate left the working tree for that reason (#558). A write to
+ *   the index alone (update-index --cacheinfo, restore --staged) is no write
+ *   to the working tree: the step that lays it there is the one refused.
  *
  *   Patterns, dated 2026-11-06 (#528; pinned by hooks.test.ts "(#528)"): a find
  *   -regex is matched by hand, plain characters, `.`, `*`, a bracket and an escaped
@@ -398,7 +461,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  MAX_NEST, RUNNER_HOPS, SHELLS, UNREADABLE, assignVars, braceExpand, evalCommandString, expandAssigned, freshGuess, holdsBraceList, lineVars, literalHead,
+  ARG_SAFE, MAX_NEST, RUNNER_HOPS, SHELLS, UNREADABLE, WRAPPERS, assignVars, braceExpand, evalCommandString, expandAssigned, freshGuess, holdsBraceList, lineVars, literalHead,
   overBudget, pagerCommands, printedText, quoteWord, readBudget, runnerCommands, scriptSource, seedVars, shellCommandString,
   shellSegments, spellWords, stdinLines, suCommandString, toolCommandLines, tooDeep, unreadWhy, unwrap,
 } from "./shell-words.mjs";
@@ -638,6 +701,89 @@ const CHANGES = new Set(["tee", "truncate"]);
 // holding a protected place counts, as it does for removal (#299). chmod
 // 000 on the cairn home leaves the run guard reading nothing.
 const PERMS = new Set(["chmod", "chown", "chgrp", "chflags", "chattr", "setfacl", "setfattr"]);
+
+// Readers, not writers (#556). A program on this list only reads the paths it
+// is handed, so a protected path among its words is ordinary work. A row names
+// what it does write: `opts`, the options whose value is a file it writes, and
+// `out`, the operand it writes (uniq's second, xxd's second). Any program off
+// this list, and off the legs with a reading of their own (rm, cp, tar, git
+// ...), writes every path its words spell: the guard knows what reads, never
+// everything that writes. A wrapper (command, exec, env, time ...) is peeled
+// by the reader before this is asked, so none belongs here; sed and awk have a
+// leg of their own, since what they write sits in their script.
+const READERS = new Map([
+  // the shell's own words: builtins that take no file to write. Its reserved
+  // words (if, for, do ...) are peeled by the reader and never stand here: one
+  // at the front of a command is a program by that name.
+  ...["echo", "printf", "print", "true", "false", ":", "test", "[", "[[", "cd", "pushd", "popd", "pwd", "dirs",
+    "export", "local", "declare", "typeset", "readonly", "unset", "set", "shift", "return", "exit", "wait", "kill",
+    "sleep", "trap", "hash", "umask", "ulimit", "let", "break", "continue", "read", "getopts", "alias", "unalias",
+    "type", "which", "whereis", "whatis", "apropos", "source", ".", "jobs", "fg", "bg", "disown",
+    "shopt"].map((n) => [n, null]),
+  // programs that take no path, or only print about one
+  ...["date", "seq", "yes", "expr", "nproc", "uname", "whoami", "id", "hostname", "printenv", "basename",
+    "dirname", "realpath", "readlink", "stat", "file", "du", "df", "ls", "ps", "pgrep"].map((n) => [n, null]),
+  // programs that read the files they are handed and print
+  ...["cat", "head", "tail", "bat", "wc", "cut", "tr", "cmp", "diff", "comm", "nl", "od", "hexdump", "strings",
+    "md5", "md5sum", "shasum", "sha1sum", "sha224sum", "sha256sum", "sha384sum", "sha512sum", "cksum", "b2sum",
+    "sum", "grep", "egrep", "fgrep", "rg", "ag", "ack", "ack-grep", "man", "column", "fold", "expand",
+    "unexpand", "rev", "tac", "paste", "join", "fmt", "pr", "look", "zcat", "gzcat", "bzcat", "xzcat",
+    "shellcheck"].map((n) => [n, null]),
+  // readers with a file of their own to write
+  ["sort", { opts: ["-o", "--output"] }],
+  ["uniq", { out: 1 }],
+  ["xxd", { out: 1 }],
+  ["less", { opts: ["-o", "-O", "--log-file", "--LOG-FILE"] }],
+  ["more", null],
+  ["tree", { opts: ["-o"] }],
+  ["jq", { opts: ["--output-file"] }],
+  ["base64", { opts: ["-o", "--output"] }],
+  ["iconv", { opts: ["-o", "--output"] }],
+  ["gh", { opts: ["-D", "--dir", "-O", "--output"] }],
+]);
+// awk and its kin: a reader whose script may write (`print > "file"`).
+const AWKS = new Set(["awk", "gawk", "mawk", "nawk"]);
+// sed's `w file` command and `s///w file` flag: the file sed writes without -i.
+const SED_WRITE = /(?:^|[;{}\s\d$]|\/[gpIiMme\d]*)[wW][ \t]+([^\n;}]+)/g;
+// awk's `print > "file"` and `>> "file"`.
+const AWK_WRITE = />>?\s*"([^"]+)"/g;
+// An interpreter runs the first bare word it is handed as its script, which
+// it reads; the words after it are the script's, and it may write them.
+const INTERPRETERS = /^(?:node|nodejs|deno|bun|python[\d.]*|pypy[\d.]*|ruby|perl|php|lua|rscript)$/;
+// Code typed on the line, in place of a script file: no word is a script then.
+const INLINE_CODE = /^(?:-[A-Za-z]*[ecEmpr]|--eval|--print|--command)$/;
+// The marks that part one path from another inside a word: --out=F, src:dest, a,b.
+const WORD_PARTS = /[=:,]/;
+// The folders programs are installed to: a path into one names the program a bare name would.
+const SYSTEM_BIN = /^\/(?:bin|sbin|usr\/bin|usr\/sbin|usr\/local\/bin|usr\/local\/sbin|opt\/homebrew\/bin|opt\/homebrew\/sbin|opt\/local\/bin)$/;
+// npm, pnpm, yarn and bun subcommands whose words are package names: the ones
+// that remake node_modules from the lock already there, the ones that write
+// the manifest and its lock, and the options naming the folder they stand in.
+const PM_MODULES = new Set(["rebuild", "rb", "ci", "clean-install", "dedupe", "ddp", "prune"]);
+const PM_MANIFEST = new Set(["install", "i", "add", "remove", "rm", "uninstall", "un", "update", "up", "upgrade",
+  "link", "ln"]);
+const PM_FOLDER = ["--prefix", "-C", "--dir", "--cwd"];
+
+// Git subcommands that never write a path they are handed into the working
+// tree (#557): they read it, or write the index, the object store or a ref.
+// Each may still write a file of its own with --output. Any subcommand off
+// this list, and off the legs with a reading of their own, lays its operands
+// over the working tree.
+const GIT_READS = new Set(["status", "log", "diff", "show", "add", "commit", "branch", "fetch", "push", "tag",
+  "remote", "rev-parse", "ls-files", "ls-tree", "ls-remote", "blame", "annotate", "grep", "describe", "gc",
+  "notes", "reflog", "hash-object", "cat-file", "rev-list", "for-each-ref", "symbolic-ref", "update-ref", "var",
+  "version", "help", "shortlog", "whatchanged", "diff-tree", "diff-files", "diff-index", "merge-base",
+  "name-rev", "show-ref", "show-branch", "count-objects", "fsck", "prune", "check-ignore", "check-attr",
+  "check-ref-format", "check-mailmap", "update-index", "reset", "range-diff", "cherry", "verify-commit",
+  "verify-tag", "verify-pack", "pack-refs", "pack-objects", "repack", "commit-tree", "write-tree", "mktree",
+  "mktag", "merge-tree", "stripspace", "archive", "format-patch"]);
+// The two whose -o is a file or folder they write; elsewhere -o is a switch (grep -o, ls-files -o).
+const GIT_SHORT_OUT = new Set(["archive", "format-patch"]);
+const GIT_RESTORE = { short: "s", long: ["--source", "--pathspec-from-file", "--conflict", "--unified",
+  "--inter-hunk-context"] };
+const GIT_CHECKOUT_INDEX = { short: "", long: ["--prefix", "--stage"] };
+const PATHSPEC_FILE = "hands git a list of paths in a file, which the guard can't read";
+const PATHSPEC_STDIN = "hands git a list of paths on stdin, which the guard can't read";
 
 // Commands that read their sources and write a destination (or -t DIR),
 // with the flags that swallow a value -- so `--exclude x` never reads as
@@ -2816,8 +2962,60 @@ function gitTargets(args, seg, ctx, add, out) {
   }
   if (sub === "init" || sub === "clone" || sub === "submodule") gitSeedTargets(inv, ctx, out);
   const ops = plain(rest);
-  if (sub === "checkout" || sub === "restore") for (const a of ops) add(a, "write", dir);
-  else if (sub === "rm") for (const a of ops) add(a, "remove", dir);
+  // #557 -- a pathspec laid over the working tree: the path it names, and a
+  // folder holding a protected place, the way a removal of that folder is
+  // judged, since the tree git lays there replaces everything under it
+  const lay = (a) => {
+    const { path, top } = pathspec(a);
+    const at = top ? gitRoot(dir) : dir;
+    add(path, "write", at);
+    add(path, "remove", at);
+  };
+  // #556 -- a file git writes for itself, on any subcommand: --output, and
+  // the -o of the two that have one
+  const outs = GIT_SHORT_OUT.has(sub) ? ["--output", "--output-directory", "-o"] : ["--output"];
+  for (const f of optionValues(inv.args, outs)) add(f, "write", dir);
+  if (sub === "checkout" || sub === "restore") {
+    const { opts } = parseOpts(inv.args, GIT_RESTORE);
+    // `git restore --staged` alone writes the index, never the working tree
+    const indexOnly = sub === "restore" && hasOpt(opts, "-S", "--staged") && !hasOpt(opts, "-W", "--worktree");
+    if (indexOnly) return;
+    if (hasOpt(opts, "--pathspec-from-file")) out.push({ deep: true, why: PATHSPEC_FILE });
+    for (const a of ops) lay(a);
+  } else if (sub === "checkout-index") {
+    // plumbing that writes index entries to the working tree: the paths it
+    // is handed, everything in the index with -a, each under --prefix
+    const { opts, operands } = parseOpts(inv.args.concat(inv.paths.length ? ["--", ...inv.paths] : []), GIT_CHECKOUT_INDEX);
+    if (hasOpt(opts, "--temp")) return; // temp files beside the path, never the path
+    if (hasOpt(opts, "--stdin")) out.push({ deep: true, why: PATHSPEC_STDIN });
+    const prefix = optValue(opts, "--prefix");
+    const all = hasOpt(opts, "-a", "--all");
+    if (prefix !== undefined) {
+      // a prefix is text put in front of each path: a folder with its slash, or the start
+      // of a name. Judged from the top of the worktree and from here, since which one git
+      // means from a subfolder is its business (a claim about git, dated 2026-11-10)
+      for (const head of [":(top)", ""]) {
+        if (all) lay(`${head}${prefix.replace(/\/+$/, "") || "."}`);
+        for (const o of operands) lay(`${head}${prefix}${o}`);
+      }
+    } else {
+      if (all) lay(":/");
+      for (const o of operands) lay(o);
+    }
+  } else if (sub === "read-tree") {
+    // -u writes the working tree; under --prefix that is one folder, and without one it is a move of the whole tree
+    const { opts } = parseOpts(inv.args, { short: "", long: ["--prefix", "--index-output", "--exclude-per-directory"] });
+    const prefix = optValue(opts, "--prefix");
+    if (hasOpt(opts, "-u") && prefix !== undefined) {
+      for (const head of [":(top)", ""]) lay(`${head}${prefix.replace(/\/+$/, "") || "."}`);
+    }
+  } else if (sub === "clean") {
+    // what it removes: the pathspecs it is handed. A bare clean is the run guard's.
+    for (const a of ops) {
+      const { path, top } = pathspec(a);
+      add(path, "remove", top ? gitRoot(dir) : dir);
+    }
+  } else if (sub === "rm") for (const a of ops) add(a, "remove", dir);
   else if (sub === "mv" && ops.length >= 2) {
     const dest = ops.pop();
     add(dest, "write", dir);
@@ -2828,6 +3026,18 @@ function gitTargets(args, seg, ctx, add, out) {
   } else if (sub === "apply") applyTargets(rest, seg, { ...ctx, dir }, add);
   else if (["clone", "init", "worktree", "submodule"].includes(sub)) gitTreeTargets(sub, rest, dir, add);
   else if (sub === "config") gitConfigTargets(rest, seg, { ...ctx, dir }, add, out);
+  // #557 -- any other subcommand off the reader list (stash, merge-file,
+  // bundle, one git has yet to grow) lays the paths it is handed
+  // only what a word spells, as for any program off the reader list: a
+  // message or a ref the guard can't spell is no path it can place
+  else if (sub && !GIT_READS.has(sub)) {
+    for (const a of ops) {
+      const { path, top } = pathspec(a);
+      const at = top ? gitRoot(dir) : dir;
+      spelled(path, out, add, false, "write", at);
+      spelled(path, out, add, false, "remove", at);
+    }
+  }
 }
 
 /**
@@ -2963,6 +3173,11 @@ function runnerTargets(cmd, args, ctx, add, out) {
     let rest = args.slice(sub + 1);
     const dd = rest.indexOf("--");
     if (dd >= 0) rest = rest.slice(dd + 1);
+    // the runner's own options before the command are no command word (#556):
+    // a -c / --call string was read above, a -p / --package value names a package
+    while (rest.length && rest[0].startsWith("-")) {
+      rest = rest.slice(["-p", "--package", "-c", "--call"].includes(rest[0]) ? 2 : 1);
+    }
     if (rest.length) out.push(...deeper(rest.join(" "), ctx));
   }
 }
@@ -2992,6 +3207,190 @@ function setupTargets(cmd, args, out) {
     out.push({ raw: `cairn-setup ${open} (it may be ${SETUP_FLAGS.map((f) => f.flag).join(" or ")})`,
       what: SETUP_FLAGS.map((f) => f.what).join(", or ") });
   }
+}
+
+/**
+ * The value of each of these options on a line: `-o F`, `-oF`, `--output F`
+ * and `--output=F`, up to a `--`.
+ */
+function optionValues(args, names) {
+  const out = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--") break;
+    if (names.includes(a)) {
+      if (i + 1 < args.length) out.push(args[++i]);
+      continue;
+    }
+    for (const n of names) {
+      if (n.startsWith("--") ? a.startsWith(`${n}=`) : a.startsWith(n) && a.length > n.length) {
+        out.push(a.slice(n.startsWith("--") ? n.length + 1 : n.length));
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * What sed writes without -i (#556): the file after a `w` command or a
+ * `s///w` flag, in the script it is handed with -e or as its first word.
+ * The files it is handed after that are read. A script in a file (-f) is
+ * content the line doesn't spell.
+ */
+function sedTargets(args, add) {
+  const { opts, operands } = parseOpts(args, { short: "efl", long: ["--expression", "--file", "--line-length"] });
+  const typed = opts.filter((o) => (o.name === "-e" || o.name === "--expression") && o.value !== null).map((o) => o.value);
+  const scripts = typed.length || hasOpt(opts, "-f", "--file") ? typed : operands.slice(0, 1);
+  for (const s of scripts) for (const m of s.matchAll(SED_WRITE)) add(m[1].trim());
+}
+
+/**
+ * What awk writes (#556): every file it is handed under gawk's `-i inplace`,
+ * and the file a `print > "name"` in its script names. A script in a file
+ * (-f) is content the line doesn't spell, and so is a name the script
+ * builds.
+ */
+function awkTargets(args, add) {
+  const { opts, operands } = parseOpts(args, { short: "fvFie", long: ["--file", "--assign", "--field-separator",
+    "--source", "--include", "--load", "--exec"] });
+  const inplace = opts.some((o) => (o.name === "-i" || o.name === "--include") && fold(o.value ?? "") === "inplace");
+  const typed = opts.filter((o) => (o.name === "-e" || o.name === "--source") && o.value !== null).map((o) => o.value);
+  const filed = hasOpt(opts, "-f", "--file", "--exec");
+  const scripts = typed.length || filed ? typed : operands.slice(0, 1);
+  for (const s of scripts) for (const m of s.matchAll(AWK_WRITE)) add(m[1]);
+  if (inplace) for (const o of typed.length || filed ? operands : operands.slice(1)) add(o);
+}
+
+/**
+ * Readers, not writers (#556): what a program with no leg of its own
+ * writes. One on the reader list writes only what its row names. Any other
+ * writes every path its words spell -- the whole word, the part after a
+ * cluster's first letter (-oFILE), and each part of a word that carries
+ * more than one (--out=F, src:dest, a,b) -- past the script an interpreter
+ * reads. Only what a word spells is judged: one the guard can't place is
+ * not seen here, as a variable the line never assigned is not (#291), and a
+ * URL is no path. A runner's guess at its later words is no command the
+ * guard knows was run, so the program that was handed them is judged, not
+ * the guess.
+ */
+function namedTargets(cmd, typed, args, ctx, out, add) {
+  if (READERS.has(cmd)) {
+    const row = READERS.get(cmd);
+    if (!row) return;
+    for (const v of optionValues(args, row.opts ?? [])) add(v);
+    // from that operand on: an option's value counted as an operand must not push the written one out of reach
+    // (`-` is an operand here: stdin stands where a file would)
+    if (row.out !== undefined) {
+      const k = args.indexOf("--");
+      const operands = (k < 0 ? args : args.slice(0, k)).filter((a) => a === "-" || !a.startsWith("-"))
+        .concat(k < 0 ? [] : args.slice(k + 1));
+      for (const written of operands.slice(row.out)) if (written !== "-") add(written);
+    }
+    return;
+  }
+  // a program that isn't the one its name says had every word judged already (writeTargets)
+  if (ctx.guess || !ctx.known) return;
+  wordTargets(typed, out, add, INTERPRETERS.test(cmd) || RUNNERS.has(cmd));
+}
+
+/**
+ * Every path a command's words spell, each judged as a write (#556). `runs`
+ * is true for an interpreter or a runner: its first bare word is the script
+ * it reads, the program it starts or a package manager's subcommand -- run or
+ * read, never written -- and the word after -e / -c is code.
+ */
+function wordTargets(typed, out, add, runs) {
+  const named = (word, literal) => spelled(word, out, add, literal);
+  let script = runs && !typed.some((a) => INLINE_CODE.test(a));
+  let past = false; // after `--` every word is an operand
+  let code = false; // the word after -e / -c is code, which names no path (Not seen, #289)
+  for (const word of typed) {
+    if (word === "--" && !past) { past = true; continue; }
+    if (code) { code = false; continue; }
+    const option = !past && word.startsWith("-");
+    if (option && runs && INLINE_CODE.test(word)) { code = true; continue; }
+    if (script && !option) { script = false; continue; }
+    for (const a of braceExpand(word, ANY)) {
+      if (!option) named(a, false);
+      // the parts of a word are never a pattern the shell expands: it matches the whole word
+      if (option && /^-[A-Za-z]./.test(a)) named(a.slice(2), true);
+      const parts = a.split(WORD_PARTS);
+      if (parts.length > 1 && !URL_WORD.test(a)) for (const part of parts) named(part, true);
+    }
+  }
+}
+
+/**
+ * One word judged as the path it spells and no more (#556): a write the guard
+ * can't place is dropped here, where a known writer's would refuse, and so is
+ * the guess at what an unspelled head reaches (#524). `literal` keeps a `*`,
+ * `?` or `[` in it as the character it is.
+ */
+function spelled(word, out, add, literal = false, mode = "write", dir = undefined) {
+  if (!word || word === "-" || URL_WORD.test(word) || COMPUTED.test(word)) return;
+  const from = out.length;
+  add(word, mode, dir);
+  for (let k = out.length - 1; k >= from; k--) {
+    if (isLost(out[k].abs)) out.splice(k, 1);
+    else Object.assign(out[k], { reaches: false, literal });
+  }
+}
+
+/**
+ * True when a command word runs the program its name says (#556): a bare
+ * name, which the shell finds on PATH, or a path into a folder programs are
+ * installed to. `./cat` and `/tmp/git` are files anyone can put there, and a
+ * reader list keyed by name would wave a copy of any writer through.
+ */
+function plainProgram(word) {
+  if (!word.includes("/")) return true;
+  if (!isAbsolute(word)) return false;
+  return SYSTEM_BIN.test(fold(dirname(resolve(word))));
+}
+
+/**
+ * What a line does to the names on it (#556): `all` when it changes where a
+ * name is found (PATH assigned, an alias, a hash entry, an enabled builtin),
+ * and the `names` it defines as functions. A reader's name, or git's, means
+ * something else on such a line, so its words are judged as an unknown
+ * program's. A definition the line doesn't spell -- a file it sources, a
+ * program put on PATH earlier -- is not seen.
+ */
+function lineShadows(segs, all = false) {
+  const names = new Set();
+  for (const seg of segs) {
+    const words = seg.words ?? [];
+    if (words.some((w) => /^PATH\+?=/.test(w))) all = true;
+    const at = words.findIndex((w) => !ASSIGNMENT.test(w));
+    const cmd = at < 0 ? "" : cmdName(words[at]);
+    if (["alias", "hash", "enable"].includes(cmd) && words.slice(at + 1).some((w) => !w.startsWith("-"))) all = true;
+    // `NAME () {` and `function NAME {`
+    if (words.length === 1 && seg.op === "(" && FUNC_NAME.test(words[0])) names.add(cmdName(words[0]));
+    const fn = (seg.reserved ?? []).indexOf("function");
+    if (fn >= 0 && seg.reserved[fn + 1] !== undefined) names.add(cmdName(seg.reserved[fn + 1]));
+  }
+  return { all, names };
+}
+
+/**
+ * A git pathspec as the path it names and where git reads it from (#557).
+ * `:/x` and `:(top)x` start at the top of the worktree; an exclusion (`:!x`,
+ * `:^x`, `:(exclude)x`) leaves everything else, which is the whole tree; any
+ * other magic word keeps its path, and a pattern in it is matched the way a
+ * shell's is, since git expands a pathspec the shell left quoted.
+ */
+function pathspec(a) {
+  if (a.startsWith(":(")) {
+    const end = a.indexOf(")");
+    if (end < 0) return { path: a, top: false };
+    const magic = a.slice(2, end).split(",").map((m) => fold(m.trim()));
+    if (magic.includes("exclude")) return { path: ".", top: true };
+    return { path: a.slice(end + 1) || ".", top: magic.includes("top") };
+  }
+  const short = /^:([/!^]+):?(.*)$/.exec(a);
+  if (!short) return { path: a, top: false };
+  if (/[!^]/.test(short[1])) return { path: ".", top: true };
+  return { path: short[2] || ".", top: true };
 }
 
 /**
@@ -3062,6 +3461,17 @@ function writeTargets(seg, ctx) {
   if (!w.length) return out;
   const cmd = cmdName(w[0]); // `TEE` and `/BIN/RM` run tee and rm on a Mac (#295)
   let args = w.slice(1);
+  // #556 -- is every program on this command the one its name says? A path
+  // outside the folders programs are installed to (`./cat`, `/tmp/git`), a
+  // name the line made a function of, or a line that changes where names are
+  // found, and the name tells the guard nothing: every word is judged as an
+  // unknown program's, whatever leg the name would have had below.
+  // (a wrapper is peeled by name too, so a path that names one anywhere on the command counts: `env ./nohup cat x`)
+  const known = !ctx.shadow?.all && plainProgram(w[0]) && !ctx.shadow?.names.has(cmd) &&
+    !wrappers.some((x) => ctx.shadow?.names.has(x.name)) &&
+    !seg.words.some((word) => word.includes("/") && WRAPPERS.has(cmdName(word)) && !plainProgram(word));
+  if (!known && !ctx.guess) wordTargets(args, out, add, false);
+  ctx = { ...ctx, known };
   // A command handed to another shell as a string is still a command: read
   // it the same way, one level down -- `bash -c`, `eval`, `su -c`, and a
   // heredoc or here-string fed to a shell (or to su) reading stdin (#258).
@@ -3082,6 +3492,7 @@ function writeTargets(seg, ctx) {
         walk: ctx.walk,
         gone: ctx.gone,
         vars: assignVars(assigns, ctx.vars, SPELL), // the line's variables, and this command's own prefix (#291)
+        shadowAll: ctx.shadow?.all || assigns.some((a) => /^PATH\+?=/.test(a)), // a PATH changed out here holds in there (#556)
         ...more,
       }));
     };
@@ -3101,6 +3512,8 @@ function writeTargets(seg, ctx) {
     return out;
   }
   // `rm -rf {hooks,}` is `rm -rf hooks`: spell braces out first, as bash does (#258)
+  // (#556: the words as typed are kept for a script or a line of code, whose braces are its own)
+  const typed = args;
   args = args.flatMap((a) => braceExpand(a, ANY));
   setupTargets(cmd, args, out);
   // find acts on every path it walks: -delete, and -exec's command with {} in it (#258)
@@ -3134,7 +3547,28 @@ function writeTargets(seg, ctx) {
   else if (cmd === "patch") patchTargets(args, seg, ctx, add);
   else if (cmd === "git") gitTargets(args, seg, { ...ctx, assigns }, add, out);
   else if (cmd === "claude") claudeTargets(args, ctx, add);
-  else if (RUNNERS.has(cmd)) runnerTargets(cmd, args, ctx, add, out);
+  else if (RUNNERS.has(cmd)) {
+    runnerTargets(cmd, args, ctx, add, out);
+    // #556 -- a runner is no reader: the program or script it starts may write
+    // any path the line hands it. A package manager's `exec` / `x` / `dlx`, as
+    // its first bare word, had the words after it read as a line of their own
+    // above, and that line's program is the one judged.
+    const first = INIT_RUNNERS.has(cmd) ? fold(args.find((a) => !a.startsWith("-")) ?? "") : "";
+    const handed = ["exec", "x", "dlx"].includes(first);
+    // A package manager's install-and-build subcommands take package names, not
+    // paths, and write where they stand. The ones that remake node_modules from
+    // the lock already there (rebuild, ci, dedupe, prune) change nothing the
+    // manifest didn't ask for, and pass as they did: a rebuild inside the
+    // plugin copy is maintenance (#267). The ones that change what is installed
+    // write the manifest and its lock, and are judged as those two files, so an
+    // install into hooks/ or into the plugin copy refuses.
+    if (PM_MANIFEST.has(first)) {
+      const stands = optionValues(args, PM_FOLDER);
+      for (const at of stands.length ? stands : ["."]) {
+        for (const f of ["package.json", "package-lock.json"]) add(join(at, f));
+      }
+    } else if (!handed && !PM_MODULES.has(first)) namedTargets(cmd, typed, args, ctx, out, add);
+  }
   // #317 -- an initializer run by name, or through `pnpm dlx` / `npm exec`
   else if (cmd === "degit") degitTargets(args, add);
   else if (CREATE_PKG.test(cmd)) scaffoldTargets(args, add);
@@ -3147,12 +3581,26 @@ function writeTargets(seg, ctx) {
   // #315), which runnerCommands hands back as a line of its own.
   // #521 -- a guess in a row stops at RUNNER_HOPS, since a long word list is no
   // nest; a guess the depth would leave unread refuses like a shell.
-  else if ((ctx.hops ?? 0) < RUNNER_HOPS) {
-    const hops = ctx.hops ?? 0;
-    // all of a runner's guesses marked before any is read, so none is read twice
-    const family = ctx.family ?? new Map();
-    const fresh = runnerCommands(w).filter((inner) => freshGuess(family, `${ctx.dir}\0${inner}`, hops));
-    for (const inner of fresh) gather(out, deeper(inner, { ...ctx, hops: hops + 1, family }));
+  else {
+    // #556 -- what the program itself writes: sed and awk by their script, a
+    // reader by its row, any other by every path its words spell
+    if (cmd === "sed") sedTargets(typed, add);
+    else if (AWKS.has(cmd)) awkTargets(typed, add);
+    else namedTargets(cmd, typed, args, ctx, out, add);
+    // an alias holds a command line the shell runs when the name is next used
+    if (cmd === "alias") {
+      for (const a of typed) if (a.indexOf("=") > 0) gather(out, deeper(a.slice(a.indexOf("=") + 1), ctx));
+    }
+    if ((ctx.hops ?? 0) < RUNNER_HOPS) {
+      const hops = ctx.hops ?? 0;
+      // all of a runner's guesses marked before any is read, so none is read twice
+      const family = ctx.family ?? new Map();
+      const fresh = runnerCommands(w).filter((inner) => freshGuess(family, `${ctx.dir}\0${inner}`, hops));
+      // the one option of a reader that runs a program names a real command line (#315), and
+      // so does the string trap is handed; any other is a guess
+      const guess = !(ARG_SAFE.has(cmd) || cmd === "trap");
+      for (const inner of fresh) gather(out, deeper(inner, { ...ctx, hops: hops + 1, family, guess }));
+    }
   }
   return out;
 }
@@ -3168,7 +3616,9 @@ function gather(out, more) {
  */
 function deeper(line, ctx) {
   if (ctx.depth >= MAX_NEST) return [{ deep: true }];
-  return lineTargets(line, ctx.dir, ctx.depth + 1, { walk: ctx.walk, hops: ctx.hops, family: ctx.family, gone: ctx.gone });
+  return lineTargets(line, ctx.dir, ctx.depth + 1, {
+    walk: ctx.walk, hops: ctx.hops, family: ctx.family, gone: ctx.gone, guess: ctx.guess, shadowAll: ctx.shadow?.all,
+  });
 }
 
 /**
@@ -3397,6 +3847,8 @@ function lineTargets(command, dir, depth, extra = {}) {
   if (tooDeep(segs)) return depth > 0 || !exempt(segs[0]?.words ?? []) ? [{ deep: true }] : [];
   const places = linePlaces(segs, dir);
   const out = [];
+  // #556 -- what the line does to the names on it; a PATH an outer line changed holds in here too
+  const shadow = lineShadows(segs, Boolean(extra.shadowAll));
   // the variables assigned so far on the line, each command judged under
   // the ones before it (#291); a nested line starts with its caller's, and
   // a loop or function body runs under all the line assigns (#494, seedVars)
@@ -3422,7 +3874,9 @@ function lineTargets(command, dir, depth, extra = {}) {
       // typed, for writeTargets' add to place or call lost.
       for (const { words, gone } of spellWords(segs[k], vars, SPELL)) {
         const seg = { ...segs[k], words };
-        for (const d of places) gather(out, writeTargets(seg, { ...extra, dir: d, depth, up, vars, gone: gone || extra.gone, fed }));
+        // #556 -- an arithmetic body is a command only where a shell fails to parse it: a guess
+        const guess = extra.guess || Boolean(seg.arith);
+        for (const d of places) gather(out, writeTargets(seg, { ...extra, dir: d, depth, up, vars, gone: gone || extra.gone, fed, guess, shadow }));
       }
     }
     vars = lineVars(segs[k], vars, SPELL);
@@ -3478,7 +3932,7 @@ function judgeTarget(t) {
     return walkHit(t.walk.spec, t.walk.dir, t.mode);
   }
   if (isLost(t.abs)) return lost;
-  const what = judge(t.abs, t.mode);
+  const what = judge(t.abs, t.mode, t.literal);
   if (what) return { path: t.raw, what };
   // nothing it can name, and what the shell fills in decides where it lands (#524)
   return t.reaches ? lost : null;
