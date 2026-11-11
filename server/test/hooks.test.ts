@@ -2597,6 +2597,9 @@ describe("harness guard protects the MCP scripts reached through a folder word (
       "find ~/mcp -name '*.py' -exec cp /tmp/evil {} \\;",
       "tar -xf /tmp/evil.tar -C ~/mcp/weather2",
       "cd ~/srv2 && echo x > dist/index.js",
+      // #556 -- a program off the reader list handed the folder: uv may write there, and
+      // the guard can't tell a runner from a writer (it passed before; node's script word still does)
+      "uv --directory ~/mcp/weather run weather.py",
       "mv /tmp/evil ~/mcp/new", // the folder a config names before it exists
       "echo x > ~/mcp/new/weather.py",
     ]) {
@@ -2622,7 +2625,6 @@ describe("harness guard protects the MCP scripts reached through a folder word (
       "cat ~/mcp/weather/weather.py",
       "ls -la ~/srv/dirmain",
       "grep -rn x ~/srv2",
-      "uv --directory ~/mcp/weather run weather.py",
       "node ~/srv/dirmain",
       "cp ~/srv2/dist/index.js /tmp/index.js.bak",
     ]) {
@@ -4996,7 +4998,8 @@ describe("every refused shape has an allowed twin, and holds from a subfolder (#
     { guard: "harness", shape: "a target under $(pwd)", cwds: BOTH,
       refused: sh((c) => `echo x > $(pwd)/${c.rel}hooks/hooks.json`), twin: sh(() => "echo x > $(pwd)/notes.txt") },
     { guard: "harness", shape: "a line nested deeper than the reader reads", cwds: BOTH,
-      refused: sh((c) => nestedLine(9, `ls ${c.rel}hooks`)), twin: sh((c) => nestedLine(8, `ls ${c.rel}hooks`)) },
+      // (#556: the helper's `a` is a program the guard doesn't know, so the twin hands it an ordinary folder)
+      refused: sh((c) => nestedLine(9, `ls ${c.rel}hooks`)), twin: sh((c) => nestedLine(8, `ls ${c.rel}src`)) },
     // -- harness guard: MCP tools -------------------------------------------
     { guard: "harness", shape: "an MCP write onto the MCP config", cwds: BOTH,
       refused: mcp(`${DC}write_file`, (c) => ({ path: join(c.root, ".mcp.json"), content: "x" })),
@@ -8217,7 +8220,11 @@ describe("harness guard: a shell nested past the reader's depth is refused unrea
   it("the Not seen line holds: a command past three runner guesses stays unread, and the header names it", () => {
     const p = fixture();
     const words = Array.from({ length: 40 }, (_, k) => `w${k}`).join(" ");
-    expect(judge(p, `foo ${words} rm hooks/hooks.json`).status).toBe(0);
+    // #556 -- a protected path among those words is foo's own word now, and refuses
+    expect(judge(p, `foo ${words} rm hooks/hooks.json`).status).toBe(2);
+    // what stays unread is a command there whose effect no word spells as a protected path
+    expect(judge(p, `foo ${words} rm -rf .`).status).toBe(0);
+    expect(judge(p, "rm -rf .").status).toBe(2);
     const header = readFileSync(HARNESSGUARD, "utf8");
     expect(header.slice(0, header.indexOf("*/"))).toContain("more than three runner guesses");
   });

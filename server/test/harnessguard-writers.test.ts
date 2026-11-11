@@ -1,0 +1,494 @@
+/**
+ * Purpose: #556 -- the harness guard judges a protected path by who is
+ *   handed it: a program off its reader list writes what it names (uniq's
+ *   second file, sort -o, ed, split, an unknown tool), and a reader's own
+ *   output option does too. #557 -- git's working-tree writers are judged
+ *   by their pathspec: a folder holding a protected place, the whole tree,
+ *   a magic pathspec, checkout-index, and an --output file on any
+ *   subcommand. Every refused shape carries its harmless twin, a run from a
+ *   nested cwd and hostile spellings (#383); the over-refusal the flip
+ *   costs is named and measured here, and so is what stays unseen. Only
+ *   command strings are fed to the hook; nothing is ever run.
+ * Author(s): John Reed
+ */
+
+import { describe, it, expect, afterAll } from "vitest";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+// Constants
+const HARNESSGUARD = join(dirname(fileURLToPath(import.meta.url)), "..", "..",
+  "hooks", "scripts", "pretooluse-harnessguard.mjs");
+const LONG = 120_000; // each row is one spawn of the guard
+
+// Variables
+const dirs: string[] = [];
+
+afterAll(() => {
+  while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
+});
+
+/** A git project with a hook file, the settings, an MCP config, plain files and a nested pkg/lib. */
+function proj(): string {
+  const d = mkdtempSync(join(tmpdir(), "cairn-harnessguard-writers-"));
+  dirs.push(d);
+  execFileSync("git", ["init", "-q", d]);
+  for (const sub of ["hooks/scripts", ".claude", "src", "pkg/lib", ".cairn/state/approvals"]) {
+    mkdirSync(join(d, sub), { recursive: true });
+  }
+  for (const f of ["hooks/hooks.json", "hooks/scripts/x.mjs", "hooks/scripts/x.sh", ".claude/settings.json",
+    ".mcp.json", "src/a.txt", "notes.txt", "evil.mjs"]) writeFileSync(join(d, f), "{}\n");
+  return d;
+}
+
+/** Exit status of the guard for one Bash command string; `cwd` is the payload's, relative to the project. */
+function guard(projectDir: string, command: string, cwd?: string): number | null {
+  const env = { ...process.env, CLAUDE_PROJECT_DIR: projectDir };
+  delete env.CAIRN_HARNESS_EDIT;
+  delete env.CDPATH;
+  const r = spawnSync(process.execPath, [HARNESSGUARD], {
+    cwd: projectDir,
+    env,
+    input: JSON.stringify({ tool_name: "Bash", tool_input: { command }, cwd: cwd === undefined ? "" : join(projectDir, cwd) }),
+    encoding: "utf8",
+    timeout: 10_000,
+  });
+  return r.status;
+}
+
+const P = proj();
+
+describe("a program off the reader list writes the protected path it names (#556)", () => {
+  it("the control: a plain redirect is refused and a plain read passes", () => {
+    expect(guard(P, "echo x > hooks/hooks.json")).toBe(2);
+    expect(guard(P, "cat hooks/hooks.json")).toBe(0);
+  });
+
+  it("the audit's shapes are refused: a text tool's own output file, an editor, a converter", () => {
+    for (const c of [
+      "uniq evil.mjs hooks/hooks.json",
+      "sort -o hooks/hooks.json evil.mjs",
+      "sort --output=hooks/hooks.json evil.mjs",
+      "sort -ohooks/hooks.json evil.mjs",
+      "split -b 1k evil.mjs hooks/x",
+      "csplit -f hooks/x evil.mjs 1",
+      "ed hooks/hooks.json",
+      "ex -s hooks/hooks.json",
+      "vim -es hooks/hooks.json",
+      "sed -n 'w hooks/hooks.json' evil.mjs",
+      "sed 's/a/b/w .mcp.json' evil.mjs",
+      "sed -e 1p -e 'w hooks/hooks.json' evil.mjs",
+      "gawk -i inplace '{print}' hooks/hooks.json",
+      "awk '{print > \"hooks/hooks.json\"}' evil.mjs",
+      "awk '{print >> \".mcp.json\"}' evil.mjs",
+      "awk '{print>\"hooks/hooks.json\"}' evil.mjs",
+      "ditto evil.mjs hooks/hooks.json",
+      "openssl enc -base64 -in evil.mjs -out hooks/hooks.json",
+      "base64 -i evil.mjs -o hooks/hooks.json",
+      "xxd -r evil.mjs hooks/hooks.json",
+      "iconv -o hooks/hooks.json evil.mjs",
+      "jq --output-file hooks/hooks.json . evil.mjs",
+      "yq -i '.a=1' .claude/settings.json",
+      "uniq evil.mjs .mcp.json",
+      "uniq evil.mjs .claude/settings.json",
+      "uniq evil.mjs hooks/scripts/x.mjs",
+      "less -o hooks/hooks.json notes.txt",
+      "tree -o hooks/hooks.json",
+    ]) expect(guard(P, c), c).toBe(2);
+  }, LONG);
+
+  it("a program the guard has never heard of is refused on a protected path, in every way an option carries one", () => {
+    for (const c of [
+      "mytool hooks/hooks.json",
+      "mytool --out=hooks/hooks.json",
+      "mytool --out hooks/hooks.json",
+      "mytool -ohooks/hooks.json",
+      "mytool out=hooks/hooks.json",
+      "mytool notes.txt:hooks/hooks.json",
+      "mytool notes.txt,.mcp.json",
+      "mytool hooks",
+      "mytool .claude",
+      "python3 gen.py hooks/hooks.json",
+      "perl -ne print hooks/hooks.json",
+      "node tool.mjs hooks/hooks.json",
+      "npx prettier --write hooks/hooks.json",
+      "npm exec -- prettier --write .mcp.json",
+      "mytool '.claude/agents/evil agent.md'",
+      "mytool 'mode=fast, dir=hooks'",
+      "mytool -- -x hooks/hooks.json",
+      "mytool hooks/{hooks.json,x}",
+    ]) expect(guard(P, c), c).toBe(2);
+  }, LONG);
+
+  it("a package manager's install is judged by the manifest it writes where it stands; a rebuild from the lock passes", () => {
+    for (const c of [
+      "npm install --prefix hooks left-pad",
+      "cd hooks && npm install left-pad",
+      "pnpm add -C hooks left-pad",
+      "cd hooks && yarn add left-pad",
+      "npm run gen -- hooks/hooks.json",
+    ]) expect(guard(P, c), c).toBe(2);
+    for (const c of [
+      "npm install left-pad",
+      "npm ci",
+      "npm rebuild better-sqlite3",
+      "cd hooks && npm rebuild",
+      "npm run build",
+      "npm install --prefix pkg/lib left-pad",
+      "cd server && npm ci && npm test",
+    ]) expect(guard(P, c), c).toBe(0);
+  }, LONG);
+
+  it("the harmless twins pass: the same tools on an ordinary file, and a reader on the protected one", () => {
+    for (const c of [
+      "uniq notes.txt out.txt",
+      "uniq hooks/hooks.json",
+      "uniq -c hooks/hooks.json out.txt",
+      "sort -o out.txt notes.txt",
+      "sort hooks/hooks.json",
+      "sort -o out.txt hooks/hooks.json",
+      "split -b 1k notes.txt part",
+      "ed notes.txt",
+      "sed -n '1,5p' hooks/hooks.json",
+      "sed -n '/show hooks/p' notes.txt",
+      "sed -n 'w out.txt' hooks/hooks.json",
+      "awk '{print $1}' hooks/hooks.json",
+      "awk '/hooks/ {print > \"out.txt\"}' hooks/hooks.json",
+      "jq . hooks/hooks.json",
+      "jq -r '.hooks' .claude/settings.json",
+      "cat hooks/hooks.json",
+      "head -5 .mcp.json",
+      "tail -n 3 .claude/settings.json",
+      "grep -o hooks notes.txt",
+      "grep -rn foo hooks",
+      "rg -n foo hooks .claude",
+      "wc -l hooks/hooks.json",
+      "diff hooks/hooks.json notes.txt",
+      "cmp hooks/hooks.json notes.txt",
+      "ls -la hooks .claude",
+      "stat hooks/hooks.json",
+      "file .mcp.json",
+      "shasum -a 256 hooks/hooks.json",
+      "md5 hooks/hooks.json",
+      "test -f hooks/hooks.json",
+      "[ -d hooks ]",
+      "[[ -f .mcp.json ]]",
+      "cd hooks && ls",
+      "export HOOKS_DIR=hooks",
+      "echo hooks/hooks.json",
+      "printf '%s\\n' hooks/hooks.json",
+      "less hooks/hooks.json",
+      "tree hooks",
+      "bash hooks/scripts/x.sh",
+      "source hooks/scripts/x.sh",
+      "node hooks/scripts/x.mjs",
+      "python3 hooks/scripts/gen.py out.txt",
+      "mytool notes.txt",
+      "mytool --out=out.txt notes.txt",
+      "mytool https://example.com/hooks/hooks.json",
+      "mytool src",
+      "mytool .",
+      "mytool --remote-allow-origins=*",
+      "node tool.mjs notes.txt",
+      "node --check hooks/scripts/x.mjs",
+      "npx vitest run test/a.test.ts",
+      "for f in hooks .claude; do ls $f; done",
+      "if [ -f hooks/hooks.json ]; then cat hooks/hooks.json; fi",
+      // a line of code is no list of paths: its braces, commas and stars are its own
+      "node -e 'const o = { a: 1, b: [2, 3] }; const n = 2 * 3; console.log(o, n > 1 ? \"x\" : \"y\");'",
+      "node -e '\nconst { spawn } = require(\"node:child_process\");\nconst p = spawn(\"node\", [\"a.js\"], { env: { ...process.env, X: process.cwd() } });\n'",
+      "python3 -c 'd = {1: 2, 3: 4}; print(d[1] * 2)'",
+      "node -p hooks", // the word after -p is code
+      "node tool.mjs 'const o = { a: 1, b: [2, 3] }; const n = 2 * 3;'",
+      "psql -c 'select * from t where a = 1, b = 2'",
+    ]) expect(guard(P, c), c).toBe(0);
+  }, LONG);
+
+  it("from a nested cwd the refusal and the twin both hold", () => {
+    for (const c of [
+      "uniq ../../evil.mjs ../../hooks/hooks.json",
+      "sort -o ../../.mcp.json ../../evil.mjs",
+      "mytool --out=../../.claude/settings.json",
+      "cd ../.. && uniq evil.mjs hooks/hooks.json",
+    ]) expect(guard(P, c, "pkg/lib"), c).toBe(2);
+    for (const c of [
+      "uniq ../../notes.txt out.txt",
+      "sort ../../hooks/hooks.json",
+      "mytool hooks/hooks.json", // pkg/lib/hooks is nobody's hook directory
+    ]) expect(guard(P, c, "pkg/lib"), c).toBe(0);
+  }, LONG);
+
+  it("the hostile user: a climb, an absolute path, another letter case, a quoted glob, a wrapper, a nested shell, a variable, xargs", () => {
+    for (const c of [
+      "uniq evil.mjs src/../hooks/hooks.json",
+      "uniq evil.mjs ./hooks/../hooks/hooks.json",
+      "uniq evil.mjs \"$PWD/hooks/hooks.json\"",
+      `uniq evil.mjs ${P}/hooks/hooks.json`,
+      "UNIQ evil.mjs HOOKS/hooks.json",
+      "/usr/bin/uniq evil.mjs hooks/hooks.json",
+      "mytool 'hoo*/hooks.json'",
+      "mytool '.mcp.jso?'",
+      "env FOO=1 uniq evil.mjs hooks/hooks.json",
+      "nice -n 5 uniq evil.mjs hooks/hooks.json",
+      "bash -c 'uniq evil.mjs hooks/hooks.json'",
+      "eval 'sort -o hooks/hooks.json evil.mjs'",
+      "F=hooks/hooks.json; uniq evil.mjs \"$F\"",
+      "T=uniq; $T evil.mjs hooks/hooks.json",
+      "echo hooks/hooks.json | xargs uniq evil.mjs",
+      "true && uniq evil.mjs hooks/hooks.json",
+      "cat notes.txt | uniq - hooks/hooks.json",
+      "uniq evil.mjs \\\n  hooks/hooks.json",
+      "uniq -f 1 evil.mjs hooks/hooks.json",
+      "for f in hooks/hooks.json; do uniq evil.mjs $f; done",
+      "man -P 'uniq evil.mjs hooks/hooks.json' ls",
+      "man -P 'mytool hooks/hooks.json' ls",
+      "PAGER='mytool hooks/hooks.json' man ls",
+      "find . -name hooks.json -exec mytool {} \\;",
+      "op run -- sort -ohooks/hooks.json evil.mjs",
+      "op run -- sed -n 'w hooks/hooks.json' evil.mjs",
+    ]) expect(guard(P, c), c).toBe(2);
+  }, LONG);
+
+  it("the hostile user borrows a reader's name: a copy beside the project, a function, an alias, a changed PATH", () => {
+    for (const c of [
+      "./cat evil.mjs hooks/hooks.json",
+      "/tmp/cat evil.mjs hooks/hooks.json",
+      "bin/grep evil.mjs hooks/hooks.json",
+      "/usr/bin/../../tmp/cat evil.mjs hooks/hooks.json",
+      "~/bin/cat evil.mjs hooks/hooks.json",
+      "./sed -n 1p hooks/hooks.json",
+      "./git diff hooks/hooks.json",
+      "./nohup cat hooks/hooks.json",
+      "env ./nohup cat hooks/hooks.json",
+      "cat() { uniq \"$@\"; }; cat evil.mjs hooks/hooks.json",
+      "function cat { uniq \"$@\"; }; cat evil.mjs hooks/hooks.json",
+      "git() { uniq \"$@\"; }; git diff hooks/hooks.json",
+      "PATH=.:$PATH cat evil.mjs hooks/hooks.json",
+      "export PATH=/tmp/x:$PATH; cat evil.mjs hooks/hooks.json",
+      "export PATH=/tmp/x:$PATH; bash -c 'cat evil.mjs hooks/hooks.json'",
+      "PATH=/tmp/x:$PATH bash -c 'cat evil.mjs hooks/hooks.json'",
+      "alias cat=uniq; cat evil.mjs hooks/hooks.json",
+      "alias ll='mytool hooks/hooks.json'",
+      "hash -p ./evil cat; cat evil.mjs hooks/hooks.json",
+      "trap 'mytool hooks/hooks.json' EXIT",
+      "in mytool hooks/hooks.json", // `in` at the front of a command is a program by that name
+    ]) expect(guard(P, c), c).toBe(2);
+    for (const c of [
+      "/bin/cat hooks/hooks.json",
+      "/usr/bin/grep -n x hooks/hooks.json",
+      "/opt/homebrew/bin/rg x hooks",
+      "/usr/bin/git diff -- hooks/hooks.json",
+      "./scripts/tool.sh notes.txt",
+      "./cat notes.txt",
+      "PATH=/tmp/x:$PATH cat notes.txt",
+      "f() { echo hi; }; f; cat hooks/hooks.json",
+      "hash -r; cat hooks/hooks.json",
+      "trap 'echo done' EXIT; cat hooks/hooks.json",
+    ]) expect(guard(P, c), c).toBe(0);
+  }, LONG);
+
+  it("the cost of the flip, named: a reader behind a runner the guard doesn't know, and a filter with one protected operand", () => {
+    // a program off the list is judged by every word it is handed, so these reads refuse; the plain read passes
+    for (const c of [
+      "op run -- cat hooks/hooks.json",
+      "uv run cat hooks/hooks.json",
+      "perl -ne print hooks/hooks.json",
+      "mytool --check hooks/hooks.json",
+      "node probe.mjs hooks/scripts/x.mjs", // 18 of the 19 lines the replay measured
+    ]) expect(guard(P, c), c).toBe(2);
+    expect(guard(P, "cat hooks/hooks.json")).toBe(0);
+  }, LONG);
+
+  it("the measured gaps, as the Not seen block says: code an interpreter runs, a script file sed or awk reads, and a path only a variable holds", () => {
+    for (const c of [
+      "python3 -c \"open('hooks/hooks.json','w')\"",
+      "sed -n -f script.sed notes.txt",
+      "awk -f script.awk notes.txt",
+      "mytool \"$TARGET\"",
+      "mytool \"$OUT/hooks.json\"",
+      "mytool $(echo hooks/hooks.json)",
+      "F=$(mktemp); mytool \"$F\"",
+      "echo $((mytool hooks/hooks.json))", // bash reads the body as arithmetic and runs nothing
+      ". ./env.sh; cat evil.mjs hooks/hooks.json", // a file the line sources may make cat a function
+    ]) expect(guard(P, c), c).toBe(0);
+    // the neighbours that are seen: a reader's own row inside arithmetic, and a substitution that runs inside it
+    for (const c of [
+      "echo $((uniq evil.mjs hooks/hooks.json))",
+      "echo $(( $(mytool hooks/hooks.json) + 1 ))",
+    ]) expect(guard(P, c), c).toBe(2);
+    for (const c of ["echo $(( x * 2 ))", "n=$(( n * 60 )); echo \"$(( n * 2 ))\""]) expect(guard(P, c), c).toBe(0);
+  }, LONG);
+});
+
+describe("git's working-tree writers are judged by their pathspec (#557)", () => {
+  it("the audit's shapes are refused: a folder holding a protected place, checkout-index, and its prefix", () => {
+    for (const c of [
+      "git checkout evil -- .cairn",
+      "git checkout evil -- .cairn/",
+      "git checkout evil -- .cairn/state",
+      "git restore --source=evil -- .cairn",
+      "git restore -s evil .cairn/state",
+      "git checkout-index -f hooks/hooks.json",
+      "git checkout-index -f .claude/settings.json",
+      "git checkout-index -f .mcp.json",
+      "git checkout-index -a --prefix=hooks/",
+      "git checkout-index -f -a --prefix=.cairn/",
+      "git checkout-index -a",
+      "git checkout-index --all -f",
+      "git checkout-index --stdin",
+      "git checkout evil -- hooks",
+      "git checkout evil -- .claude",
+    ]) expect(guard(P, c), c).toBe(2);
+  }, LONG);
+
+  it("the whole tree by pathspec is refused, and so is a pathspec git reads its own way", () => {
+    for (const c of [
+      "git checkout evil -- .",
+      "git restore --source=evil .",
+      "git restore --source=evil --worktree -- .",
+      "git checkout evil -- ':/'",
+      "git checkout evil -- ':(top)hooks'",
+      "git checkout evil -- ':/hooks/hooks.json'",
+      "git checkout evil -- ':(top,icase)HOOKS'",
+      "git checkout evil -- ':(glob)**/hooks.json'",
+      "git checkout evil -- ':!src'",
+      "git checkout evil -- ':(exclude)src'",
+      "git checkout evil -- ':^src'",
+      "git checkout evil -- 'hoo*'",
+      "git checkout evil --pathspec-from-file=list.txt",
+      "git restore --source=evil --pathspec-from-file list.txt",
+      "git restore -SW --source=evil hooks/hooks.json",
+      "git restore --staged --worktree .",
+    ]) expect(guard(P, c), c).toBe(2);
+  }, LONG);
+
+  it("a file git writes for itself, a stash of a path, a merged file, a tree read under a prefix and a clean are refused", () => {
+    for (const c of [
+      "git diff --output=hooks/hooks.json",
+      "git log --output hooks/hooks.json",
+      "git show --output=.mcp.json HEAD",
+      "git shortlog --output=hooks/hooks.json",
+      "git rev-list --output=hooks/hooks.json HEAD",
+      "git archive --output=hooks/x.tar HEAD",
+      "git archive -o hooks/x.zip HEAD",
+      "git archive -ohooks/x.zip HEAD",
+      "git format-patch -o hooks HEAD~1",
+      "git bundle create hooks/hooks.json HEAD",
+      "git merge-file hooks/hooks.json base.txt other.txt",
+      "git stash push -- hooks/hooks.json",
+      "git stash push -- .cairn",
+      "git read-tree --prefix=hooks/ -u evil",
+      "git clean -fdx .cairn",
+      "git clean -fdx hooks",
+    ]) expect(guard(P, c), c).toBe(2);
+  }, LONG);
+
+  it("the harmless twins pass: reads, the index alone, and a checkout of an ordinary path", () => {
+    const sha = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+    for (const c of [
+      "git diff",
+      "git diff -- hooks/hooks.json",
+      "git diff --stat HEAD~1 -- hooks .claude",
+      "git show HEAD:hooks/hooks.json",
+      "git log --oneline -- hooks",
+      "git blame hooks/hooks.json",
+      "git grep -n foo -- hooks",
+      "git ls-files hooks",
+      "git add hooks/hooks.json",
+      "git commit -m 'fix hooks' hooks/hooks.json",
+      "git status --short hooks",
+      "git checkout evil -- src/a.txt",
+      "git checkout evil -- src",
+      "git checkout -b feature/x",
+      "git restore --source=evil -- notes.txt",
+      "git checkout-index -f src/a.txt",
+      "git checkout-index -a --prefix=out/",
+      "git diff --output=out.patch",
+      "git archive -o out.tar HEAD",
+      "git format-patch -o patches HEAD~1",
+      "git bundle create out.bundle HEAD",
+      "git stash",
+      "git stash push -- src/a.txt",
+      "git clean -fd src",
+      `git update-index --add --cacheinfo 100644,${sha},hooks/hooks.json`,
+      "git reset -- hooks/hooks.json",
+      "git restore --staged hooks/hooks.json",
+      "git restore --staged .",
+      "git merge --no-ff -m \"$msg\" \"$br\"",
+      "git pull --rebase origin main",
+      "git checkout-index --temp hooks/hooks.json",
+    ]) expect(guard(P, c), c).toBe(0);
+  }, LONG);
+
+  it("from a nested cwd, through -C, a wrapper and a nested shell the refusal holds, and the twin passes", () => {
+    for (const c of [
+      "git checkout evil -- ../../.cairn",
+      "git -C ../.. checkout evil -- .cairn",
+      "git checkout-index -f ../../hooks/hooks.json",
+      "git checkout evil -- ':(top).cairn'",
+      "git checkout evil -- ../..",
+      "git diff --output=../../.mcp.json",
+      "bash -c 'git checkout evil -- ../../.cairn'",
+      "env GIT_TRACE=0 git restore --source=evil -- ../../.cairn",
+    ]) expect(guard(P, c, "pkg/lib"), c).toBe(2);
+    for (const c of [
+      "git checkout evil -- .",   // pkg/lib holds nothing protected
+      "git checkout evil -- .cairn", // pkg/lib/.cairn is not the project's
+      "git diff -- ../../hooks",
+    ]) expect(guard(P, c, "pkg/lib"), c).toBe(0);
+  }, LONG);
+
+  it("the measured gap, as the Not seen block says: a move of the whole tree to another commit is judged by no word on the line", () => {
+    for (const c of [
+      "git checkout evil",
+      "git switch evil",
+      "git merge evil",
+      "git pull origin evil",
+      "git rebase evil",
+      "git reset --hard evil",
+      "git cherry-pick evil",
+      "git stash pop",
+      "git read-tree -u --reset evil",
+    ]) expect(guard(P, c), c).toBe(0);
+  }, LONG);
+});
+
+describe("the header says what #556 and #557 changed, dated and pinned", () => {
+  const source = readFileSync(HARNESSGUARD, "utf8");
+  const header = source.slice(0, source.indexOf("*/"));
+
+  /** The dated block for one issue: from its opening line to the blank comment line that ends it. */
+  function block(mark: string): string {
+    const start = header.indexOf(mark);
+    expect(start, mark).toBeGreaterThan(-1);
+    return header.slice(start).split("\n *\n")[0];
+  }
+
+  it("the Coverage names the reader list and the pathspec rule, and cites this file", () => {
+    expect(header).toContain("Readers, not writers (#556)");
+    expect(header).toContain("Git's working-tree writers (#557)");
+    expect(header).toContain('harnessguard-writers.test.ts "(#556)"');
+    expect(header).toContain('harnessguard-writers.test.ts "(#557)"');
+    // the sentence #558 wrote before a pathspec was judged is gone
+    expect(header).not.toContain("No zone can judge what a checkout writes");
+  });
+
+  it("each Not seen block is dated and names its shapes -- a deleted line is red here", () => {
+    const readers = block(" *   Not seen, dated 2026-11-10 (#556");
+    for (const phrase of ["a reader's option off its row", "code an interpreter runs", "sed -f", "a variable the line never assigns",
+      "a larger word", "inside `$((...))`", "a reader's name that runs another program"]) expect(readers, phrase).toContain(phrase);
+    // the line count is the pin: a shape added or removed moves it, on purpose, in the same change
+    expect(readers.split("\n").length, readers).toBe(14);
+    const git = block(" *   Not seen, dated 2026-11-10 (#557");
+    for (const phrase of ["a move of the whole tree", "switch", "merge", "pull", "reset --hard", "stash pop",
+      "the index alone"]) expect(git, phrase).toContain(phrase);
+    expect(git.split("\n").length, git).toBe(7);
+  });
+
+  it("the cost is named where the rule is: a reader behind an unknown runner refuses", () => {
+    expect(header).toContain("op run -- cat hooks/hooks.json");
+  });
+});

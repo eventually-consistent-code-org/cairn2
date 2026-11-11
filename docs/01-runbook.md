@@ -2278,7 +2278,11 @@ remove, create or change files (`rm`, `touch`, `tee`, `chmod`, `sed -i`,
 folder; downloads (`curl -o` / `-O`, `wget -O`); archives unpacked there
 (`tar -C`, `unzip -d`); patch tools (`git apply`, `patch`), judged by
 the files the patch touches; `git checkout`, `restore`, `rm` and `mv` on
-those paths; the folder a tree-creating command plants, judged like a
+those paths, and since #557 every git command that lays paths over the
+working tree, judged by its pathspec — `checkout-index`, `stash`, a
+folder that holds a protected place (`git checkout other -- .cairn`), the
+whole tree (`.`, `:/`), and the file `--output` names on any subcommand;
+the folder a tree-creating command plants, judged like a
 `mkdir` of it — `git clone`, `git worktree add`, `git submodule add`,
 `git init`, `gh repo clone`, `gh repo fork --clone`, `npx degit` and the
 `create-*` initializers (`npx create-x`, `npm create x`, `npm init x`,
@@ -2295,7 +2299,16 @@ so a write behind `op run --`, `bundle exec`, `pnpm exec`, `uv run` or
 `tmux new-session -d` is seen — `bash -c`, `su -c`, a heredoc fed to a
 shell, or shell keywords and grouping. Removing a protected
 folder, or a folder that holds one (the project itself, your home),
-counts too. So does Claude Code writing that configuration itself:
+counts too. Past those, the guard keeps a list of programs that only
+*read* what they are handed (`cat`, `grep`, `jq`, `sort` and the like),
+not a list of everything that writes (#556): any other program that
+names a protected path is refused, whether it is `uniq`'s second file,
+an editor, or a tool the guard has never heard of. The price is that a
+script handed a hook file to read is refused too (`node probe.mjs
+hooks/scripts/x.mjs`), while `cat` of the same file passes. A move of
+the whole tree to another commit (a branch switch, a merge, a pull) is
+judged by no word on the line and is not seen, which is why the ship
+gate lives outside the working tree. So does Claude Code writing that configuration itself:
 `claude mcp add` and `remove`; `claude plugin install`, `uninstall`,
 `update`, `prune`, `enable`, `disable` (which would switch these guards
 off next session), `init` and `configure --values-stdin`; the `claude

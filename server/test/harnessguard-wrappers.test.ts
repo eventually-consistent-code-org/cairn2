@@ -248,7 +248,10 @@ describe("harness guard sees Claude Code launched by a package runner (#308)", (
 // `runuser --` and `tmux new-session -d` running `rm -rf hooks` slipped past
 // the harness guard. Each clean runner joined the shared table; the long tail
 // is backed up by runnerCommands, so the harness guard reads the write their
-// later words form, and a read of the same path still passes.
+// later words form. A read of the same path still passes behind a runner the
+// table names, a package manager's exec, and a quoted command line; behind
+// any other runner it refuses since #556, as a path handed to a program the
+// guard doesn't know.
 describe("harness guard sees through more program runners (#311)", () => {
   it("a protected write behind an off-table runner is refused; the same runner around a read passes", () => {
     const p = proj();
@@ -258,27 +261,17 @@ describe("harness guard sees through more program runners (#311)", () => {
       ["npm exec -- rm -rf hooks", "npm exec -- cat hooks/hooks.json"],
       ["npm exec -c 'rm -rf hooks'", "npm exec -c 'cat hooks/hooks.json'"],
       ["npx -c 'rm -rf hooks'", "npx -c 'ls hooks'"],
-      ["uv run rm -rf hooks", "uv run cat hooks/hooks.json"],
-      ["poetry run rm -rf hooks", "poetry run cat hooks/hooks.json"],
-      ["bundle exec rm -rf hooks", "bundle exec cat hooks/hooks.json"],
-      ["op run -- rm -rf hooks", "op run -- cat hooks/hooks.json"],
-      ["op run --env-file .env -- tee .mcp.json", "op run --env-file .env -- cat .mcp.json"],
       ["runuser -u me -- rm -rf hooks", "runuser -u me -- cat hooks/hooks.json"],
       ["runuser -u me -c 'rm -rf hooks'", "runuser -u me -c 'cat hooks/hooks.json'"],
       ["strace rm -rf hooks", "strace ls hooks"],
       ["strace -f -o /tmp/t.log rm -rf hooks", "strace -f -o /tmp/t.log cat hooks/hooks.json"],
       ["ltrace rm -rf hooks", "ltrace cat hooks/hooks.json"],
-      ["busybox rm -rf hooks", "busybox cat hooks/hooks.json"],
-      ["toybox rm -rf hooks", "toybox cat hooks/hooks.json"],
       ["firejail --private rm -rf hooks", "firejail --private cat hooks/hooks.json"],
       ["unshare -r rm -rf hooks", "unshare -r cat hooks/hooks.json"],
       ["nsenter -t 1 -- rm -rf hooks", "nsenter -t 1 -- cat hooks/hooks.json"],
       ["pkexec rm -rf hooks", "pkexec cat hooks/hooks.json"],
       ["sg staff -c 'rm -rf hooks'", "sg staff -c 'cat hooks/hooks.json'"],
-      ["systemd-run --user rm -rf hooks", "systemd-run --user cat hooks/hooks.json"],
-      ["mise exec -- rm -rf hooks", "mise exec -- cat hooks/hooks.json"],
       ["tmux new-session -d 'rm -rf hooks'", "tmux new-session -d 'ls hooks'"],
-      ["screen -dm rm -rf hooks", "screen -dm cat hooks/hooks.json"],
       ["parallel ::: 'rm -rf hooks'", "parallel ::: 'cat hooks/hooks.json'"],
       ["hyperfine --runs 1 'rm -rf hooks'", "hyperfine --runs 1 'cat hooks/hooks.json'"],
       ["osascript -e 'do shell script \"rm -rf hooks\"'", "osascript -e 'do shell script \"cat hooks/hooks.json\"'"],
@@ -287,6 +280,34 @@ describe("harness guard sees through more program runners (#311)", () => {
       expect(guard(p, write), write).toBe(2);
       expect(guard(p, read), read).toBe(0);
     }
+  });
+
+  // #556 -- readers, not writers: a runner the shared table doesn't name is a
+  // program the guard knows nothing about, so a protected path among its words
+  // is refused whether the word after it is rm or cat. The write is refused as
+  // before; the read behind it now refuses too, and that is the named cost of
+  // the flip. The twin that still passes is the same runner around an ordinary
+  // file, and the plain read.
+  it("behind a runner off the shared table a protected path refuses, write or read; an ordinary path passes (#556)", () => {
+    const p = proj();
+    const rows: Array<[write: string, read: string, twin: string]> = [
+      ["uv run rm -rf hooks", "uv run cat hooks/hooks.json", "uv run cat notes.txt"],
+      ["poetry run rm -rf hooks", "poetry run cat hooks/hooks.json", "poetry run cat notes.txt"],
+      ["bundle exec rm -rf hooks", "bundle exec cat hooks/hooks.json", "bundle exec cat notes.txt"],
+      ["op run -- rm -rf hooks", "op run -- cat hooks/hooks.json", "op run -- cat notes.txt"],
+      ["op run --env-file .env -- tee .mcp.json", "op run --env-file .env -- cat .mcp.json", "op run --env-file .env -- cat notes.txt"],
+      ["busybox rm -rf hooks", "busybox cat hooks/hooks.json", "busybox cat notes.txt"],
+      ["toybox rm -rf hooks", "toybox cat hooks/hooks.json", "toybox cat notes.txt"],
+      ["systemd-run --user rm -rf hooks", "systemd-run --user cat hooks/hooks.json", "systemd-run --user cat notes.txt"],
+      ["mise exec -- rm -rf hooks", "mise exec -- cat hooks/hooks.json", "mise exec -- cat notes.txt"],
+      ["screen -dm rm -rf hooks", "screen -dm cat hooks/hooks.json", "screen -dm cat notes.txt"],
+    ];
+    for (const [write, read, twin] of rows) {
+      expect(guard(p, write), write).toBe(2);
+      expect(guard(p, read), read).toBe(2);
+      expect(guard(p, twin), twin).toBe(0);
+    }
+    expect(guard(p, "cat hooks/hooks.json")).toBe(0);
   });
 
   it("a program that only prints or searches its arguments passes, even naming a protected path", () => {
@@ -300,7 +321,9 @@ describe("harness guard sees through more program runners (#311)", () => {
   it("an off-table runner reaches the harness guard through an MCP command field too (#310)", () => {
     const p = proj();
     expect(call(p, "mcp__shell__run", { command: "op run -- rm -rf hooks" })).toBe(2);
-    expect(call(p, "mcp__shell__run", { command: "op run -- cat hooks/hooks.json" })).toBe(0);
+    // #556 -- op is a program the guard doesn't know: the read behind it refuses, the ordinary one passes
+    expect(call(p, "mcp__shell__run", { command: "op run -- cat hooks/hooks.json" })).toBe(2);
+    expect(call(p, "mcp__shell__run", { command: "op run -- cat notes.txt" })).toBe(0);
   });
 });
 
@@ -1436,7 +1459,10 @@ describe("harness guard: a computed folder it knows is judged there, and nesting
     const nested = (d: number, inner: string) => "echo " + "$(a ".repeat(d) + inner + ")".repeat(d);
     expect(guard(p, nested(8, "rm -rf hooks"))).toBe(2);
     expect(stderrOf(p, nested(8, "rm -rf hooks"))).toContain("hook directory");
-    expect(guard(p, nested(8, "ls hooks"))).toBe(0);
+    // (#556: `a` is a program the guard doesn't know, so `a ls hooks` hands it the hook
+    // directory and refuses for that; eight levels around an ordinary folder are read and pass)
+    expect(guard(p, nested(8, "ls src"))).toBe(0);
+    expect(stderrOf(p, nested(8, "ls hooks"))).toContain("hook directory");
     for (const c of [nested(9, "ls"), nested(9, "rm -rf hooks"), "echo " + "$(a ".repeat(9) + "ls",
       "bash -c '" + nested(9, "ls") + "'", "diff <(" + nested(9, "ls") + ") b"]) {
       expect(guard(p, c), c.slice(0, 40)).toBe(2);
