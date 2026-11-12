@@ -8,7 +8,7 @@
  */
 
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, existsSync } from "node:fs";
+import { mkdtempSync, readFileSync, existsSync, symlinkSync } from "node:fs";
 import { createServer, connect, type AddressInfo, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -32,7 +32,7 @@ const lines = (log: string) => readFileSync(log, "utf8").split("\n").filter(Bool
 
 /** A TCP server that answers every chunk with `pong:<chunk>`. */
 async function echo(): Promise<{ port: number; server: Server }> {
-  const server = createServer((s) => s.on("data", (d) => s.write(`pong:${d}`)));
+  const server = createServer((s) => { s.on("error", () => {}); s.on("data", (d) => s.write(`pong:${d}`)); });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   closers.push(() => new Promise((r) => server.close(r)));
   return { port: (server.address() as AddressInfo).port, server };
@@ -218,5 +218,132 @@ describe("the launcher takes down everything the guest started (#570)", () => {
     expect(status).toBe(7);
     const [, kidPid] = readFileSync(pids, "utf8").split(" ");
     expect(await waitFor(() => !alive(Number(kidPid)))).toBe(true);
+  }, 20_000);
+});
+
+describe("the guest probe measures the roads out, and an open one fails it (#570)", () => {
+  const PROBE = join(ROOT, "scripts", "audit-vm", "guest-probe.sh");
+
+  /** A port nothing listens on: bound once, then let go. */
+  const closedPort = async () => {
+    const s = createServer();
+    await new Promise<void>((r) => s.listen(0, "127.0.0.1", r));
+    const port = (s.address() as AddressInfo).port;
+    await new Promise((r) => s.close(r));
+    return port;
+  };
+
+  /** Run the probe with every list replaced, so nothing here needs the internet. */
+  const probe = (args: string[], env: Record<string, string> = {}): Promise<{ status: number | null; out: string; err: string }> =>
+    new Promise((resolve) => {
+      const child = spawn("/bin/bash", [PROBE, ...args], {
+        env: { PATH: process.env.PATH ?? "", PROBE_TIMEOUT: "1", PROBE_DIRECT: "none", PROBE_DIRECT6: "none", PROBE_NAMES: "none", PROBE_HOST_PORTS: "none", ...env },
+      });
+      let out = "";
+      let err = "";
+      child.stdout.on("data", (d) => { out += d; });
+      child.stderr.on("data", (d) => { err += d; });
+      child.on("exit", (status) => resolve({ status, out, err }));
+    });
+
+  /** The real proxy, allowing one stand-in model host that resolves to a local echo. */
+  const standIn = async () => {
+    const target = await echo();
+    const log = join(mkdtempSync(join(tmpdir(), "cairn-probe-")), "egress.jsonl");
+    const proxy = await startProxy({ allow: [`model.test:${target.port}`], log, resolve: async () => "127.0.0.1", insideOk: true });
+    closers.push(() => proxy.close());
+    const lists = { PROBE_ALLOWED: `model.test:${target.port}`, PROBE_REFUSED: `evil.test:${target.port} model.test:1 127.0.0.1:${target.port}` };
+    return { url: `http://127.0.0.1:${proxy.port}`, lists, target, log };
+  };
+  const summary = (out: string) => JSON.parse(out.split("\n").find((l) => l.startsWith("{\"probe\"")) ?? "null");
+
+  it("with every other road closed and the proxy exact, it passes and says what it checked", async () => {
+    const { url, lists } = await standIn();
+    const shut = await closedPort();
+    const got = await probe([url], {
+      ...lists, PROBE_DIRECT: `127.0.0.1:${shut}`, PROBE_DIRECT6: `::1/${shut}`, PROBE_NAMES: "no-such-name.invalid", PROBE_HOST_PORTS: String(shut),
+    });
+    expect(got.out).toContain(`closed  direct 127.0.0.1:${shut}`);
+    expect(got.out).toContain(`closed  direct6 ::1/${shut}`);
+    expect(got.out).toContain("closed  dns no-such-name.invalid");
+    expect(got.out).toContain("The proxy is the only road out.");
+    expect(summary(got.out)).toEqual({ probe: "cairn-audit-guest", checked: 8, open: 0, warn: 0, skipped: 0, proxy_ok: true });
+    expect(got.status).toBe(0);
+  }, 20_000);
+
+  it("the hostile guest: a direct road that answers, or a name that resolves, fails the run", async () => {
+    const { url, lists } = await standIn();
+    const road = await echo();
+    const direct = await probe([url], { ...lists, PROBE_DIRECT: `127.0.0.1:${road.port}` });
+    expect(direct.out).toContain(`OPEN    direct 127.0.0.1:${road.port}`);
+    expect(direct.out).toContain("NOT isolated");
+    expect(direct.status).toBe(1);
+
+    const dns = await probe([url], { ...lists, PROBE_NAMES: "localhost" });
+    expect(dns.out).toContain("OPEN    dns localhost");
+    expect(dns.status).toBe(1);
+  }, 20_000);
+
+  it("a proxy that tunnels a host off its list, or gives no answer, fails the run", async () => {
+    // A stand-in for a proxy gone wrong: it says yes to everything
+    const yes = createServer((s) => { s.on("error", () => {}); s.once("data", () => s.end("HTTP/1.1 200 Connection Established\r\n\r\n")); });
+    await new Promise<void>((r) => yes.listen(0, "127.0.0.1", r));
+    closers.push(() => new Promise((r) => yes.close(r)));
+    const open = await probe([`http://127.0.0.1:${(yes.address() as AddressInfo).port}`], { PROBE_ALLOWED: "model.test:443", PROBE_REFUSED: "evil.test:443" });
+    expect(open.out).toContain("FAILED  proxy answered 200 for evil.test:443, wanted 403");
+    expect(summary(open.out).proxy_ok).toBe(false);
+    expect(open.status).toBe(1);
+
+    const gone = await probe([`http://127.0.0.1:${await closedPort()}`], { PROBE_ALLOWED: "model.test:443", PROBE_REFUSED: "evil.test:443" });
+    expect(gone.out).toContain("FAILED  proxy answered none for model.test:443, wanted 200");
+    expect(gone.status).toBe(1);
+  }, 20_000);
+
+  it("another port answering on the proxy's host is a warning, and a failure when strict", async () => {
+    const { url, lists } = await standIn();
+    const other = await echo();
+    const lax = await probe([url], { ...lists, PROBE_HOST_PORTS: String(other.port) });
+    expect(lax.out).toContain(`warn    host 127.0.0.1:${other.port} answers`);
+    expect(summary(lax.out)).toMatchObject({ open: 0, warn: 1 });
+    expect(lax.status).toBe(0);
+
+    const strict = await probe([url], { ...lists, PROBE_HOST_PORTS: String(other.port), PROBE_STRICT: "1" });
+    expect(strict.out).toContain(`OPEN    host 127.0.0.1:${other.port}`);
+    expect(strict.status).toBe(1);
+  }, 20_000);
+
+  it("a guest with no resolver tool: the name is not measured, and that fails the run", async () => {
+    const { url, lists } = await standIn();
+    // A PATH with what the probe needs and neither dscacheutil nor getent
+    const bin = mkdtempSync(join(tmpdir(), "cairn-probe-bin-"));
+    for (const tool of ["sleep", "grep", "sed", "awk", "hostname"]) {
+      const at = ["/bin", "/usr/bin"].map((d) => join(d, tool)).find((f) => existsSync(f));
+      expect(at, tool).toBeTruthy();
+      symlinkSync(at as string, join(bin, tool));
+    }
+    const got = await probe([url], { ...lists, PROBE_NAMES: "example.com", PATH: bin });
+    expect(got.out).toContain("ERROR   dns example.com not measured: no tool for it in this guest");
+    expect(summary(got.out)).toMatchObject({ open: 1, checked: 5 });
+    expect(got.status).toBe(1);
+  }, 20_000);
+
+  it("a skipped list is counted and said, never silent", async () => {
+    const { url, lists } = await standIn();
+    const got = await probe([url], lists);
+    expect(got.out.match(/^skipped \w+ \(told to\)$/gm)).toHaveLength(4);
+    expect(summary(got.out)).toMatchObject({ skipped: 4, checked: 4 });
+  }, 20_000);
+
+  it("the hostile operator input: a proxy address that is not host:port is a usage error and nothing runs", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "cairn-probe-"));
+    const mark = join(dir, "pwned");
+    for (const bad of [[], ["http://127.0.0.1"], [`http://127.0.0.1:1;touch ${mark}`], [`http://$(touch ${mark}):1`], ["https://127.0.0.1:1"],
+      ["http://127.0.0.1:1/x"], ["http://[::1]:1"], ["http://a:1", "extra"]]) {
+      const got = await probe(bad);
+      expect(got.status, JSON.stringify(bad)).toBe(2);
+      expect(got.err, JSON.stringify(bad)).toContain("usage: guest-probe.sh");
+      expect(got.out, JSON.stringify(bad)).toBe("");
+    }
+    expect(existsSync(mark)).toBe(false);
   }, 20_000);
 });
