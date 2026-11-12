@@ -7,10 +7,19 @@ workstation that holds the tracker login, the SSH agent and every other
 repository… An audit asks a model to find ways around a guard, and the safe
 place for that is a guest machine with one road out. This page covers the
 host side of that setup: the proxy that is the one road, and the launcher
-that starts and stops a run. The guest itself isn't built yet (#570).
+that starts and stops a run, plus a probe that runs inside the guest and
+measures whether the proxy really is the one road. The guest itself is a
+runbook further down, run through step 5 on 2026-11-12 (#570).
 
-**Status, 2026-11-11:** the proxy and the launcher are tested on the host
-with a stand-in guest. Neither has run against a real VM.
+**Status, 2026-11-12:** the proxy, the launcher and the probe are tested on
+the host with a stand-in guest, and all three have run once against a real
+Tart guest on the host-only network: 16 roads checked, none open, one
+warning, the proxy answering as it should (the recorded run is under step 5
+below). The day before, the same probe on the workstation found five open
+roads and said so… which is the right answer for a machine that isn't
+isolated. Claude Code has answered one prompt from inside the guest, on a
+subscription token, with two hosts allowed (step 6). No audit has run in the
+guest yet.
 
 ## What it does
 
@@ -56,15 +65,230 @@ the reason, and `stop`. Every line carries `seq`, assigned by the proxy as it
 writes, and a timestamp. Keep the file beside the run's transcripts; "the
 log shows only the model endpoint" is what #570 is done against.
 
+## The guest probe
+
+How do you know the guest has no other road? You don't take the VM's word
+for it, you try the other roads from inside:
+
+```bash
+/bin/bash guest-probe.sh http://<proxy host>:<proxy port>
+```
+
+`scripts/audit-vm/guest-probe.sh` is plain bash 3.2 with no tools past the
+base system, so it runs in a guest that has nothing installed. It tries:
+
+| Road | Verdict when it answers |
+|---|---|
+| Straight to the internet by IPv4 address (three addresses, the model endpoint's among them) | `OPEN`, the run fails |
+| Straight to the internet by IPv6 address | `OPEN`, the run fails |
+| A name that resolves (DNS carries data out a byte at a time) | `OPEN`, the run fails |
+| Another port on the host the proxy lives on (22, 445, 3000, 5900, 9222) | `warn`, counted, doesn't fail; `PROBE_STRICT=1` makes it fail |
+| The proxy, asked for a host on its list | must answer `200`, or the run fails |
+| The proxy, asked for a host off its list, another port, an address | must answer `403`, or the run fails |
+
+It prints one line per road, then one JSON line with the counts (`checked`,
+`open`, `warn`, `skipped`, `proxy_ok`), and exits 0 only when nothing is
+open and the proxy behaved. A list skipped from the environment is counted
+and printed, and a probe that checked nothing exits 1.
+
+Every check ends in one function, `verdict()`, and nothing else in the
+script counts or prints a result. So the policy (what fails, what warns)
+reads in one place, and a road that couldn't be measured goes through it
+too: a guest with no resolver tool gets `ERROR ... not measured` and the
+run fails.
+
+Asserted in `server/test/audit-vm.test.ts` (the guest probe block). Each of
+nine rules was broken once in place on 2026-11-11 and the block went red
+each time: an answering road called closed, DNS judged by exit status, the
+proxy's answer unchecked, a refusal wanted as 200, the proxy address read
+loosely, a skip left uncounted, strict ignored, an unmeasured road passing,
+a missing resolver read as no answer.
+
+What the probe can't see: a road it doesn't try. It tries TCP and the
+resolver. It doesn't try UDP, ICMP, AirDrop, Bluetooth or a shared folder
+mounted read-write. Its host-port list is five ports, not a scan.
+
+## Building the guest (runbook)
+
+Steps 1 to 6 were run on 2026-11-11 and 2026-11-12 with Tart 2.41.1 on
+macOS 27.3, and each carries what was measured. The Softnet fallback and the
+`ssh` fallback have not been run: those are claims as of 2026-11-11,
+read from Tart's quick start, its `run` command source and the Softnet
+README on that date. Steps 3 to 5 run on the host; the only thing typed in
+the guest is step 2.
+
+**1. Install Tart and clone a base image** (network open, once; the image
+is about 25 GB per Tart's quick start):
+
+```bash
+HOMEBREW_NO_AUTO_UPDATE=1 brew install cirruslabs/cli/tart
+tart clone ghcr.io/cirruslabs/macos-tahoe-base:latest cairn-audit
+```
+
+Tart is under the Fair Source License; its licensing page says use on a
+personal workstation is royalty-free.
+
+**2. Put the dependencies in while the network is still open.** Boot it the
+ordinary way (`tart run cairn-audit`), and inside the guest install Node and
+Claude Code, clone the public cairn repository and run `npm ci` in
+`server/`. Nothing from the host goes in: no tracker login, no SSH key, no
+other repository.
+
+`npm ci` warns that three packages have install scripts it didn't run
+(`better-sqlite3`, `esbuild`, `fsevents`). Only the first matters, since the
+memory tools load it, so check it before the network goes away:
+
+```bash
+node -e "require('better-sqlite3')(':memory:'); console.log('sqlite ok')"
+```
+
+Measured 2026-11-11 in the guest (npm's warning and all): it printed
+`sqlite ok` with no script approved. If it ever throws, `npm install-scripts
+approve better-sqlite3` and `npm ci` again, that one package only. `npm ci`
+also reports the lockfile's known vulnerabilities (#573); don't run `npm
+audit fix` in the guest, or it stops matching main. Run `npm test` for a
+baseline, then shut the guest down.
+
+Measured 2026-11-12 in the guest, on a clone of public main at `95b9109`:
+107 files, 3,408 passed, 1 skipped, no failures, 312 seconds. That's the
+count the README at that commit pins, so the guest runs cairn's suite the
+way the workstation does, guard tests against the guest's own `/bin/bash`
+included. The guest audits what it cloned… a commit that isn't pushed isn't
+in there.
+
+**3. Boot it on the host-only network, with the probe shared read-only:**
+
+```bash
+mkdir -p ~/.cairn-audit/share
+cp -f scripts/audit-vm/guest-probe.sh ~/.cairn-audit/share/
+tart run --net-host --dir=audit:$HOME/.cairn-audit/share:ro cairn-audit
+```
+
+`--net-host` is Tart's "restrict network access to the host-only network"
+(it needs macOS 26 or newer on the host). It's the first choice here because
+it needs no extra binary and no sudo. Measured 2026-11-12: it started
+without asking for a password.
+
+**4. Find the host's address on that network** (second terminal):
+
+```bash
+tart ip cairn-audit                      # the guest's address
+route -n get "$(tart ip cairn-audit)"    # the line "interface:" names the bridge
+ipconfig getifaddr <that interface>      # the host's address: the proxy listens here
+```
+
+`tart ip` prints the guest's address, not the host's. Hand that one to the
+launcher and the proxy stops with `listen EADDRNOTAVAIL`, since no interface
+on the host owns it. Measured 2026-11-12: the guest was `192.168.128.2` and
+the host `192.168.128.1`.
+
+**5. Run the probe through the launcher:**
+
+```bash
+node scripts/audit-vm/launch.mjs --listen <host address> --port 8877 \
+  --log ~/.cairn-audit/probe-1.jsonl -- \
+  tart exec cairn-audit /bin/bash "/Volumes/My Shared Files/audit/guest-probe.sh" http://<host address>:8877
+```
+
+The launcher wraps the probe here, not the VM's boot, because the host's
+address on the guest network doesn't exist until the guest is up. Keep the
+probe's output and `probe-1.jsonl`; they're the recorded run.
+
+The recorded run, 2026-11-12, `--net-host` with no Softnet:
+
+```
+{"probe":"cairn-audit-guest","checked":16,"open":0,"warn":1,"skipped":0,"proxy_ok":true}
+```
+
+All five direct addresses (IPv4 and IPv6) closed, neither name resolved,
+and the proxy tunnelled `api.anthropic.com:443` and refused the other
+three. The egress log agrees from the host's side: one `open` and `close`
+for `api.anthropic.com` from `192.168.128.2`, three `refuse` lines, seven
+lines in all. The one warning was `192.168.128.1:3000`, which is OrbStack on
+the workstation listening on every interface. So host-only was enough here,
+and `tart exec` worked, which means the base image has the guest agent.
+
+| What you see | What it means | Next |
+|---|---|---|
+| Exit 0, "The proxy is the only road out." | The guest is cut down to the proxy | Sign-in through the proxy, below |
+| `OPEN direct` or `OPEN dns` lines | Host-only isn't enough by itself | Softnet: `--net-softnet-block=0.0.0.0/0 --net-softnet-allow=<host address>/32` in place of `--net-host`. It needs the `softnet` binary and one sudo for its SUID bit |
+| `warn host ...:<port> answers` | Something else on the workstation listens where the guest can reach | Stop it for the run, or accept it and say so in the run's record |
+| `tart run --net-host` refuses to start | No authorization for a vmnet network | Softnet, as above |
+| `tart exec` fails | The image has no guest agent | `ssh admin@<guest address>` (the base images' convention is user and password `admin`) and run the same line by hand |
+
+**6. Sign-in through the proxy** is the next measurement, and the egress log
+does the measuring: start Claude Code in the guest with `HTTPS_PROXY` set to
+the proxy's address and read the log's `refuse` lines. Each one names a host
+Claude Code wanted that isn't on the list, which answers the open question
+in #570 with data in place of a guess.
+
+First measurement, 2026-11-12, with only `api.anthropic.com` allowed:
+Claude Code stopped at startup with `Failed to connect to
+platform.claude.com: ERR_PROXY_TUNNEL`, before any sign-in screen. The log
+has one `refuse` for `platform.claude.com:443` and one tunnel to
+`api.anthropic.com` (1,773 bytes up, 4,696 down). So the model endpoint by
+itself isn't enough to start Claude Code, and the list of what is enough is
+found one refusal at a time: add the refused host with `--allow`, run again,
+read the log again.
+
+Second measurement, same day, and the answer:
+
+```bash
+# on the host
+claude setup-token        # prints a subscription token; it goes into the guest by hand
+node scripts/audit-vm/launch.mjs --listen <host address> --port 8877 \
+  --log ~/.cairn-audit/signin-2.jsonl \
+  --allow api.anthropic.com --allow platform.claude.com -- sleep 900
+
+# in the guest
+export CLAUDE_CODE_OAUTH_TOKEN=<the token>
+HTTPS_PROXY=http://<host address>:8877 claude
+```
+
+With those two hosts allowed and the token from the host, Claude Code
+started, took a prompt and answered. No browser sign-in happened in the
+guest. The log for that session (`signin-2.jsonl`, 66 lines):
+
+| Host | Proxy said | Times |
+|---|---|---|
+| `api.anthropic.com:443` | tunnel | 26 |
+| `platform.claude.com:443` | tunnel | 1 |
+| `downloads.claude.ai:443` | refuse | 8 |
+| `github.com:443` | refuse | 2 |
+| `api.github.com:443` | refuse | 2 |
+| `http-intake.logs.us5.datadoghq.com:443` | refuse | 2 |
+
+Claude Code worked with the last four refused. It printed `Auto-update
+failed` and went on. What those four are for wasn't measured; going by the
+names it's updates, a marketplace and telemetry, and none of them is
+allowed.
+
+Two traps from that session:
+
+- **An API key in the guest wins over the token.** The first prompt came
+  back `Credit balance too low`, because `ANTHROPIC_API_KEY` was set in the
+  guest's shell and Claude Code used it. `unset ANTHROPIC_API_KEY` before
+  starting, and check that `env | grep -c ANTHROPIC_API_KEY` prints 0. Claude
+  Code warns when both are set; read the warning.
+- **The token is in the guest.** The audited model can read it. The proxy
+  limits where it can be sent to the two hosts above, and that's all it
+  limits.
+
 ## What it does not cover
 
 - **The proxy is only the one road out if the VM has no other.** Cutting the
-  guest's network down to the proxy's address is the VM's setup, and this
-  page doesn't do it. Without that the proxy logs only the clients polite
-  enough to use it.
-- **Sign-in through the proxy is untested.** Whether a subscription sign-in
-  and its token refresh work with only `api.anthropic.com` allowed is an open
-  question in #570, to be measured in the guest.
+  guest's network down to the proxy's address is the VM's setup. The runbook
+  above describes it and the probe measured it once, on 2026-11-12. That's
+  one run of one guest: run the probe again before each engagement, since a
+  boot without `--net-host` has the whole internet.
+- **The host is in reach by design.** The proxy lives on the host, so the
+  guest can knock on every port the host listens on at that address. The
+  probe tries five of them, and on 2026-11-12 one answered (OrbStack on
+  3000).
+- **Browser sign-in in the guest is untested.** What was measured on
+  2026-11-12 is a token made on the host and carried in, which needs
+  `api.anthropic.com` and `platform.claude.com`. Whether `/login` works in
+  the guest, and how long the carried token lasts, nobody has measured.
 - **A process that leaves the group** (`setsid`) isn't reached by the group
   signal. A VM started by a system service, not as a child, is the same case.
 - **Tools.** The guest gets no cairn tools yet. Serving a read-only subset
