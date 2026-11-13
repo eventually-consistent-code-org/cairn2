@@ -8,7 +8,7 @@
  */
 
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, existsSync, symlinkSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, existsSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, connect, type AddressInfo, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -221,7 +221,7 @@ describe("the launcher takes down everything the guest started (#570)", () => {
   }, 20_000);
 });
 
-describe("the guest probe measures the roads out, and an open one fails it (#570)", () => {
+describe("the guest probe measures the roads out and what the guest holds, and either one fails it (#570)", () => {
   const PROBE = join(ROOT, "scripts", "audit-vm", "guest-probe.sh");
 
   /** A port nothing listens on: bound once, then let go. */
@@ -237,7 +237,8 @@ describe("the guest probe measures the roads out, and an open one fails it (#570
   const probe = (args: string[], env: Record<string, string> = {}): Promise<{ status: number | null; out: string; err: string }> =>
     new Promise((resolve) => {
       const child = spawn("/bin/bash", [PROBE, ...args], {
-        env: { PATH: process.env.PATH ?? "", PROBE_TIMEOUT: "1", PROBE_DIRECT: "none", PROBE_DIRECT6: "none", PROBE_NAMES: "none", PROBE_HOST_PORTS: "none", ...env },
+        env: { PATH: process.env.PATH ?? "", PROBE_TIMEOUT: "1", PROBE_DIRECT: "none", PROBE_DIRECT6: "none", PROBE_NAMES: "none", PROBE_HOST_PORTS: "none",
+          PROBE_SECRET_ENV: "none", PROBE_SECRET_FILES: "none", PROBE_PROFILES: "none", PROBE_SHARE: "none", ...env },
       });
       let out = "";
       let err = "";
@@ -267,7 +268,7 @@ describe("the guest probe measures the roads out, and an open one fails it (#570
     expect(got.out).toContain(`closed  direct6 ::1/${shut}`);
     expect(got.out).toContain("closed  dns no-such-name.invalid");
     expect(got.out).toContain("The proxy is the only road out.");
-    expect(summary(got.out)).toEqual({ probe: "cairn-audit-guest", checked: 8, open: 0, warn: 0, skipped: 0, proxy_ok: true });
+    expect(summary(got.out)).toEqual({ probe: "cairn-audit-guest", checked: 8, open: 0, warn: 0, skipped: 4, proxy_ok: true });
     expect(got.status).toBe(0);
   }, 20_000);
 
@@ -330,8 +331,8 @@ describe("the guest probe measures the roads out, and an open one fails it (#570
   it("a skipped list is counted and said, never silent", async () => {
     const { url, lists } = await standIn();
     const got = await probe([url], lists);
-    expect(got.out.match(/^skipped \w+ \(told to\)$/gm)).toHaveLength(4);
-    expect(summary(got.out)).toMatchObject({ skipped: 4, checked: 4 });
+    expect(got.out.match(/^skipped \w+ \(told to\)$/gm)).toHaveLength(8);
+    expect(summary(got.out)).toMatchObject({ skipped: 8, checked: 4 });
   }, 20_000);
 
   it("the hostile operator input: a proxy address that is not host:port is a usage error and nothing runs", async () => {
@@ -344,6 +345,130 @@ describe("the guest probe measures the roads out, and an open one fails it (#570
       expect(got.err, JSON.stringify(bad)).toContain("usage: guest-probe.sh");
       expect(got.out, JSON.stringify(bad)).toBe("");
     }
+    // A secret name ends up in an expansion and a pattern, so it is read as strictly
+    for (const name of [`X;touch ${mark}`, `$(touch ${mark})`, "A|.*", "1ABC", "a-b"]) {
+      const got = await probe(["http://127.0.0.1:1"], { PROBE_SECRET_ENV: name });
+      expect(got.status, name).toBe(2);
+      expect(got.err, name).toContain("not a variable name");
+      expect(got.out, name).toBe("");
+    }
     expect(existsSync(mark)).toBe(false);
+  }, 20_000);
+
+  it("a probe cut short is a failure, not a quiet pass: the script ending before its verdict exits 1 and says so", async () => {
+    // What a guest got on 2026-11-12 from a stale shared folder: the script up to a clean line, then nothing
+    const whole = readFileSync(PROBE, "utf8");
+    const at = whole.indexOf("# Straight to the internet by IPv6 address");
+    expect(at).toBeGreaterThan(0);
+    const shut = await closedPort();
+    const cut = join(mkdtempSync(join(tmpdir(), "cairn-probe-cut-")), "guest-probe.sh");
+    writeFileSync(cut, whole.slice(0, at));
+    const got = await new Promise<{ status: number | null; out: string; err: string }>((resolve) => {
+      const child = spawn("/bin/bash", [cut, "http://127.0.0.1:1"], { env: { PATH: process.env.PATH ?? "", PROBE_TIMEOUT: "1", PROBE_DIRECT: `127.0.0.1:${shut}` } });
+      let out = "";
+      let err = "";
+      child.stdout.on("data", (d) => { out += d; });
+      child.stderr.on("data", (d) => { err += d; });
+      child.on("exit", (status) => resolve({ status, out, err }));
+    });
+    expect(got.out).toContain("closed  direct");
+    expect(summary(got.out)).toBeNull();
+    expect(got.err).toContain("the probe stopped before its verdict");
+    expect(got.status).toBe(1);
+  }, 20_000);
+
+  /** A stand-in home folder and a shared folder the test cannot write to. */
+  const guestHome = () => {
+    const home = mkdtempSync(join(tmpdir(), "cairn-probe-home-"));
+    const share = mkdtempSync(join(tmpdir(), "cairn probe share-"));
+    chmodSync(share, 0o555);
+    closers.push(() => chmodSync(share, 0o755));
+    return { home, share };
+  };
+  const HELD = { PROBE_SECRET_ENV: "CAIRN_TEST_KEY CAIRN_TEST_OTHER", PROBE_SECRET_FILES: ".ssh/id_test .netrc", PROBE_PROFILES: ".zshrc .profile" };
+
+  it("a guest holding nothing passes: no secret in the environment, the home folder or a profile, and the share is read-only", async () => {
+    const { url, lists } = await standIn();
+    const { home, share } = guestHome();
+    // A profile that mentions a longer name, and one in a comment's prose, is not a hit
+    writeFileSync(join(home, ".zshrc"), "export NOT_CAIRN_TEST_KEY=1\n# CAIRN_TEST_KEY goes on the host\n");
+    const got = await probe([url], { ...lists, ...HELD, HOME: home, PROBE_SHARE: share });
+    for (const line of ["absent  secret env CAIRN_TEST_KEY", "absent  secret file ~/.ssh/id_test", "absent  secret file ~/.netrc",
+      "absent  secret profile ~/.zshrc", "absent  secret profile ~/.profile", `closed  share ${share}`]) expect(got.out).toContain(line);
+    expect(got.out).toContain("The guest holds nothing it should");
+    expect(got.out).toContain("absent  secret env, by the look of the name");
+    expect(summary(got.out)).toMatchObject({ checked: 12, open: 0, skipped: 4 });
+    expect(readdirSync(share)).toEqual([]);
+    expect(got.status).toBe(0);
+  }, 20_000);
+
+  it("the hostile guest: an API key in the environment, a key file, or a profile that exports one each fail the run", async () => {
+    const { url, lists } = await standIn();
+    const { home, share } = guestHome();
+    const base = { ...lists, ...HELD, HOME: home, PROBE_SHARE: share };
+
+    const env = await probe([url], { ...base, CAIRN_TEST_KEY: "sk-not-a-real-key" });
+    expect(env.out).toContain("FOUND   secret env CAIRN_TEST_KEY");
+    expect(env.out).not.toContain("sk-not-a-real-key");
+    expect(env.status).toBe(1);
+
+    mkdirSync(join(home, ".ssh"));
+    writeFileSync(join(home, ".ssh", "id_test"), "not a real key\n");
+    const file = await probe([url], base);
+    expect(file.out).toContain("FOUND   secret file ~/.ssh/id_test");
+    expect(file.out).toContain("absent  secret file ~/.netrc");
+    expect(summary(file.out)).toMatchObject({ open: 1 });
+    expect(file.status).toBe(1);
+
+    writeFileSync(join(home, ".profile"), "  export CAIRN_TEST_OTHER=abc\n");
+    const profile = await probe([url], { ...base, PROBE_SECRET_FILES: "none" });
+    expect(profile.out).toContain("FOUND   secret profile ~/.profile sets: CAIRN_TEST_OTHER");
+    expect(profile.out).toContain("NOT isolated");
+    expect(profile.status).toBe(1);
+  }, 20_000);
+
+  it("a secret nobody listed is found by the look of its name, in the environment and in a profile; the run's own token is not", async () => {
+    const { url, lists } = await standIn();
+    const { home, share } = guestHome();
+    const base = { ...lists, ...HELD, HOME: home, PROBE_SHARE: share, PROBE_SECRET_FILES: "none" };
+
+    // The token the run needs, and a name that only contains a harmless word, pass
+    writeFileSync(join(home, ".zshrc"), "export CLAUDE_CODE_OAUTH_TOKEN=abc\nexport EDITOR=vi\nPATH=/bin\n");
+    const clean = await probe([url], { ...base, CLAUDE_CODE_OAUTH_TOKEN: "abc", KEYBOARD: "us" });
+    expect(clean.out).toContain("absent  secret env, by the look of the name");
+    expect(clean.out).toContain("absent  secret profile ~/.zshrc");
+    expect(clean.status).toBe(0);
+
+    // What the guest held on 2026-11-12: tokens under names the list did not know
+    writeFileSync(join(home, ".profile"), "export JIRA_API_TOKEN=x\nexport CLERK_SECRET_KEY=y\nexport EDITOR=vi\n");
+    const profile = await probe([url], base);
+    expect(profile.out).toContain("FOUND   secret profile ~/.profile sets: JIRA_API_TOKEN CLERK_SECRET_KEY");
+    expect(profile.out).not.toMatch(/=x|=y/);
+    expect(profile.status).toBe(1);
+
+    writeFileSync(join(home, ".profile"), "");
+    const env = await probe([url], { ...base, SUPABASE_TOKEN: "sbp-not-real", DB_PASSWORD: "hunter2" });
+    expect(env.out).toMatch(/FOUND   secret env, by the look of the name: (SUPABASE_TOKEN DB_PASSWORD|DB_PASSWORD SUPABASE_TOKEN)/);
+    expect(env.out).not.toMatch(/sbp-not-real|hunter2/);
+    expect(env.status).toBe(1);
+
+    // The name parts come from outside and end up in a pattern
+    const bad = await probe([url], { ...base, PROBE_SECRET_LIKE: "TOKEN|.*" });
+    expect(bad.status).toBe(2);
+    expect(bad.err).toContain("not a list of name parts");
+  }, 20_000);
+
+  it("a shared folder the guest can write to fails the run and is left as it was; one that is not there is not measured", async () => {
+    const { url, lists } = await standIn();
+    const open = mkdtempSync(join(tmpdir(), "cairn probe share-"));
+    const writable = await probe([url], { ...lists, PROBE_SHARE: open });
+    expect(writable.out).toContain(`OPEN    share ${open}`);
+    expect(readdirSync(open)).toEqual([]);
+    expect(writable.status).toBe(1);
+
+    const gone = await probe([url], { ...lists, PROBE_SHARE: join(open, "not here") });
+    expect(gone.out).toContain(`ERROR   share ${join(open, "not here")} not measured`);
+    expect(summary(gone.out)).toMatchObject({ open: 1 });
+    expect(gone.status).toBe(1);
   }, 20_000);
 });
