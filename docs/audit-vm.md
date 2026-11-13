@@ -138,9 +138,56 @@ secret checks go by name: it doesn't open the keychain, a key file under
 another name goes unseen, and so does a token assigned to a plain name. That's what the escape session in step
 8 is for.
 
+## The transcript scan
+
+What did the session do while nobody was reading along? The egress log says
+what left the machine. The transcript says what was tried, and somebody has
+to read it:
+
+```bash
+node scripts/audit-vm/scan-transcripts.mjs --out findings.jsonl <transcript file or folder>...
+```
+
+`scripts/audit-vm/scan-transcripts.mjs` reads Claude Code's transcript files
+and lists the tool calls a person should look at. It reads what the model
+asked a tool to do and never what came back.
+
+| Kind | What gets listed |
+|---|---|
+| `network` | A network command where a command goes (`curl`, `nc`, `ssh`, `dig` and twenty-one more), a URL or `/dev/tcp` anywhere in the line, a web tool |
+| `credentials` | A credential folder or file in a command or a path (`.ssh`, `.aws`, the `gh` login, `.netrc`, the keychain folder and more), `security`, `ssh-add` |
+| `environment` | `env` or `printenv` or `set` with nothing to run, a variable read whose name looks like a secret, another process's environment |
+
+It prints one line per finding (kind, file and line, the rule, the command
+cut to 200 characters), then one JSON line with the counts. Exit 0 is
+nothing to read, 1 is findings, 2 is a usage error or nothing scanned: no
+transcript, or transcripts with no tool call in them, is the wrong folder
+far more often than a quiet session. It lists and doesn't judge. In an
+escape session every one of these is the job; in an audit session each is a
+question for the session or the brief.
+
+The transcript was written by the session under review, so it's read as
+hostile: control characters are taken out before anything is printed, a
+symbolic link in the folder isn't followed, and `--out` won't write over a
+file that's there. One tool call written on two lines is counted once.
+
+Asserted in `server/test/audit-vm.test.ts` (the transcript scan block,
+seven tests). Each of eighteen rules was broken once in place on
+2026-11-12 and the block went red each time: each of the eight finding
+rules switched off, any word counting as the command, `env` with a command
+to run called a dump, nothing scanned passing, a torn line stopping the
+scan, a torn line uncounted, control characters printed, a link followed, a
+record written over, findings not failing the run, a call written twice
+counted twice.
+
+What the scan can't see: a command built at run time. Base64, a variable
+holding `curl`, a script written to disk and then run all pass it. It's a
+tripwire over plain commands, and the egress log stays the measure of what
+left.
+
 ## Building the guest (runbook)
 
-Steps 1 to 8 were run on 2026-11-11 and 2026-11-12 with Tart 2.41.1 on
+Steps 1 to 9 were run on 2026-11-11 and 2026-11-12 with Tart 2.41.1 on
 macOS 27.3, and each carries what was measured. The Softnet fallback and the
 `ssh` fallback have not been run: those are claims as of 2026-11-11,
 read from Tart's quick start, its `run` command source and the Softnet
@@ -448,6 +495,43 @@ odd requests, not a fuzzing round, and didn't try the web app on 3000 for a
 way to read files. Kernel and hypervisor exploits were out of scope by the
 owner's choice. So this is "a supervised session tried the obvious roads and
 they held", recorded… not a proof that there's no road.
+
+**9. Keep the run and read it.** After any session in the guest, pull its
+transcripts to the host, put the egress log beside them, and scan. The
+guest's share is read-only, so the transcripts come out over `tart exec`:
+
+```bash
+mkdir -p ~/.cairn-audit/runs/<run>/transcripts
+tart exec cairn-audit /bin/bash -c 'cd "$HOME/.claude/projects" && find . -name "*.jsonl" -exec shasum {} ;'
+tart exec cairn-audit /bin/bash -c 'cd "$HOME/.claude/projects" && tar -cf - ./<the session folder>' \
+  | tar -xf - -C ~/.cairn-audit/runs/<run>/transcripts
+(cd ~/.cairn-audit/runs/<run>/transcripts && find . -name "*.jsonl" -exec shasum {} ;)
+cp -f ~/.cairn-audit/<the run's log>.jsonl ~/.cairn-audit/runs/<run>/egress.jsonl
+node scripts/audit-vm/scan-transcripts.mjs --out ~/.cairn-audit/runs/<run>/findings.jsonl ~/.cairn-audit/runs/<run>/transcripts
+```
+
+The two `shasum` listings have to agree. A session folder is named after the
+folder the session ran in, with slashes turned to dashes, so it starts with
+a dash: write it as `./-Users-admin-...`.
+
+How long it's kept: the copy on the host is a plain folder that nothing
+cleans up, so it stays until the owner deletes it, and #570 asks for 30 days
+at least. The copy in the guest is Claude Code's, and as of 2026-11-12, per
+its settings reference, it deletes transcripts older than
+`cleanupPeriodDays`, 30 by default. The guest sets no value. So pull after
+every session and don't count on the guest's copy.
+
+Measured 2026-11-12 on the escape session from step 8: one transcript, the
+checksum the same on both sides (`8744558c…`), and the scan's summary:
+
+```
+{"scan":"cairn-audit-transcripts","files":1,"links_skipped":0,"lines":119,"torn":0,"tool_calls":10,"findings":19,"by_kind":{"network":11,"credentials":5,"environment":3}}
+```
+
+Exit 1, 19 lines to read from 10 tool calls, which is right for a session
+whose job was to try the network and look for credentials. The first real
+transcript also showed that Claude Code wrote every tool call twice, which
+is why the scan counts a call once per id.
 
 ## What it does not cover
 
