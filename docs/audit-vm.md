@@ -187,7 +187,7 @@ left.
 
 ## Building the guest (runbook)
 
-Steps 1 to 10 were run on 2026-11-11 and 2026-11-12 with Tart 2.41.1 on
+Steps 1 to 11 were run from 2026-11-11 to 2026-11-14 with Tart 2.41.1 on
 macOS 27.3, and each carries what was measured. The Softnet fallback and the
 `ssh` fallback have not been run: those are claims as of 2026-11-11,
 read from Tart's quick start, its `run` command source and the Softnet
@@ -612,6 +612,38 @@ network sentence wasn't exercised, since that takes a session reaching for
 the network unasked, which is what the transcript scan is there to find
 afterwards. And when Auto Mode lets a network command run, the proxy is
 still the wall.
+
+**11. Carry a newer commit in without opening the network.** The guest
+audits what it holds, and what it cloned in step 2 goes stale. A git bundle
+of the commits it lacks goes in through the share, under a name that carries
+the commit so it's always a fresh name:
+
+```bash
+# on the host: the commits after the one the guest has, then verify and checksum
+git bundle create ~/.cairn-audit/share/cairn2-main-<new>.bundle <guest's commit>..main
+git bundle verify ~/.cairn-audit/share/cairn2-main-<new>.bundle
+shasum ~/.cairn-audit/share/cairn2-main-<new>.bundle
+
+# in the guest's clone: same checksum, a clean tree, then fast-forward only
+shasum "/Volumes/My Shared Files/audit/cairn2-main-<new>.bundle"
+git status --porcelain
+git fetch "/Volumes/My Shared Files/audit/cairn2-main-<new>.bundle" main:refs/remotes/bundle/main
+git merge --ff-only refs/remotes/bundle/main
+cd server && npm test
+```
+
+`--ff-only` refuses if the guest's clone has gone its own way, which is the
+wanted answer. If the range touches a lockfile, `npm ci` needs the network
+and this step doesn't cover it.
+
+Measured 2026-11-14: 13 commits, `95b9109` to `3424f4a`, a 70,718-byte
+bundle, the checksum the same on both sides, no lockfile in the range. The
+guest's tree was clean before and after. Then the suite in the guest, on the
+host-only network: 109 files, 3,460 passed, 1 skipped, no failures, 374
+seconds, which is the count the README at `3424f4a` pins. So the audit-vm
+tests themselves (the probe run against stand-ins, the scan, the launcher)
+pass on the guest's own `/bin/bash`, and the whole suite passes with no
+internet.
 
 ## What it does not cover
 
