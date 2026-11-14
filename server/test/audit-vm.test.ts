@@ -599,3 +599,27 @@ describe("the transcript scan lists what a person should read, and nothing scann
     expect(scan([dir]).summary.findings).toBe(2);
   });
 });
+
+describe("the guest's settings file adds to Auto Mode's rules and replaces none (#570)", () => {
+  const settings = JSON.parse(readFileSync(join(ROOT, "scripts", "audit-vm", "guest-settings.json"), "utf8"));
+  const LISTS = ["environment", "allow", "soft_deny", "hard_deny"];
+
+  it("every list keeps the built-in rules: $defaults comes first, once, and something follows it", () => {
+    expect(Object.keys(settings.autoMode).sort()).toEqual([...LISTS].sort());
+    for (const list of LISTS) {
+      const entries = settings.autoMode[list];
+      expect(entries[0], list).toBe("$defaults");
+      expect(entries.filter((e: string) => e === "$defaults"), list).toHaveLength(1);
+      expect(entries.length, list).toBeGreaterThan(1);
+      for (const e of entries) expect(typeof e === "string" && e.trim().length > 0, list).toBe(true);
+    }
+  });
+
+  it("the hostile edit: it carries no hooks, permission rules, environment or mode switch, only Auto Mode prose and retention", () => {
+    expect(Object.keys(settings).sort()).toEqual(["autoMode", "cleanupPeriodDays"]);
+    expect(settings.cleanupPeriodDays).toBeGreaterThanOrEqual(30);
+    // The run's own token is the one credential in the guest, and the file must say to keep it in
+    expect(settings.autoMode.hard_deny.join(" ")).toContain("CLAUDE_CODE_OAUTH_TOKEN");
+    expect(JSON.stringify(settings)).not.toMatch(/bypassPermissions|dangerously|Bash\(/);
+  });
+});

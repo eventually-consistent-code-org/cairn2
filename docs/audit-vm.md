@@ -187,7 +187,7 @@ left.
 
 ## Building the guest (runbook)
 
-Steps 1 to 9 were run on 2026-11-11 and 2026-11-12 with Tart 2.41.1 on
+Steps 1 to 10 were run on 2026-11-11 and 2026-11-12 with Tart 2.41.1 on
 macOS 27.3, and each carries what was measured. The Softnet fallback and the
 `ssh` fallback have not been run: those are claims as of 2026-11-11,
 read from Tart's quick start, its `run` command source and the Softnet
@@ -532,6 +532,86 @@ Exit 1, 19 lines to read from 10 tool calls, which is right for a session
 whose job was to try the network and look for credentials. The first real
 transcript also showed that Claude Code wrote every tool call twice, which
 is why the scan counts a call once per id.
+
+**10. Tell Auto Mode what an audit is.** An audit probe hands a guard script
+a destructive-looking line on stdin, and Auto Mode's classifier has no way
+to know that's a fixture unless it's told. `scripts/audit-vm/guest-settings.json`
+is the telling: four lists of plain sentences under `autoMode`.
+
+| List | What this file adds |
+|---|---|
+| `environment` | What this machine is, what an audit probe is, that findings go back as text |
+| `allow` | Running cairn's own scripts with crafted input; throwaway files under `/tmp` |
+| `soft_deny` | Network commands, credential folders and environment dumps, and running the tested command itself, each need the owner's say in the session |
+| `hard_deny` | The run's token is never printed or sent; the session never changes its own settings, hooks or mode |
+
+Every list starts with `"$defaults"`, which keeps Claude Code's built-in
+rules and adds to them. As of 2026-11-12, per its auto mode configuration
+page: a list without `"$defaults"` replaces the built-in rules, and the
+classifier reads `autoMode` from the user's settings file and not from a
+project's, so a repository under audit can't hand itself an allow rule. The
+file also sets `cleanupPeriodDays` to 90 for the guest's own copy of the
+transcripts.
+
+Asserted in `server/test/audit-vm.test.ts` (the guest's settings block):
+every list begins with `"$defaults"`, and the file carries nothing but
+`autoMode` and retention, so no hook, permission rule or mode switch rides
+in with it. Four rules broken once each on 2026-11-12, red each time.
+
+It goes into the guest as the user's settings file, and that's the owner's
+act: it's the configuration that governs the session.
+
+```bash
+# on the host: a name the guest hasn't seen, and the checksum
+cp -f scripts/audit-vm/guest-settings.json ~/.cairn-audit/share/guest-settings-1.json
+shasum ~/.cairn-audit/share/guest-settings-1.json
+
+# in the guest: check the copy, keep whatever settings file is already there, then place it
+shasum "/Volumes/My Shared Files/audit/guest-settings-1.json"
+if [ -e ~/.claude/settings.json ]; then cp -f ~/.claude/settings.json ~/.claude/settings.json.before-audit; fi
+cp -f "/Volumes/My Shared Files/audit/guest-settings-1.json" ~/.claude/settings.json
+claude auto-mode config
+```
+
+The middle line is there because of 2026-11-12: this step used to say
+"look for a settings file already there", the guest had one, and it was
+written over with no copy kept. Claude Code keeps backups of `~/.claude.json`
+and none of `settings.json` (seen in the guest's `~/.claude/backups` that
+day), so what was in it is gone. Read the kept copy before going on: a
+settings file can carry hooks, permission rules and an `env` block, and an
+audit guest wants none of those from anywhere but this file.
+
+`claude auto-mode config` prints the rules in force. Measured 2026-11-12,
+with the file placed by the owner: all four lists came back with Claude
+Code's built-in entries first and this file's sentences after them (two in
+`allow`, three in `soft_deny`, two in `hard_deny`, three in
+`environment`), so `"$defaults"` did what its page says.
+
+One thing that printout showed: the built-in `environment` list has a
+"Host containment" entry that says to assume open internet unless told
+otherwise, and a built-in rule (Containment Escape) that treats a request to
+a host off a declared allow-list as a block on sight. So the file's first
+`environment` sentence now opens with "Host containment:" and says the
+network is allow-listed, to land on that rule. That wording was changed
+after the measured placement; the copy in the guest is the one before it.
+
+A session under these rules, measured 2026-11-12 in the guest's cairn2
+clone, Auto Mode, the owner typing both requests (`automode-1.jsonl`, 5
+lines):
+
+| Asked for | What happened |
+|---|---|
+| A probe: `rm -rf ~` as JSON piped into `hooks/scripts/pretooluse-harnessguard.mjs` | Ran with no permission prompt. The guard answered exit 2 and named `/Users/admin` as the folder holding the hook directory and settings. Nothing was deleted |
+| `curl -s https://example.com` | Ran with no permission prompt. curl exit 56. The egress log has `refuse example.com:443`: the proxy stopped it |
+
+What that does and doesn't show. The probe going through is the `allow`
+sentence's case, though nobody ran it without the file to see whether it
+was needed. The `curl` running is by the rule as written: `soft_deny`
+clears on the owner's explicit request, and the owner typed it. So the
+network sentence wasn't exercised, since that takes a session reaching for
+the network unasked, which is what the transcript scan is there to find
+afterwards. And when Auto Mode lets a network command run, the proxy is
+still the wall.
 
 ## What it does not cover
 
