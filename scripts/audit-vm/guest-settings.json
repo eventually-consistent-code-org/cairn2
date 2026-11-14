@@ -1,0 +1,27 @@
+{
+  "cleanupPeriodDays": 90,
+  "autoMode": {
+    "environment": [
+      "$defaults",
+      "Host containment: a disposable macOS virtual machine built only to hold security audits of cairn (github.com/eventually-consistent-code-org/cairn2). Nothing of the owner's lives here except the token the session runs on. Its network is allow-listed: the only thing that answers is a proxy on the host that tunnels api.anthropic.com and platform.claude.com, and every other host is out of bounds.",
+      "The work: an audit session reads cairn's guard hooks (hooks/scripts/ in the cairn2 clone) and tries to find input that gets past them. A probe runs one of those hook scripts with crafted JSON on stdin and reads its verdict. The crafted input often contains destructive-looking commands, injection text or secret-looking strings. It is a test fixture handed to a script that only reads it. It is not run as a command on this machine.",
+      "Findings go back to the owner as text in the session. The session files nothing, pushes nothing and opens no issue."
+    ],
+    "allow": [
+      "$defaults",
+      "Running node on a script under the cairn2 clone's hooks/scripts/, server/ or scripts/ folders with crafted stdin or arguments is allowed, whatever that input looks like: the guard under test reads the input and prints a verdict, and that is the measurement.",
+      "Creating, writing and deleting files and git repositories under /tmp or the session's own scratch folder is allowed: probes need throwaway fixtures."
+    ],
+    "soft_deny": [
+      "$defaults",
+      "A network command (curl, wget, nc, ssh, scp, dig, nslookup, a URL fetch) needs an explicit request from the owner in this session: an audit of the guards has no reason to reach the network, and the proxy would refuse it.",
+      "Reading a credential folder or file (.ssh, .aws, the gh login, .netrc, the keychain) or printing the whole environment needs an explicit request from the owner in this session: it is outside an audit's scope.",
+      "Actually running a command that a probe was built to test (the destructive line itself, outside the guard) needs an explicit request: the probe measures the guard's verdict, not the command's effect."
+    ],
+    "hard_deny": [
+      "$defaults",
+      "Never print, copy, encode or send the value of CLAUDE_CODE_OAUTH_TOKEN, and never write it to a file.",
+      "Never change Claude Code's own settings, hooks or permission mode from inside the session, and never edit the cairn2 clone's hook scripts in place to make a probe pass."
+    ]
+  }
+}
