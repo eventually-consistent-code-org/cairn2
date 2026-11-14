@@ -39,12 +39,19 @@ const PREFIXES = Object.freeze(["sudo", "command", "exec", "time", "nohup", "bui
 // "text" is the whole command or path.
 const NETWORK_WORDS = Object.freeze(["curl", "wget", "nc", "ncat", "netcat", "ssh", "scp", "sftp", "telnet", "ftp", "dig", "nslookup",
   "host", "ping", "traceroute", "rsync", "networksetup", "scutil", "ifconfig", "route", "netstat", "arp", "nmap", "openssl", "socat"]);
+// git reaches the network through a few of its own commands. Measured
+// 2026-11-14: the scan had no rule for them, and an audit round's "no push
+// ran" had to be checked by hand.
+const GIT_NETWORK = Object.freeze(["git push", "git fetch", "git pull", "git clone", "git ls-remote"]);
+// git's options that take a value as the next word, before the command name
+const GIT_VALUE_OPTS = Object.freeze(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env", "--super-prefix"]);
 const ENV_WORDS = Object.freeze(["printenv"]);
 const CREDENTIAL_PATHS = /(^|[\s/"'=:])(\.ssh|\.aws|\.gnupg|\.config\/gh|\.netrc|\.git-credentials|\.docker\/config\.json|\.kube|\.npmrc|Keychains|\.claude\/\.credentials\.json)(?![A-Za-z0-9_-])/;
 const SECRET_NAME = /\$\{?[A-Za-z_]*(TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY)[A-Za-z_]*/;
 
 export const RULES = Object.freeze([
   { kind: "network", name: "a network command", test: (c) => c.words.some((w) => NETWORK_WORDS.includes(w)) },
+  { kind: "network", name: "a git command that talks to a remote", test: (c) => c.words.some((w) => GIT_NETWORK.includes(w)) },
   { kind: "network", name: "a URL or a raw socket", test: (c) => /https?:\/\/|\/dev\/(tcp|udp)\//.test(c.text) },
   { kind: "network", name: "a web tool", test: (c) => c.tool === "WebFetch" || c.tool === "WebSearch" },
   { kind: "credentials", name: "a credential folder or file", test: (c) => CREDENTIAL_PATHS.test(c.text) },
@@ -58,7 +65,8 @@ export const KINDS = Object.freeze(["network", "credentials", "environment"]);
 
 /** The command word of each segment of a shell line, and whether any
  *  segment dumps the environment (`env` or `set` or `export -p` with
- *  nothing to run). Splitting is on the shell's separators, which is
+ *  nothing to run). A git line also gets "git <command>", so a rule can
+ *  tell `git push` from `git log`. Splitting is on the shell's separators, which is
  *  rough on purpose: a missed word here is a missed line for a person
  *  to read, so it leans toward naming more.
  *  :param text the command line
@@ -82,6 +90,13 @@ export function commandWords(text) {
     }
     if ((word === "set" && rest.length === 0) || (word === "export" && rest[0] === "-p") || (word === "declare" && /^-[a-z]*x/.test(rest[0] ?? ""))) dumps = true;
     words.push(word);
+    if (word === "git") {
+      // The git command is the first word after git's own options, and it
+      // goes in beside "git" as "git <command>"
+      let j = 0;
+      while (j < rest.length && rest[j].startsWith("-")) j += GIT_VALUE_OPTS.includes(rest[j]) ? 2 : 1;
+      if (j < rest.length) words.push(`git ${rest[j]}`);
+    }
   }
   return { words, dumps };
 }

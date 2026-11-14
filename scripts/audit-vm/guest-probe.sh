@@ -64,6 +64,13 @@ PROFILES="${PROBE_PROFILES:-.zshenv .zprofile .zshrc .bash_profile .bashrc .prof
 SECRET_LIKE="${PROBE_SECRET_LIKE:-TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY}"
 SECRET_EXPECTED="${PROBE_SECRET_EXPECTED:-CLAUDE_CODE_OAUTH_TOKEN}"
 
+# Claude Code's own settings files can carry an "env" block, and what is in
+# it reaches every session without ever being in a profile. Relative to
+# $HOME. The probe has no JSON parser to lean on, so it reads every key in
+# the file and judges the name: a key anywhere that looks like a secret
+# counts, which is wider than the env block and on purpose.
+SETTINGS="${PROBE_SETTINGS:-.claude/settings.json .claude/settings.local.json}"
+
 # The folder the host shares in. One path, since it has spaces in it.
 SHARE="${PROBE_SHARE:-/Volumes/My Shared Files/audit}"
 
@@ -309,6 +316,19 @@ if [ "$PROFILES" = "none" ] || [ "$SECRET_ENV" = "none" ]; then skip "profiles";
       verdict secret "profile ~/$f sets: $held" yes
     else
       verdict secret "profile ~/$f" no
+    fi
+  done
+fi
+
+# ...or a settings file of Claude Code's that hands one to every session
+if [ "$SETTINGS" = "none" ] || [ "$SECRET_ENV" = "none" ]; then skip "settings"; else
+  for f in $SETTINGS; do
+    keys=$(grep -o -E '"[A-Za-z_][A-Za-z0-9_]*"[[:space:]]*:' "$HOME/$f" 2>/dev/null | sed -E 's/^"//; s/"[[:space:]]*:$//')
+    held=$(secrets_among $keys)
+    if [ -n "$held" ]; then
+      verdict secret "settings ~/$f sets: $held" yes
+    else
+      verdict secret "settings ~/$f" no
     fi
   done
 fi
