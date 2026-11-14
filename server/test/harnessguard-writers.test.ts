@@ -6,7 +6,9 @@
  *   by their pathspec: a folder holding a protected place, the whole tree,
  *   a magic pathspec, checkout-index, and an --output file on any
  *   subcommand. #585 -- each of those is placed under the tree git writes
- *   into, however the line names it. Every refused shape carries its harmless twin, a run from a
+ *   into, however the line names it. #546 -- a write through a symbolic
+ *   link the same line makes is followed to where it lands. Every refused
+ *   shape carries its harmless twin, a run from a
  *   nested cwd and hostile spellings (#383); the over-refusal the flip
  *   costs is named and measured here, and so is what stays unseen. Only
  *   command strings are fed to the hook; nothing is ever run.
@@ -740,6 +742,13 @@ describe("a name a line makes by symbolic link resolves to its target (#546)", (
     expect(guard(deep, "rsync -a evil/ tools/")).toBe(2);
     expect(guard(deep, "cp -r evil/. src/")).toBe(0);
   }, LONG);
+
+  it("the measured gap, as the Not seen block says: a link made by code the guard doesn't read as one", () => {
+    for (const c of [
+      "python3 -c 'import os; os.symlink(\"hooks\", \"H\")'; echo x > H/hooks.json",
+      "tar xf links.tar -C src; echo x > src/H/hooks.json",
+    ]) expect(guard(G, c), c).toBe(0);
+  }, LONG);
 });
 
 describe("the header says what #556 and #557 changed, dated and pinned", () => {
@@ -781,6 +790,14 @@ describe("the header says what #556 and #557 changed, dated and pinned", () => {
     const tree = block(" *   Not seen, dated 2026-11-14 (#585");
     for (const phrase of ["a file the line sources", "content the line doesn't spell", "`git clone -c`"]) expect(tree, phrase).toContain(phrase);
     expect(tree.split("\n").length, tree).toBe(5);
+  });
+
+  it("a link the line makes (#546) is in the Coverage, and its Not seen block pinned", () => {
+    expect(header).toContain("A symbolic link the line makes (#546)");
+    expect(header).toContain('harnessguard-writers.test.ts "(#546)"');
+    const link = block(" *   Not seen, dated 2026-11-14 (#546");
+    for (const phrase of ["a link made by code", "an interpreter", "an archive's member", "once it is on disk"]) expect(link, phrase).toContain(phrase);
+    expect(link.split("\n").length, link).toBe(4);
   });
 
   it("the cost is named where the rule is: a reader behind an unknown runner refuses", () => {

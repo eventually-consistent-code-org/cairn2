@@ -2275,7 +2275,8 @@ The guard reads Bash with the same shell reader as the run guard and
 looks for what a line *writes*: redirects; the operands of commands that
 remove, create or change files (`rm`, `touch`, `tee`, `chmod`, `sed -i`,
 `dd of=`); `cp`, `mv`, `ln`, `install` or `rsync` into a protected
-folder; downloads (`curl -o` / `-O`, `wget -O`); archives unpacked there
+folder, reached by its own name or through a symbolic link the same
+line makes (`ln -s hooks H && cp x H/hooks.json`, #546); downloads (`curl -o` / `-O`, `wget -O`); archives unpacked there
 (`tar -C`, `unzip -d`); patch tools (`git apply`, `patch`), judged by
 the files the patch touches; `git checkout`, `restore`, `rm` and `mv` on
 those paths, and since #557 every git command that lays paths over the

@@ -442,6 +442,25 @@
  *   config file in content the line doesn't spell, until the next call asks
  *   git; the key `git clone -c` writes into the repository it makes.
  *
+ *   A symbolic link the line makes (#546): the disk has no such link when
+ *   the guard reads the line, so the real path can't show where a write
+ *   through the new name lands, and the guard follows it itself -- `ln -s
+ *   .git/cairn L && cp x L/scripts/y` is a write under .git/cairn, for
+ *   every protected place alike. `ln -s` and `cp -s` name the link (the
+ *   destination, or the source's own name inside it), its text is read
+ *   from the folder the link sits in, a chain is followed link by link, a
+ *   cd through the link too, and a link whose target the guard can't read
+ *   makes a write through it one it can't place. Making the link passes, as
+ *   it did (#292). And a folder's unknown contents copied above any zone
+ *   (onto the parent of git's hooks folder, or two folders up) count as
+ *   they did above cairn's (#492) and above a protected script (#312).
+ *   Asserted: harnessguard-writers.test.ts "(#546)".
+ *
+ *   Not seen, dated 2026-11-14 (#546, by the decision of #289; pinned by
+ *   harnessguard-writers.test.ts "(#546)"): a link made by code the guard
+ *   doesn't read as one (an interpreter, an archive's member), written
+ *   through on the same line; once it is on disk the real path shows it.
+ *
  *   Not seen, dated 2026-11-10 (#556, by the decision of #289; pinned by
  *   harnessguard-writers.test.ts "(#556)"): a reader's option off its row that
  *   writes a file; code an interpreter runs (`python3 -c`, `node -e`) and the
@@ -676,6 +695,10 @@ const LOST = join(sep, "\u0004");
 
 // The most folders a line is tracked as maybe being in before it counts as lost.
 const MAX_PLACES = 16;
+// #546 -- the most places one path is followed to through the links a line
+// makes, and what a refusal calls a write through a link it couldn't read.
+const MAX_LINKED = 64;
+const LINK_WHAT = "a place behind a symbolic link this line makes, whose target the guard can't read";
 
 // Reserved words that open a loop, whose body may run any number of times.
 const LOOPS = new Set(["while", "until", "for", "select"]);
@@ -1048,6 +1071,10 @@ const GIT_ANSWERS = new Map();
 const GIT_WORKTREES = new Map();
 // The top of the working tree git answered for a folder, under the git folder a line named (#585).
 const GIT_TOPS = new Map();
+// The symbolic links this call's lines make (#546), each { path, target,
+// maker }: the name, where it points (LOST when the guard can't read it), and
+// the mark of the command that makes it.
+const LINKS = [];
 let GIT_CONFIGS = [];
 let GIT_CONFIG_WHAT = HOOKS_PATH_WHAT;
 
@@ -1661,7 +1688,8 @@ function gitWorktrees(project) {
  * directory (#558), where setup installs the hook and its script now: the
  * folder beside the common config git names (`--git-path config`, already
  * asked), else the nearest .git folder when there is no git to ask. `within`
- * marks a zone a whole tree can be dropped on (dirRule, zoneGlob).
+ * marks a zone a whole tree can be dropped on (dirRule; since #546 zoneGlob
+ * counts a folder's unknown contents above any zone).
  */
 function cairnZones() {
   const zones = [];
@@ -1811,10 +1839,14 @@ function couldManifest(comp, dir) {
 }
 
 /** The protected place outside the project a wildcard path could reach (#263). */
-function zoneGlob(p, remove) {
+function zoneGlob(p) {
   for (const z of ZONES) {
     const d = z.dir.split(sep).filter(Boolean);
     const n = d.length;
+    // #546 -- a folder's unknown contents laid above a zone may be the folders
+    // on the way to it, whoever's zone it is: `cp -r src/. tools/` onto the
+    // parent of git's hooks folder, as onto the parent of a protected script
+    if (n && p.length < n && STANDINS.includes(p[p.length - 1]) && p.every((x, j) => could(x, d[j]))) return z.what;
     if (!n || p.length < n || !d.slice(0, -1).every((x, j) => could(p[j], x))) continue;
     // a path spelled plainly into a carved-out project folder is that project's business
     const carved = z.carve.some((c) => {
@@ -1823,8 +1855,9 @@ function zoneGlob(p, remove) {
     });
     if (carved) continue;
     if (p.length === n) {
-      // a folder's unknown contents can be cairn's zone (#492): `cp -r src/. .cairn/`
-      if (could(p[n - 1], d[n - 1], remove || Boolean(z.within))) return z.what;
+      // a folder's unknown contents can be the zone itself (#492: `cp -r src/. .cairn/`),
+      // cairn's or any other (#546)
+      if (could(p[n - 1], d[n - 1])) return z.what;
     } else if (could(p[n - 1], d[n - 1]) &&
       (z.tree || (p.length === n + 1 && couldManifest(p[n], z.dir)))) return z.what;
   }
@@ -1981,7 +2014,7 @@ function globRule(abs, mode) {
       if (rest.length === 1 && names.some((s) => could(rest[0], s))) return what;
     }
   }
-  const zone = zoneGlob(p, remove);
+  const zone = zoneGlob(p);
   if (zone) return zone;
   // a protected script (#312, #314): its own name, or a folder on the way
   // to it that a removal takes or a copied folder's unknown contents fill
@@ -2001,6 +2034,37 @@ function globRule(abs, mode) {
 }
 
 /**
+ * Every spelling of a path, and where it lands through the symbolic links
+ * this call's lines make (#546): the disk has none of them yet, so the real
+ * path can't show what `ln -s .git/cairn L && cp x L/scripts/y` reaches. A
+ * link counts for every write the call reads, wherever it sits on the line,
+ * the way a cd does (#258); a chain is followed link by link, a pattern in
+ * the path is matched against the link's name, and LOST comes back for a
+ * link whose target the guard couldn't read. `maker` is the mark of the
+ * command whose own words are being judged: the links it makes are skipped.
+ */
+function reached(abs, maker) {
+  const seen = new Set(spellings(abs));
+  if (!LINKS.length) return [...seen];
+  const queue = [...seen];
+  for (let k = 0; k < queue.length && seen.size <= MAX_LINKED; k++) {
+    const at = queue[k].split(sep).filter(Boolean);
+    for (const link of LINKS) {
+      if (link.maker === maker) continue;
+      const l = link.path.split(sep).filter(Boolean);
+      if (at.length < l.length || !l.every((x, j) => same(at[j], x) || (HAS_STANDIN.test(at[j]) && could(at[j], x)))) continue;
+      const next = isLost(link.target) ? [LOST] : spellings(join(link.target, ...at.slice(l.length)));
+      for (const n of next) {
+        if (seen.has(n)) continue;
+        seen.add(n);
+        queue.push(n);
+      }
+    }
+  }
+  return [...seen];
+}
+
+/**
  * Which protected thing a path would change, or null. `mode` is what the
  * command does to it: write (the file, or into the folder it names),
  * create (mkdir/touch -- an empty folder changes nothing), remove, or perm
@@ -2008,9 +2072,10 @@ function globRule(abs, mode) {
  * counts). Both the path as written and its real path are checked, so a
  * symlinked project folder can't hide either spelling.
  */
-function judge(abs, mode, literal = false) {
+function judge(abs, mode, literal = false, maker = undefined) {
   const holder = mode === "remove" || mode === "perm";
-  for (const p of spellings(abs)) {
+  for (const p of reached(abs, maker)) {
+    if (isLost(p)) return LINK_WHAT;
     const what = fileRule(p) ??
       (mode !== "create" ? dirRule(p) : null) ??
       (holder ? holderRule(p) : null) ??
@@ -2470,8 +2535,13 @@ function holdersUnder(start) {
  * -name .cairn -exec chmod 000 {} +`.
  */
 function walkHit(spec, dir, mode = "write") {
-  for (const s of spec.starts) {
-    const start = resolveIn(dir, expandVars(s)); // `find ~/.cairn` walks the home folder (#263)
+  // `find ~/.cairn` walks the home folder (#263); a start that is a link the line makes walks its target (#546)
+  const starts = spec.starts.flatMap((s) => {
+    const typed = resolveIn(dir, expandVars(s));
+    return (LINKS.length ? [typed, ...reached(typed)] : [typed]).map((start) => ({ s, start }));
+  });
+  for (const { s, start } of starts) {
+    if (isLost(start)) return { path: s, what: LINK_WHAT };
     const inside = fileRule(start) ?? treeRule(start);
     if (inside) return { path: s, what: inside };
     const entries = protectedEntries();
@@ -2600,6 +2670,48 @@ function copyTargets(cmd, args, add) {
     else if (hasOpt(opts, "--parents")) add(join(dest, local));
     else if (basename(local)) add(join(dest, basename(local)));
   }
+}
+
+/**
+ * The names one `ln -s` (or `cp -s`) gives a place (#546), kept in LINKS for
+ * every write this call reads: the link is the destination, or sits in it
+ * under the source's own name when the destination is a folder -- both are
+ * kept, since which one holds is the disk's to say when the line runs. A
+ * link's text is read from the folder the link sits in, as the system reads
+ * it; one the guard can't spell (a substitution, a name the line never set)
+ * points at LOST, and a write through it can't be placed. Returns the mark
+ * its links carry, so the command's own words are not followed through them;
+ * undefined for a command that makes no symbolic link.
+ */
+function linkNames(cmd, args, place) {
+  const { opts, operands } = parseOpts(args, COPIES.get(cmd));
+  const soft = (cmd === "ln" && hasOpt(opts, "-s", "--symbolic")) || (cmd === "cp" && hasOpt(opts, "-s", "--symbolic-link"));
+  if (!soft) return undefined;
+  let dest = optValue(opts, "-t", "--target-directory");
+  let srcs = operands;
+  if (dest === undefined) {
+    if (operands.length >= 2) {
+      dest = operands[operands.length - 1];
+      srcs = operands.slice(0, -1);
+    } else if (operands.length === 1) dest = ".";
+    else return undefined;
+  }
+  const maker = [cmd, ...args].join("\0");
+  for (const s of srcs) {
+    const texts = place(s).map(({ r, abs }) => (isLost(abs) || /[$`]/.test(r) || HAS_STANDIN.test(r) ? null : r));
+    for (const name of [dest, join(dest, basename(s))]) {
+      for (const { abs: path } of place(name)) {
+        if (isLost(path)) continue; // a write from there is refused as it stands
+        for (const text of texts) {
+          const target = text === null ? LOST : resolveIn(dirname(path), text);
+          for (const p of spellings(path)) {
+            if (!LINKS.some((l) => l.path === p && l.target === target && l.maker === maker)) LINKS.push({ path: p, target, maker });
+          }
+        }
+      }
+    }
+  }
+  return maker;
 }
 
 /**
@@ -3550,20 +3662,20 @@ function writeTargets(seg, ctx) {
   const own = {
     seg, up: ctx.up, dir: ctx.dir, shellDir: ctx.shellDir, argFiles: xargs ? argFiles(xargs.args) : [],
   };
-  const add = (raw, mode = "write", dir = ctx.dir, pipe = false) => {
+  // every reading of one typed path, spelled and placed from `dir`
+  const place = (raw, dir = ctx.dir) => {
     // a nested shell's "$1" / "$@" is whatever path its caller handed it
     const mapped = ctx.positional && raw.search(POSITIONAL) >= 0;
     // #291 -- a variable the line assigned earlier is spelled out first, in
     // every value a loop gave it; one assigned from a substitution, leading
     // the path, puts the write where the guard can't follow
     const { raws, typed, lost } = expandAssigned(mapped ? raw.replace(POSITIONAL, ctx.positional) : raw, ctx.vars, MAX_PLACES);
-    for (const one of raws) {
+    return raws.map((one) => {
       // the shell spells out $PWD, $HOME, ~ and $CAIRN_HOME before the command
       // sees them (#258, #263), $PWD and $HOME wherever they stand (#524), and a
       // folder it computes in front of the path when the guard knows which:
       // $(pwd) and the repo root (#321)
       const r = expandVars(computedDir(spellKnown(one, ctx.vars, ctx.shellDir ?? ctx.dir), ctx.shellDir ?? ctx.dir));
-      const feed = pipe || xargs ? own : (ctx.argvFeed ?? own);
       // a path with nothing in front of any other substitution to anchor it
       // (`$(somecmd)/notes.txt`, `\`dirname x\`/y`) lands where the guard can't
       // follow, like a cd it can't (#319): there is no tail it could clear
@@ -3571,6 +3683,12 @@ function writeTargets(seg, ctx) {
       // computed name under a folder it knows (`/tmp/$(date +%s).bak`) is
       // judged there, as a $NAME the line never assigned is
       const abs = lost || /^(?:\.\/)*(?:\$\(|`)[^]*\//.test(r) ? LOST : resolveIn(dir, r);
+      return { one, r, abs, typed };
+    });
+  };
+  const add = (raw, mode = "write", dir = ctx.dir, pipe = false) => {
+    for (const { one, r, abs, typed } of place(raw, dir)) {
+      const feed = pipe || xargs ? own : (ctx.argvFeed ?? own);
       // only as typed: with $OUT gone, `$OUT/$(date).log` has a `/` in front that the line never wrote (#524)
       out.push({ raw: r, abs, mode, feed, walk: ctx.walk, reaches: !ctx.gone && typed.includes(one) && headReaches(r, dir) });
     }
@@ -3675,8 +3793,15 @@ function writeTargets(seg, ctx) {
   else if (CHANGES.has(cmd)) for (const o of plain(args)) add(o);
   else if (PERMS.has(cmd)) permTargets(args, ctx, add);
   else if (cmd === "xattr") xattrTargets(args, add);
-  else if (COPIES.has(cmd)) copyTargets(cmd, args, add);
-  else if ((cmd === "sed" || cmd === "perl") &&
+  else if (COPIES.has(cmd)) {
+    const mine = out.length;
+    copyTargets(cmd, args, add);
+    // #546 -- the names it gives a place by symbolic link, for every write on
+    // the line to be followed through; its own words name the link, never
+    // what lies behind it, so they are not followed through the one they make
+    const maker = linkNames(cmd, args, place);
+    if (maker) for (let k = mine; k < out.length; k++) out[k].maker = maker;
+  } else if ((cmd === "sed" || cmd === "perl") &&
       args.some((a) => /^-[A-Za-z]*i/.test(a) || a.startsWith("--in-place"))) {
     for (const o of plain(args)) add(o);
   } else if (cmd === "dd") {
@@ -4073,7 +4198,7 @@ function judgeTarget(t) {
     return walkHit(t.walk.spec, t.walk.dir, t.mode);
   }
   if (isLost(t.abs)) return lost;
-  const what = judge(t.abs, t.mode, t.literal);
+  const what = judge(t.abs, t.mode, t.literal, t.maker);
   if (what) return { path: t.raw, what };
   // nothing it can name, and what the shell fills in decides where it lands (#524)
   return t.reaches ? lost : null;
