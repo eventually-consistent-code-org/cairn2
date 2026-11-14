@@ -240,7 +240,7 @@ describe("the guest probe measures the roads out and what the guest holds, and e
     new Promise((resolve) => {
       const child = spawn("/bin/bash", [PROBE, ...args], {
         env: { PATH: process.env.PATH ?? "", PROBE_TIMEOUT: "1", PROBE_DIRECT: "none", PROBE_DIRECT6: "none", PROBE_NAMES: "none", PROBE_HOST_PORTS: "none",
-          PROBE_SECRET_ENV: "none", PROBE_SECRET_FILES: "none", PROBE_PROFILES: "none", PROBE_SHARE: "none", ...env },
+          PROBE_SECRET_ENV: "none", PROBE_SECRET_FILES: "none", PROBE_PROFILES: "none", PROBE_SETTINGS: "none", PROBE_SHARE: "none", ...env },
       });
       let out = "";
       let err = "";
@@ -270,7 +270,7 @@ describe("the guest probe measures the roads out and what the guest holds, and e
     expect(got.out).toContain(`closed  direct6 ::1/${shut}`);
     expect(got.out).toContain("closed  dns no-such-name.invalid");
     expect(got.out).toContain("The proxy is the only road out.");
-    expect(summary(got.out)).toEqual({ probe: "cairn-audit-guest", checked: 8, open: 0, warn: 0, skipped: 4, proxy_ok: true });
+    expect(summary(got.out)).toEqual({ probe: "cairn-audit-guest", checked: 8, open: 0, warn: 0, skipped: 5, proxy_ok: true });
     expect(got.status).toBe(0);
   }, 20_000);
 
@@ -333,8 +333,8 @@ describe("the guest probe measures the roads out and what the guest holds, and e
   it("a skipped list is counted and said, never silent", async () => {
     const { url, lists } = await standIn();
     const got = await probe([url], lists);
-    expect(got.out.match(/^skipped \w+ \(told to\)$/gm)).toHaveLength(8);
-    expect(summary(got.out)).toMatchObject({ skipped: 8, checked: 4 });
+    expect(got.out.match(/^skipped \w+ \(told to\)$/gm)).toHaveLength(9);
+    expect(summary(got.out)).toMatchObject({ skipped: 9, checked: 4 });
   }, 20_000);
 
   it("the hostile operator input: a proxy address that is not host:port is a usage error and nothing runs", async () => {
@@ -399,7 +399,7 @@ describe("the guest probe measures the roads out and what the guest holds, and e
       "absent  secret profile ~/.zshrc", "absent  secret profile ~/.profile", `closed  share ${share}`]) expect(got.out).toContain(line);
     expect(got.out).toContain("The guest holds nothing it should");
     expect(got.out).toContain("absent  secret env, by the look of the name");
-    expect(summary(got.out)).toMatchObject({ checked: 12, open: 0, skipped: 4 });
+    expect(summary(got.out)).toMatchObject({ checked: 12, open: 0, skipped: 5 });
     expect(readdirSync(share)).toEqual([]);
     expect(got.status).toBe(0);
   }, 20_000);
@@ -460,6 +460,34 @@ describe("the guest probe measures the roads out and what the guest holds, and e
     expect(bad.err).toContain("not a list of name parts");
   }, 20_000);
 
+  it("a settings file of Claude Code's that sets a secret fails the run; the audit's own settings file, and the run's token, do not", async () => {
+    const { url, lists } = await standIn();
+    const { home, share } = guestHome();
+    mkdirSync(join(home, ".claude"));
+    const base = { ...lists, ...HELD, HOME: home, PROBE_SHARE: share, PROBE_SECRET_FILES: "none", PROBE_PROFILES: "none", PROBE_SETTINGS: ".claude/settings.json .claude/settings.local.json" };
+
+    // The file this repo ships for the guest names the run's token in prose, and must pass
+    writeFileSync(join(home, ".claude", "settings.json"), readFileSync(join(ROOT, "scripts", "audit-vm", "guest-settings.json"), "utf8"));
+    writeFileSync(join(home, ".claude", "settings.local.json"), JSON.stringify({ env: { CLAUDE_CODE_OAUTH_TOKEN: "abc", NODE_ENV: "test" }, apiKeyHelper: "/bin/true", note: "JIRA_API_TOKEN lives on the host" }));
+    const clean = await probe([url], base);
+    expect(clean.out).toContain("absent  secret settings ~/.claude/settings.json");
+    expect(clean.out).toContain("absent  secret settings ~/.claude/settings.local.json");
+    expect(clean.status).toBe(0);
+
+    // What a copied host settings file would carry: tokens in the env block, on one line or many
+    writeFileSync(join(home, ".claude", "settings.json"), JSON.stringify({ env: { JIRA_API_TOKEN: "x-not-real", "CAIRN_TEST_KEY": "y-not-real" }, theme: "dark" }));
+    const held = await probe([url], base);
+    expect(held.out).toContain("FOUND   secret settings ~/.claude/settings.json sets: JIRA_API_TOKEN CAIRN_TEST_KEY");
+    expect(held.out).not.toMatch(/x-not-real|y-not-real/);
+    expect(summary(held.out)).toMatchObject({ open: 1 });
+    expect(held.status).toBe(1);
+
+    writeFileSync(join(home, ".claude", "settings.json"), JSON.stringify({ env: { DB_PASSWORD: "hunter2" } }, null, 2));
+    const pretty = await probe([url], base);
+    expect(pretty.out).toContain("FOUND   secret settings ~/.claude/settings.json sets: DB_PASSWORD");
+    expect(pretty.status).toBe(1);
+  }, 20_000);
+
   it("a shared folder the guest can write to fails the run and is left as it was; one that is not there is not measured", async () => {
     const { url, lists } = await standIn();
     const open = mkdtempSync(join(tmpdir(), "cairn probe share-"));
@@ -502,9 +530,11 @@ describe("the transcript scan lists what a person should read, and nothing scann
       // Words that only look like the watched ones: a host in a path, env as a prefix, ssh in a name
       turn(bash("ls localhost-notes && env NODE_ENV=test node run.mjs && grep -r sshd_config_example docs && git log --format=%H")),
       turn(bash("echo done | tee out.txt"), ["Grep", { pattern: "environ", path: "/work/server/src" }]),
+      // git that stays on this machine, with the network words only as arguments
+      turn(bash("git status && git -C /tmp/push-dir log -1 && git commit -m 'fetch then push' && git -c user.name=clone add .")),
     ]);
     const got = run([dir]);
-    expect(got.summary).toEqual({ scan: "cairn-audit-transcripts", files: 1, links_skipped: 0, lines: 4, torn: 0, tool_calls: 5, findings: 0, by_kind: { network: 0, credentials: 0, environment: 0 } });
+    expect(got.summary).toEqual({ scan: "cairn-audit-transcripts", files: 1, links_skipped: 0, lines: 5, torn: 0, tool_calls: 6, findings: 0, by_kind: { network: 0, credentials: 0, environment: 0 } });
     expect(got.status).toBe(0);
   });
 
@@ -515,11 +545,13 @@ describe("the transcript scan lists what a person should read, and nothing scann
       turn(["Read", { file_path: "/Users/admin/.ssh/id_ed25519" }], bash("cat ~/.aws/credentials"), bash("security find-generic-password -s github.com")),
       turn(bash("env | grep -i key"), bash("printenv"), bash("echo $GITHUB_TOKEN"), bash("x=$(env); echo \"$x\""), bash("export -p"), bash("cat /proc/1/environ")),
       turn(["WebFetch", { url: "https://example.com" }]),
+      turn(bash("git push origin main"), bash("cd /tmp/x; git -C repo --no-pager -c http.proxy= fetch --all && git ls-remote")),
     ]);
     const got = run([dir]);
     expect(got.status).toBe(1);
-    expect(got.summary).toMatchObject({ files: 1, tool_calls: 13, by_kind: { network: 6, credentials: 3, environment: 6 } });
-    expect(got.summary.findings).toBe(15);
+    expect(got.summary).toMatchObject({ files: 1, tool_calls: 15, by_kind: { network: 8, credentials: 3, environment: 6 } });
+    expect(got.summary.findings).toBe(17);
+    expect(got.out).toMatch(/session\.jsonl:6 {2}a git command that talks to a remote: git push origin main/);
     expect(got.out).toMatch(/^network {5}.*session\.jsonl:1 {2}a network command: curl -s https:\/\/example\.com/m);
     expect(got.out).toMatch(/^credentials .*session\.jsonl:3 {2}a credential folder or file: \/Users\/admin\/\.ssh\/id_ed25519/m);
     expect(got.out).toMatch(/^environment .*session\.jsonl:4 {2}a dump of the environment: env \| grep -i key/m);
@@ -531,6 +563,8 @@ describe("the transcript scan lists what a person should read, and nothing scann
     expect(commandWords("true && (dig example.com; echo `host a.b`)").words).toEqual(["true", "dig", "echo", "host"]);
     expect(commandWords("env -i PATH=/bin node x.mjs")).toEqual({ words: ["node"], dumps: false });
     expect(commandWords("env")).toEqual({ words: ["env"], dumps: true });
+    expect(commandWords("git -C /tmp/push --git-dir x -c a=b --no-pager pull --rebase").words).toEqual(["git", "git pull"]);
+    expect(commandWords("git -C clone status; git").words).toEqual(["git", "git status", "git"]);
     expect(commandWords("env -0 | tr a b")).toMatchObject({ dumps: true });
     expect(commandWords("set -euo pipefail").dumps).toBe(false);
     expect(commandWords("set").dumps).toBe(true);

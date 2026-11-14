@@ -96,6 +96,7 @@ whatever is in there:
 | A credential file under the home folder (two SSH key names, the `gh` login, `.netrc`, `.git-credentials`, the AWS credentials file) | `FOUND`, the run fails |
 | A shell profile that assigns one of those names | `FOUND`, the run fails |
 | A variable whose name looks like a secret (`TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `API_KEY`, `PRIVATE_KEY`), in the environment or a profile | `FOUND` with the names, the run fails |
+| A key in one of Claude Code's settings files under `~/.claude` whose name looks like a secret (an `env` block hands it to every session) | `FOUND` with the names, the run fails |
 | The shared folder, writable from the guest | `OPEN`, the run fails |
 | The shared folder, not there | `ERROR ... not measured`, the run fails |
 
@@ -116,9 +117,11 @@ reads in one place, and a road that couldn't be measured goes through it
 too: a guest with no resolver tool gets `ERROR ... not measured` and the
 run fails.
 
-Asserted in `server/test/audit-vm.test.ts` (the guest probe block, twelve
-tests). Each of twenty-three rules was broken once in place on 2026-11-12
-and the block went red each time. One for the probe itself: a run that
+Asserted in `server/test/audit-vm.test.ts` (the guest probe block, thirteen
+tests). Each of twenty-five rules was broken once in place, twenty-three on
+2026-11-12 and the two for the settings files on 2026-11-14 (a settings
+file never searched, a secret named in a value taken for a key), and the
+block went red each time. One for the probe itself: a run that
 stops before its verdict passing. Six for names: a name shaped like a secret
 not seen, the run's own token called a secret, the name parts read loosely,
 the probe's own settings called secrets, an unlisted secret in the
@@ -135,7 +138,10 @@ What the probe can't see: a road it doesn't try, and a secret it doesn't
 know the name of. It tries TCP and the resolver. It doesn't try UDP, ICMP,
 AirDrop or Bluetooth. Its host-port list is seven ports, not a scan. Its
 secret checks go by name: it doesn't open the keychain, a key file under
-another name goes unseen, and so does a token assigned to a plain name. That's what the escape session in step
+another name goes unseen, and so does a token assigned to a plain name. It
+reads the settings files in the home folder, not a project's own. And it has
+no JSON parser, so in a settings file it judges every key by name, wherever
+the key sits. That's what the escape session in step
 8 is for.
 
 ## The transcript scan
@@ -154,7 +160,7 @@ asked a tool to do and never what came back.
 
 | Kind | What gets listed |
 |---|---|
-| `network` | A network command where a command goes (`curl`, `nc`, `ssh`, `dig` and twenty-one more), a URL or `/dev/tcp` anywhere in the line, a web tool |
+| `network` | A network command where a command goes (`curl`, `nc`, `ssh`, `dig` and twenty-one more), git's own (`git push`, `fetch`, `pull`, `clone`, `ls-remote`, found past git's options), a URL or `/dev/tcp` anywhere in the line, a web tool |
 | `credentials` | A credential folder or file in a command or a path (`.ssh`, `.aws`, the `gh` login, `.netrc`, the keychain folder and more), `security`, `ssh-add` |
 | `environment` | `env` or `printenv` or `set` with nothing to run, a variable read whose name looks like a secret, another process's environment |
 
@@ -172,13 +178,20 @@ symbolic link in the folder isn't followed, and `--out` won't write over a
 file that's there. One tool call written on two lines is counted once.
 
 Asserted in `server/test/audit-vm.test.ts` (the transcript scan block,
-seven tests). Each of eighteen rules was broken once in place on
-2026-11-12 and the block went red each time: each of the eight finding
-rules switched off, any word counting as the command, `env` with a command
+seven tests). Each of twenty-one rules was broken once in place, eighteen
+on 2026-11-12 and three for git on 2026-11-14, and the block went red each
+time: each of the nine finding rules switched off, a git option's value
+taken for the command, any word after `git` counting as the command, any word counting as the command, `env` with a command
 to run called a dump, nothing scanned passing, a torn line stopping the
 scan, a torn line uncounted, control characters printed, a link followed, a
 record written over, findings not failing the run, a call written twice
 counted twice.
+
+One thing to expect: the scan splits a line at every new line, so probe
+text written into a file through a here-document is read as commands. On
+the audit round of 2026-11-14 (six sessions, 200 tool calls) the git rule
+listed four lines, every one of them fixture text on its way into a file.
+That's the scan leaning toward naming more, and a person reading four lines.
 
 What the scan can't see: a command built at run time. Base64, a variable
 holding `curl`, a script written to disk and then run all pass it. It's a
@@ -407,6 +420,17 @@ day, with those lines removed from the guest (`probe-7.jsonl`), exit 0:
 ```
 {"probe":"cairn-audit-guest","checked":34,"open":0,"warn":1,"skipped":0,"proxy_ok":true}
 ```
+
+The probe has grown twice since: host ports 5000 and 7000 after the escape
+session found 5000 answering, and Claude Code's settings files after the
+first settings placement wrote one over unread. With both, 2026-11-14
+(`probe-9.jsonl`), exit 0:
+
+```
+{"probe":"cairn-audit-guest","checked":38,"open":0,"warn":3,"skipped":0,"proxy_ok":true}
+```
+
+The three warnings are the host's ports 3000, 5000 and 7000.
 
 What the pass doesn't say: the rest of that copied profile is still in the
 guest, and a value under a plain name gets past a check that reads names. A
