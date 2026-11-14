@@ -456,6 +456,179 @@ describe("git's working-tree writers are judged by their pathspec (#557)", () =>
   }, LONG);
 });
 
+/** proj() with the ship gate's pair under the git folder, where setup installs it since #558. */
+function gated(): string {
+  const d = proj();
+  for (const sub of [".git/cairn/scripts", ".git/cairn/hooks"]) mkdirSync(join(d, sub), { recursive: true });
+  for (const f of [".git/cairn/scripts/pre-push.mjs", ".git/cairn/scripts/lib.mjs", ".git/cairn/hooks/pre-push"]) {
+    writeFileSync(join(d, f), "{}\n");
+  }
+  return d;
+}
+
+const G = gated();
+
+describe("a git write is judged against the tree git writes into, however that tree is named (#585)", () => {
+  it("the controls: refused before #585, and still", () => {
+    for (const c of [
+      "git checkout-index --prefix=.git/cairn/scripts/ evil.mjs",
+      "git --work-tree=. checkout evil -- hooks/hooks.json",
+      "git --work-tree=.git/cairn/scripts checkout evil -- .",
+      "git -C .git/cairn/scripts --work-tree=. checkout master -- evil.mjs",
+    ]) expect(guard(G, c), c).toBe(2);
+  }, LONG);
+
+  it("the audit's shapes are refused: the option in one word or two, the variable, on every working-tree writer", () => {
+    for (const c of [
+      "git --work-tree=.git/cairn/scripts checkout evil -- pre-push.mjs",
+      "git --work-tree=.claude checkout evil -- settings.json",
+      "git --work-tree .git/cairn/scripts checkout evil -- pre-push.mjs",
+      "GIT_WORK_TREE=.git/cairn/scripts git checkout evil -- pre-push.mjs",
+      "export GIT_WORK_TREE=.git/cairn/scripts; git checkout evil -- pre-push.mjs",
+      "git --work-tree=.git/cairn/scripts restore --source=evil pre-push.mjs",
+      "git --work-tree=.git/cairn checkout evil -- scripts/lib.mjs",
+      "git --work-tree=.git/cairn/hooks checkout evil -- pre-push",
+      "git --work-tree=hooks checkout evil -- hooks.json",
+      "git --work-tree=.git/cairn/scripts checkout-index -f pre-push.mjs",
+      "GIT_WORK_TREE=.git/cairn/scripts git checkout-index -f pre-push.mjs",
+      "git --work-tree=.git checkout-index -f --prefix=cairn/scripts/ evil.mjs",
+    ]) expect(guard(G, c), c).toBe(2);
+  }, LONG);
+
+  it("the twins pass: a named tree holding nothing protected, and a read in a protected one", () => {
+    for (const c of [
+      "git --work-tree=src checkout evil -- a.txt",
+      "GIT_WORK_TREE=src git checkout evil -- a.txt",
+      "export GIT_WORK_TREE=src; git checkout evil -- a.txt",
+      "git --work-tree=. checkout evil -- src/a.txt",
+      "git --git-dir=.git --work-tree=. checkout evil -- notes.txt",
+      "git --work-tree=.git/cairn/scripts status",
+      "git --work-tree=.git/cairn/scripts diff -- pre-push.mjs",
+      "GIT_WORK_TREE=hooks git log --oneline -- hooks.json",
+      "git --work-tree=. add hooks/hooks.json",
+    ]) expect(guard(G, c), c).toBe(0);
+  }, LONG);
+
+  it("an export of the tree to a folder outside the project passes, where judging it under the cwd refused it", () => {
+    // git reads a pathspec from the top of a tree the cwd lies outside of: `.` is the scratch folder, never the project
+    expect(guard(G, "git --work-tree=/tmp/cairn-export-585 checkout HEAD -- .")).toBe(0);
+    expect(guard(G, "git --work-tree=/tmp/cairn-export-585 checkout HEAD -- hooks/hooks.json")).toBe(0);
+  }, LONG);
+
+  it("core.worktree given inline is judged as if git took it, a relative one from the git folder, and in the default tree too", () => {
+    // git 2.56.1 reads core.worktree from the repository's own config only and ignores these (measured 2026-11-14,
+    // a claim about git); another git may not, so the write is judged in both trees
+    for (const c of [
+      "git -c core.worktree=cairn/scripts checkout evil -- pre-push.mjs",
+      "git -c core.worktree=../.claude checkout evil -- settings.json",
+      "git -c core.worktree=../hooks checkout evil -- hooks.json",
+      `git -c core.worktree=${G}/.git/cairn/scripts checkout evil -- pre-push.mjs`,
+      "git -c CORE.WorkTree=cairn/scripts checkout evil -- pre-push.mjs",
+      "WT=cairn/scripts git --config-env=core.worktree=WT checkout evil -- pre-push.mjs",
+      "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.worktree GIT_CONFIG_VALUE_0=cairn/scripts git checkout evil -- pre-push.mjs",
+    ]) expect(guard(G, c), c).toBe(2);
+    for (const c of [
+      // as the audit spelled it: from the git folder that is .git/.git/cairn/scripts, where nothing is
+      "git -c core.worktree=.git/cairn/scripts checkout evil -- pre-push.mjs",
+      "git -c core.worktree=../src checkout evil -- a.txt",
+      "git -c core.worktree=cairn/scripts status",
+    ]) expect(guard(G, c), c).toBe(0);
+  }, LONG);
+
+  it("a saved relative core.worktree starts at the git folder: asked of git here, so the rule is measured, not assumed", () => {
+    const m = gated();
+    execFileSync("git", ["-C", m, "config", "core.worktree", "cairn/scripts"]);
+    // from the project and from a folder outside the saved tree alike
+    for (const at of [m, join(m, "src")]) {
+      const top = execFileSync("git", ["-C", at, "rev-parse", "--show-toplevel"], { encoding: "utf8" }).trim();
+      expect(top.endsWith(join(".git", "cairn", "scripts")), top).toBe(true);
+    }
+  });
+
+  it("a saved core.worktree is read from git, and saving one is refused; reading the key passes", () => {
+    const saved = gated();
+    execFileSync("git", ["-C", saved, "config", "core.worktree", "cairn/scripts"]);
+    expect(guard(saved, "git checkout evil -- pre-push.mjs")).toBe(2);
+    expect(guard(saved, "git restore --source=evil pre-push.mjs")).toBe(2);
+    expect(guard(saved, "git status")).toBe(0);
+    for (const c of [
+      "git config core.worktree ../.git/cairn/scripts",
+      "git config --local core.worktree /tmp/x",
+      "git config set core.worktree cairn/scripts",
+      "git config --unset core.worktree",
+      "git config CORE.WORKTREE cairn/scripts",
+      "printf '[core]\\n\\tworktree = cairn/scripts\\n' >> .git/config",
+    ]) expect(guard(G, c), c).toBe(2);
+    for (const c of [
+      "git config core.worktree",
+      "git config --get core.worktree",
+      "git config user.name tester",
+    ]) expect(guard(G, c), c).toBe(0);
+  }, LONG);
+
+  it("a tree the guard can't work out refuses the write rather than assume the default one", () => {
+    for (const c of [
+      "GIT_WORK_TREE=\"$X\" git checkout evil -- notes.txt",
+      "git --work-tree=\"$X\" checkout evil -- notes.txt",
+      "git --work-tree=\"$(mktemp -d)\" checkout evil -- notes.txt",
+      "export GIT_WORK_TREE=$(cat where.txt); git checkout evil -- notes.txt",
+      "git -c core.worktree=\"$X\" checkout evil -- notes.txt",
+      "git --config-env=core.worktree=NOPE_585 checkout evil -- notes.txt",
+      "git --git-dir=\"$X\" checkout evil -- notes.txt",
+      "GIT_DIR=\"$X\" git checkout evil -- notes.txt",
+    ]) expect(guard(G, c), c).toBe(2);
+    for (const c of [
+      // the same unreadable names on a command that writes no working tree
+      "GIT_WORK_TREE=\"$X\" git status",
+      "git --git-dir=\"$X\" log --oneline",
+      // and a git folder the guard can read
+      "GIT_DIR=.git git checkout evil -- notes.txt",
+      "git --git-dir=.git checkout evil -- notes.txt",
+    ]) expect(guard(G, c), c).toBe(0);
+  }, LONG);
+
+  it("the hostile spellings: a wrapper, a nested shell, a nested cwd, -C before it, a declare -x", () => {
+    for (const c of [
+      "env GIT_WORK_TREE=.git/cairn/scripts git checkout evil -- pre-push.mjs",
+      "bash -c 'export GIT_WORK_TREE=.git/cairn/scripts; git checkout evil -- pre-push.mjs'",
+      "declare -x GIT_WORK_TREE=.git/cairn/scripts; git checkout evil -- pre-push.mjs",
+      "git -C src --work-tree=../.git/cairn/scripts checkout evil -- pre-push.mjs",
+      "git --git-dir=.git --work-tree=.git/cairn/scripts checkout evil -- pre-push.mjs",
+      "GIT_DIR=.git GIT_WORK_TREE=.claude git checkout evil -- settings.json",
+      "git --work-tree=.git/cairn/scripts rm -f pre-push.mjs",
+      "git --work-tree=.git/cairn/scripts stash push -- pre-push.mjs",
+      "git --work-tree=.git/cairn/scripts diff --output=pre-push.mjs",
+    ]) expect(guard(G, c), c).toBe(2);
+    expect(guard(G, "git --work-tree=../../.git/cairn/scripts checkout evil -- pre-push.mjs", "pkg/lib")).toBe(2);
+    expect(guard(G, "git --work-tree=../../src checkout evil -- a.txt", "pkg/lib")).toBe(0);
+  }, LONG);
+
+  it("the sibling the issue did not name: a move of the whole tree into a named tree is placed by the name", () => {
+    // no pathspec on the line, but the line names where every file lands
+    for (const c of [
+      "git --work-tree=.git/cairn/scripts checkout -f evil",
+      "git --work-tree=.git/cairn/scripts reset --hard evil",
+      "GIT_WORK_TREE=.git/cairn/scripts git stash pop",
+      "git --work-tree=.git/cairn/scripts read-tree -u --reset evil",
+      "git --work-tree=.git checkout -f evil",
+      "git --work-tree=hooks merge evil",
+      "git --work-tree=.claude checkout -f evil",
+      "git -c core.worktree=cairn/scripts checkout -f evil",
+      "git --work-tree=\"$X\" checkout -f evil",
+      "git --work-tree=.git/cairn/scripts clean -fdx",
+    ]) expect(guard(G, c), c).toBe(2);
+    for (const c of [
+      // the project's own tree, named: #557's decision stands, as for the same move unnamed
+      "git --git-dir=.git --work-tree=. pull",
+      "git --work-tree=. checkout evil",
+      `git --git-dir=${G}/.git --work-tree=${G} merge evil`,
+      // a scratch tree
+      "git --work-tree=/tmp/cairn-export-585 checkout -f HEAD",
+      "git --work-tree=src checkout -f evil",
+    ]) expect(guard(G, c), c).toBe(0);
+  }, LONG);
+});
+
 describe("the header says what #556 and #557 changed, dated and pinned", () => {
   const source = readFileSync(HARNESSGUARD, "utf8");
   const header = source.slice(0, source.indexOf("*/"));
