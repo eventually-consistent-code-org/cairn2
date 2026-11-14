@@ -2049,7 +2049,10 @@ a command line of its own: `man -P` / `--pager`, `gh alias set --shell`
 a word that isn't a `gh` command is an extension or alias, an unknown
 program judged like any runner; and a pager variable set on the line
 (`PAGER=`, `MANPAGER=`, `GIT_PAGER=`, `GH_PAGER=`) runs on the `man`,
-`git` or `gh` it rides on. `man git-reset`, `gh pr create --body "…"`,
+`git` or `gh` it rides on, and so does any other variable a program
+runs as a command (`GIT_EDITOR=`, `GIT_SEQUENCE_EDITOR=`,
+`GIT_EXTERNAL_DIFF=`, `GIT_SSH_COMMAND=`, `EDITOR=`, `VISUAL=`, less's
+`LESSOPEN=`, #586). `man git-reset`, `gh pr create --body "…"`,
 `GIT_PAGER=cat git log` and `rg --pre-glob` stay allowed. An MCP tool's
 command line is read the same way (see *Which tools
 the guards see*, below). Quoted text that only mentions git never trips
@@ -2297,7 +2300,11 @@ into `.claude/skills` or `~/.claude/skills` — the install line a skill
 README carries, which can plant a plugin with hooks and MCP servers of
 its own — is refused while one into `src/`, `/tmp` or the project root
 passes; `find -delete` or `-exec` over them; paths piped into
-`xargs`; the file a wrapper writes itself (`time -o`, `script`'s
+`xargs`; the command line a git option, verb or config key carries
+(`git rebase --exec`, `git bisect run`, `git submodule foreach`,
+`git -c core.editor=…`, a `git config core.editor …` that saves one,
+#586), read as a line of its own, so `git rebase --exec 'npm test'`
+passes and one that spells a protected write is refused; the file a wrapper writes itself (`time -o`, `script`'s
 typescript); and all of these inside wrappers and the same program
 runners the run guard reads through — including the off-table backstop,
 so a write behind `op run --`, `bundle exec`, `pnpm exec`, `uv run` or

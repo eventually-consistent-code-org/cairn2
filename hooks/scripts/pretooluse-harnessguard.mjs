@@ -123,7 +123,8 @@
  *   (echo, grep, cat ...) runs none of them, but the one option that runs a
  *   program is read as a command line (#315: man -P, rg --pre, gh alias set
  *   --shell, a gh extension ...), and so is a pager variable set on the
- *   line (PAGER=, MANPAGER=, GIT_PAGER= ...). A
+ *   line (PAGER=, MANPAGER=, GIT_PAGER= ...), or any other variable a
+ *   program runs as a command (GIT_EDITOR=, GIT_EXTERNAL_DIFF= ..., #586). A
  *   relative path is judged from every folder a cd, env -C or git -C on the
  *   line can reach (#258); after a cd it can't follow, refused. A git -C or
  *   tar -C value is read like a cd target (#318): ~, $HOME and $PWD spelled
@@ -262,11 +263,42 @@
  *   Not seen, dated 2026-11-05 (#508): a renamed copy of setup run directly,
  *   and setup started from an interpreter. Pinned by hooks.test.ts "(#508)".
  *
- *   Not seen, dated 2026-11-05 (#506, by decision: the filed scope is the
- *   pointer, and refusing every key below would refuse daily configuration):
- *   a git config key other than the pointer that names a program git runs
- *   later -- core.fsmonitor, core.sshCommand, a `!` alias running a program
- *   the line doesn't write. Pinned by hooks.test.ts "(#506)".
+ *   Not seen, dated 2026-11-05 (#506), re-read 2026-11-14 (#586): a program
+ *   a git config key other than the pointer names for git to run later,
+ *   when the line doesn't spell what it writes -- `git config core.fsmonitor
+ *   /tmp/x`, core.sshCommand, a `!` alias running a script. Since #586 the
+ *   value of such a key is read as a command line, saved by `git config` or
+ *   given with -c, so a write the value spells is refused and the key itself
+ *   never is: refusing the key would refuse daily configuration. Pinned by
+ *   hooks.test.ts "(#506)" and harnessguard-wrappers.test.ts "(#586)".
+ *
+ *   The command lines git carries (#586): git runs the value of some
+ *   options, variables and config keys as a program, and each is read as a
+ *   command line of its own, the way a pager's is (#315) -- judged, never
+ *   refused for being there, so `git rebase --exec 'npm test'` and
+ *   `GIT_EDITOR=true git commit --amend` pass. Three tables, the next
+ *   carrier a row in one: the variables (shell-words.mjs PAGER_VARS:
+ *   GIT_EDITOR, GIT_SEQUENCE_EDITOR, VISUAL, EDITOR, GIT_EXTERNAL_DIFF,
+ *   GIT_SSH_COMMAND, GIT_SSH, GIT_ASKPASS, SSH_ASKPASS, GIT_PROXY_COMMAND,
+ *   and less's LESSOPEN and LESSCLOSE); the options and verbs (git-effects.mjs
+ *   COMMAND_OPTS and COMMAND_VERBS: rebase --exec and -x, difftool --extcmd
+ *   and -x, filter-branch's filters, grep's pager, the far end's program on
+ *   clone, fetch, pull, push and archive, the words after `bisect run` and
+ *   `submodule foreach`, with `$toplevel` spelled as git sets it); and the
+ *   config keys (COMMAND_KEYS: core.editor, core.pager, sequence.editor,
+ *   diff.external, core.sshCommand and kin), read wherever the command gets
+ *   them -- -c, --config-env, GIT_CONFIG_COUNT -- and when `git config`
+ *   saves one. An `ext::` remote is the command it names. Asserted:
+ *   harnessguard-wrappers.test.ts "(#586)", harnessguard-writers.test.ts
+ *   "(#586)".
+ *
+ *   Not seen, dated 2026-11-14 (#586, by the decision of #289; pinned by
+ *   harnessguard-wrappers.test.ts "(#586)"): a program a carrier names
+ *   without spelling its write (`--exec ./ci.sh`, `GIT_EDITOR=/tmp/x`); a
+ *   value only the run knows, read as typed; the file less is handed
+ *   standing in for `%s` in its filter; a relative path in a foreach
+ *   command, judged where git stands and at the top of the tree, never in
+ *   each submodule's folder.
  *
  *   The ship gate's own folders (#492): the hook git runs is a thin caller,
  *   so protecting the caller and not what it calls left the body an ordinary
@@ -512,7 +544,7 @@ import {
   overBudget, pagerCommands, printedText, quoteWord, readBudget, runnerCommands, scriptSource, seedVars, shellCommandString,
   shellSegments, spellWords, stdinLines, suCommandString, toolCommandLines, tooDeep, unreadWhy, unwrap,
 } from "./shell-words.mjs";
-import { SHELL_ALIAS, aliasWords, envConfig, parseInvocation, resolveAlias } from "./git-effects.mjs";
+import { SHELL_ALIAS, aliasWords, carriedCommands, envConfig, parseInvocation, resolveAlias, runsCommand } from "./git-effects.mjs";
 import { projectRoots } from "./lib.mjs";
 import { OWNER_ONLY_KEYS, OWNER_ONLY_SAFE } from "./owner-keys.mjs";
 
@@ -2977,6 +3009,10 @@ function gitConfigTargets(rest, seg, ctx, add, out) {
     if (keyed[1].startsWith("!")) out.push(...shellAliasTargets(keyed[1].slice(1), ctx.dir, ctx));
     else gitTargets(aliasWords(keyed[1]), seg, ctx, add, out);
   }
+  // #586 -- a key whose value git runs as a command, saved: judged as that command, the way a saved alias is
+  if (runsCommand(key) && keyed[1] !== undefined && !section) {
+    gather(out, shellAliasTargets(keyed[1].replace(/^!/, ""), ctx.dir, ctx));
+  }
   // a section renamed onto one holds the same key under the new name
   const onto = section && keyed[1] !== undefined ? keyed[1] : null;
   const pointer = could(key, HOOKS_PATH_KEY) || POINTER_KEY.test(fold(key)) ||
@@ -3070,13 +3106,15 @@ function unspelled(word, ctx) {
 /**
  * A `!` alias's body, read as a line (#506): git runs it in a shell from the
  * top of the worktree, so it is judged there and from the folder the command
- * stands in, under the variables the line gave it.
+ * stands in, under the variables the line gave it. Any other command line
+ * git carries is read the same way (#586); `more` holds the assignments git
+ * itself makes for it (`toplevel` in a `submodule foreach`).
  */
-function shellAliasTargets(line, dir, ctx) {
+function shellAliasTargets(line, dir, ctx, more = []) {
   if (ctx.depth >= MAX_NEST) return [{ deep: true }];
   const out = [];
   for (const at of new Set([dir, gitRoot(dir)])) {
-    out.push(...lineTargets(line, at, ctx.depth + 1, { walk: ctx.walk, vars: assignVars(ctx.assigns ?? [], ctx.vars, SPELL) }));
+    out.push(...lineTargets(line, at, ctx.depth + 1, { walk: ctx.walk, vars: assignVars([...(ctx.assigns ?? []), ...more], ctx.vars, SPELL) }));
   }
   return out;
 }
@@ -3175,6 +3213,20 @@ function gitTargets(args, seg, ctx, add, out) {
   const { inv, dir } = gitInvocation(words, ctx);
   const { sub } = inv;
   const rest = inv.paths.length ? [...inv.args, "--", ...inv.paths] : inv.args;
+  // #585 -- the tree git writes into, however the line names it: asked once,
+  // and only by a command that places a write
+  let trees = null;
+  const tree = () => (trees ??= writeTrees(inv, dir, ctx));
+  // #586 -- the command lines this one carries, each read as a line the way
+  // a pager's is (#315): an option's value (rebase --exec), the words after
+  // bisect run or submodule foreach, a program-naming config key given inline.
+  // Read, never refused for being there: `--exec 'npm test'` writes nothing.
+  for (const c of carriedCommands(inv)) {
+    const line = c.line ?? (c.words.length === 1 ? c.words[0] : c.words.map(quoteWord).join(" "));
+    const tops = c.top ? tree().tops.filter((t) => !isLost(t)) : [];
+    if (!tops.length) gather(out, shellAliasTargets(line, dir, ctx));
+    for (const t of tops) gather(out, shellAliasTargets(line, dir, ctx, [`${c.top}=${t}`]));
+  }
   if (sub === SHELL_ALIAS) {
     // git hands a shell alias the words typed after it
     out.push(...shellAliasTargets([inv.shell, ...rest.map(quoteWord)].join(" "), dir, ctx));
@@ -3193,12 +3245,9 @@ function gitTargets(args, seg, ctx, add, out) {
   // #557 -- a pathspec laid over the working tree: the path it names, and a
   // folder holding a protected place, the way a removal of that folder is
   // judged, since the tree git lays there replaces everything under it
-  // #585 -- under the tree git writes into, however the line names it: asked
-  // once, and only by a command that places a write. A path is read from the
-  // folder git stands in while that lies in the tree, and from the top of the
-  // tree when it lies outside (git moves there first) or the pathspec says top.
-  let trees = null;
-  const tree = () => (trees ??= writeTrees(inv, dir, ctx));
+  // #585 -- under the tree git writes into: a path is read from the folder
+  // git stands in while that lies in the tree, and from the top of the tree
+  // when it lies outside (git moves there first) or the pathspec says top.
   const from = (top = false) => [...new Set(tree().tops.map((t) => (top || !inTree(t, dir) ? t : dir)))];
   const lay = (a) => {
     const { path, top } = pathspec(a);

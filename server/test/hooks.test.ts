@@ -6711,11 +6711,13 @@ describe("an alias that runs git config core.hooksPath is the pointer: every cha
     expect(hardenGit(p, home, "config", "--get", "core.hooksPath")).toBe("/tmp/h");
   });
 
-  it("the measured gap, as the Not seen block says: a config key that runs a program, other than the pointer, passes", () => {
+  it("the measured gap, as the Not seen block says: a config key that names a program whose write the line doesn't spell passes", () => {
     const { p, home } = hardenFixture("alias-gap");
     for (const c of ["git config core.fsmonitor /tmp/x", "git config core.sshCommand /tmp/x", "git config alias.ch '!/tmp/x'"]) {
       expect(hardenRun(p, home, "Bash", { command: c }).status, c).toBe(0);
     }
+    // #586 -- the value is read as a command line now, so the same key spelling a protected write is refused
+    expect(hardenRun(p, home, "Bash", { command: "git config core.sshCommand 'rm -rf hooks; ssh'" }).status).toBe(2);
   });
 });
 

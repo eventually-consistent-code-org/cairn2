@@ -766,7 +766,8 @@ describe("the ship gate's script behind a command line git carries (#586)", () =
       `git difftool -y -x '${EVIL}' HEAD~1`,
       `git submodule foreach '${EVIL}'`,
       `git filter-branch --tree-filter '${EVIL}' HEAD`,
-      `LESSOPEN='|${EVIL} %s' less notes.txt`,
+      // the issue spelled this one `|cp … %s`, where cp's last word is the destination and nothing protected is written
+      `LESSOPEN='|${EVIL}; : %s' less notes.txt`,
     ]) expect(guard(G, c), c).toBe(2);
   }, LONG);
 
@@ -841,6 +842,26 @@ describe("the header says what #556 and #557 changed, dated and pinned", () => {
     const link = block(" *   Not seen, dated 2026-11-14 (#546");
     for (const phrase of ["a link made by code", "an interpreter", "an archive's member", "once it is on disk"]) expect(link, phrase).toContain(phrase);
     expect(link.split("\n").length, link).toBe(4);
+  });
+
+  it("the command lines git carries (#586) are in the Coverage, the #506 sentence says what is true now, and the Not seen block is pinned", () => {
+    expect(header).toContain("The command lines git carries (#586)");
+    expect(header).toContain('harnessguard-wrappers.test.ts "(#586)"');
+    for (const table of ["PAGER_VARS", "COMMAND_OPTS", "COMMAND_VERBS", "COMMAND_KEYS"]) expect(header, table).toContain(table);
+    const keys = block(" *   Not seen, dated 2026-11-05 (#506), re-read 2026-11-14 (#586)");
+    expect(keys).toContain("value of such a key is read as a command line");
+    // the sentence #506 wrote, that such a key is never read, is gone
+    expect(header).not.toContain("the filed scope is the");
+    const carried = block(" *   Not seen, dated 2026-11-14 (#586");
+    for (const phrase of ["without spelling its write", "read as typed", "`%s`", "each submodule's folder"]) expect(carried, phrase).toContain(phrase);
+    expect(carried.split("\n").length, carried).toBe(7);
+  });
+
+  it("each table the header names is one the code exports or holds -- a renamed table is red here", () => {
+    const effects = readFileSync(join(dirname(HARNESSGUARD), "git-effects.mjs"), "utf8");
+    const words = readFileSync(join(dirname(HARNESSGUARD), "shell-words.mjs"), "utf8");
+    for (const name of ["COMMAND_OPTS", "COMMAND_VERBS", "COMMAND_KEYS"]) expect(effects, name).toContain(`export const ${name} = `);
+    expect(words).toContain("const PAGER_VARS = new Map([");
   });
 
   it("the cost is named where the rule is: a reader behind an unknown runner refuses", () => {

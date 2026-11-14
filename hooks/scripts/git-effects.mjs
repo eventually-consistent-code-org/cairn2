@@ -26,6 +26,10 @@
  *   and sideDoor read a gh, curl or wget line for a merge, a ref write or
  *   a release at GitHub's API, as the one moves-shared-ref the guard
  *   gates by the same two rules as a push.
+ *   And a git line can carry a command line of its own (#586): COMMAND_OPTS,
+ *   COMMAND_VERBS and COMMAND_KEYS say which option, verb or config key
+ *   does, and carriedCommands reads them off an invocation for the harness
+ *   guard to judge (asserted: harnessguard-wrappers.test.ts "(#586)").
  *
  * removeWhen: the run guard meets its own removeWhen -- it is this
  *   module's only reader.
@@ -930,6 +934,141 @@ export function effectLine(inv, cause) {
   const others = effectsOf(inv).filter((e) => e !== cause.effect && e !== READ_ONLY);
   const via = inv.alias === undefined ? "" : `, via alias \`${inv.alias}\``;
   return `  effect: ${cause.effect}, from \`${cause.flag}\`${via}` + (others.length ? `; also ${others.join(", ")}.` : ".");
+}
+
+// The command lines a git line carries (#586)
+
+/**
+ * The options whose value git runs as a command (#586), one row each: the
+ * subcommands that take it, its long spellings (read shortened, as git's
+ * parser allows), its short letter, the subcommand's other short letters
+ * that take a value (so a letter standing in one's value is never read as
+ * this one), and `joined` for a value that only ever rides on the option
+ * itself. The far end's program counts: for a remote that is a local path,
+ * git runs it here. The next such option is a row.
+ */
+export const COMMAND_OPTS = Object.freeze([
+  { subs: ["rebase"], longs: ["--exec"], letter: "x", valued: "sX" },
+  { subs: ["difftool"], longs: ["--extcmd"], letter: "x", valued: "t" },
+  { subs: ["filter-branch"], longs: ["--setup", "--env-filter", "--tree-filter", "--index-filter", "--parent-filter",
+    "--msg-filter", "--commit-filter", "--tag-name-filter"] },
+  { subs: ["grep"], longs: ["--open-files-in-pager"], letter: "O", valued: "eEfABCm", joined: true },
+  { subs: ["clone", "fetch", "pull", "ls-remote", "fetch-pack"], longs: ["--upload-pack"] },
+  { subs: ["clone", "ls-remote"], letter: "u", valued: "obcj" },
+  { subs: ["ls-remote", "fetch-pack", "push", "send-pack", "archive"], longs: ["--exec"] },
+  { subs: ["push", "send-pack"], longs: ["--receive-pack"] },
+  { subs: ["send-email"], longs: ["--sendmail-cmd", "--smtp-server", "--to-cmd", "--cc-cmd", "--header-cmd"] },
+]);
+
+/**
+ * The verbs after which a subcommand's remaining words are a command git
+ * runs (#586): `bisect run CMD ARG...`, `submodule foreach [--recursive] CMD
+ * ARG...`. `top` is the variable git sets to the top of the working tree in
+ * that command's environment.
+ */
+export const COMMAND_VERBS = Object.freeze([
+  { sub: "bisect", verb: "run" },
+  { sub: "submodule", verb: "foreach", top: "toplevel" },
+]);
+
+/**
+ * The config keys whose value git runs as a command (#586), matched against
+ * the key in lower case: the editors and pagers, the external diff and the
+ * per-driver and per-tool commands, the filters, the programs git reaches a
+ * remote, a credential or a signature through, and the hooks of its own
+ * transfer. A value may be a plain word (`true`, `store`, `vimdiff`): read as
+ * a command line it writes nothing, and passes.
+ */
+export const COMMAND_KEYS = Object.freeze([
+  /^core\.(?:editor|pager|sshcommand|askpass|fsmonitor|gitproxy|alternaterefscommand)$/,
+  /^sequence\.editor$/,
+  /^pager\.[^.]+$/,
+  /^diff\.external$/,
+  /^diff\..+\.(?:textconv|command)$/,
+  /^(?:difftool|mergetool|browser|man|guitool)\..+\.cmd$/,
+  /^merge\..+\.driver$/,
+  /^filter\..+\.(?:clean|smudge|process)$/,
+  /^credential\.(?:.+\.)?helper$/,
+  /^gpg\.(?:.+\.)?program$/,
+  /^uploadpack\.packobjectshook$/,
+  /^remote\..+\.(?:uploadpack|receivepack)$/,
+  /^submodule\..+\.update$/,
+  /^interactive\.difffilter$/,
+  /^sendemail\.(?:sendmailcmd|smtpserver|tocmd|cccmd|headercmd)$/,
+  /^trailer\..+\.(?:command|cmd)$/,
+]);
+
+/** True for a config key whose value git runs as a command (#586), in any letter case. */
+export function runsCommand(key) {
+  const k = String(key).toLowerCase();
+  return COMMAND_KEYS.some((re) => re.test(k));
+}
+
+/** Every value `args` give one COMMAND_OPTS row: `--long=V`, `--long V`, `-x V`, `-xV`, or ending a cluster (`-ix V`). */
+function carriedValues(args, { longs = [], letter = "", valued = "", joined = false }) {
+  const out = [];
+  for (let k = 0; k < args.length; k++) {
+    const a = args[k];
+    if (a.startsWith("--")) {
+      const eq = a.indexOf("=");
+      const name = eq < 0 ? a : a.slice(0, eq);
+      if (name.length < 3 || !longs.some((n) => n.startsWith(name))) continue;
+      if (eq >= 0) out.push(a.slice(eq + 1));
+      else if (!joined && k + 1 < args.length) out.push(args[++k]);
+      continue;
+    }
+    if (!letter || !/^-[^-]/.test(a)) continue;
+    for (let c = 1; c < a.length; c++) {
+      const last = c === a.length - 1;
+      if (a[c] === letter) {
+        if (!last) out.push(a.slice(c + 1));
+        else if (!joined && k + 1 < args.length) out.push(args[++k]);
+        break;
+      }
+      if (valued.includes(a[c])) {
+        if (last) k++; // its value is the next word
+        break;
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Every command line one invocation carries (#586), each { line } for a
+ * value git hands a shell, or { words, top } for a command given word by
+ * word -- the reader joins those, since one word alone is a shell line to
+ * `submodule foreach`. Read off COMMAND_OPTS, COMMAND_VERBS and
+ * COMMAND_KEYS: an option's value on the subcommand git runs, the words
+ * after `bisect run` or `submodule foreach`, the value of a program-naming
+ * key in `configs` (so -c, --config-env and GIT_CONFIG_COUNT alike, a `!` in
+ * front taken off), and the command an `ext::` remote names. A value is
+ * handed back whatever it holds: the reader judges it, and `true` or `npm
+ * test` is judged harmless.
+ */
+export function carriedCommands(inv) {
+  const out = [];
+  for (const row of COMMAND_OPTS) {
+    if (row.subs.includes(inv.sub)) for (const line of carriedValues(inv.args, row)) out.push({ line });
+  }
+  const all = inv.paths.length ? [...inv.args, "--", ...inv.paths] : inv.args;
+  for (const row of COMMAND_VERBS) {
+    if (row.sub !== inv.sub) continue;
+    const at = all.findIndex((w) => !w.startsWith("-"));
+    if (at < 0 || all[at] !== row.verb) continue;
+    const words = all.slice(at + 1);
+    while (words.length && words[0].startsWith("-")) words.shift();
+    if (words.length) out.push({ words, top: row.top });
+  }
+  for (const c of inv.configs) {
+    const eq = c.indexOf("=");
+    if (eq > 0 && runsCommand(c.slice(0, eq))) out.push({ line: c.slice(eq + 1).replace(/^!/, "") });
+  }
+  for (const w of all) {
+    const ext = /^ext::([^]+)$/.exec(w);
+    if (ext) out.push({ line: ext[1] });
+  }
+  return out.filter((c) => (c.line === undefined ? true : c.line.trim() !== ""));
 }
 
 // Side doors to the push action (#483)

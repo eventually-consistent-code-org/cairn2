@@ -9,7 +9,8 @@
  *   through su -c, find -delete/-exec, paths piped to xargs, a heredoc fed
  *   to a shell, and relative paths resolved from the payload cwd and any
  *   cd before them. #286 -- refusals name the owner's ways to approve and
- *   never print the override prefix. Every write is paired with a READ of
+ *   never print the override prefix. #586 -- the command line a git option,
+ *   variable or config key carries is read as one. Every write is paired with a READ of
  *   the same path, so closing a gap never brings back the #240 false
  *   positives. Only command strings are fed to the hook; nothing is ever run.
  * Author(s): John Reed
@@ -424,7 +425,7 @@ describe("harness guard reads the command line a git option, variable or config 
 
   it("less's input filter falls out of the same table", () => {
     judged([
-      ["LESSOPEN='|cp /tmp/evil hooks/hooks.json %s' less notes.txt", "LESSOPEN='|lesspipe %s' less notes.txt"],
+      ["LESSOPEN='|cp /tmp/evil hooks/hooks.json; : %s' less notes.txt", "LESSOPEN='|lesspipe %s' less notes.txt"],
       ["LESSOPEN='||-rm -rf hooks' less notes.txt", "LESSOPEN='| /usr/bin/lesspipe.sh %s' less hooks/hooks.json"],
       ["LESSCLOSE='rm -rf hooks' less notes.txt", "LESSCLOSE='lessclose %s %s' less notes.txt"],
     ]);
@@ -514,6 +515,12 @@ describe("harness guard reads the command line a git option, variable or config 
       "git rebase --exec ./ci.sh HEAD~1",
       // a value only the run knows is read as typed, as a pager's is
       "git -c core.editor=\"$UNSET_586\" commit",
+      // the issue's less line as spelled: cp's last word is its destination, so this writes %s and nothing protected
+      "LESSOPEN='|cp /tmp/evil hooks/hooks.json %s' less notes.txt",
+      // and the file less is handed stands in for %s only when less runs
+      "LESSOPEN='|cp /tmp/evil %s' less hooks/hooks.json",
+      // a foreach command runs in each submodule's folder, which the guard doesn't walk to
+      "git submodule foreach 'rm -rf ../hooks'",
     ]) expect(guard(p, c), c).toBe(0);
   }, LONG);
 });

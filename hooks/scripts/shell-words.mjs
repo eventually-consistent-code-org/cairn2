@@ -1615,9 +1615,20 @@ export const ARG_SAFE = new Set(["echo", "printf", "print", "cat", "head", "tail
   "ack-grep", "man", "which", "type", "whatis", "apropos", "whereis", "gh", "jq", "true",
   "false", ":"]);
 
-// The variables naming the pager a program hands its output to (#315): man,
-// git, gh and ack run the value as a command line.
-const PAGER_VARS = new Set(["PAGER", "MANPAGER", "GIT_PAGER", "GH_PAGER", "ACK_PAGER", "ACK_PAGER_COLOR"]);
+// The variables whose value a program runs as a command line, one row each:
+// the pager man, git, gh and ack hand their output to (#315), and since #586
+// the editor git opens, the program it diffs with or reaches a remote and a
+// password through, and less's input and close filters. The second field is
+// what stands in front of the command in the value, when anything does:
+// less marks a filter that writes a pipe with `|`, `||` or `|-`. The next
+// such variable is a row here.
+const PAGER_VARS = new Map([
+  ["PAGER", null], ["MANPAGER", null], ["GIT_PAGER", null], ["GH_PAGER", null], ["ACK_PAGER", null], ["ACK_PAGER_COLOR", null],
+  ["GIT_EDITOR", null], ["GIT_SEQUENCE_EDITOR", null], ["VISUAL", null], ["EDITOR", null],
+  ["GIT_EXTERNAL_DIFF", null], ["GIT_SSH_COMMAND", null], ["GIT_SSH", null], ["GIT_ASKPASS", null], ["SSH_ASKPASS", null],
+  ["GIT_PROXY_COMMAND", null],
+  ["LESSOPEN", /^\|\|?-?/], ["LESSCLOSE", null],
+]);
 
 // man's short options that take a value (man-db's and BSD man's), so a P
 // inside one's value is never read as -P.
@@ -1790,7 +1801,9 @@ export function argCommands(words) {
  * `MANPAGER=CMD man ls`, `GIT_PAGER=CMD git log`, PAGER, GH_PAGER and
  * ack's -- in front of any command, alone on the line, or by export,
  * declare, typeset, readonly or local, since a later man, git or gh runs
- * it. `assigns` and `words` are unwrap's.
+ * it. And every other variable on PAGER_VARS (#586): `GIT_EDITOR=CMD git
+ * commit`, GIT_EXTERNAL_DIFF, LESSOPEN with its pipe mark taken off.
+ * `assigns` and `words` are unwrap's.
  */
 export function pagerCommands(assigns, words) {
   const declared = /^(export|declare|typeset|readonly|local)$/.test(words?.[0] ?? "") ? words.slice(1) : [];
@@ -1798,8 +1811,10 @@ export function pagerCommands(assigns, words) {
   for (const list of [assigns ?? [], declared]) {
     for (const a of list) {
       const eq = a.indexOf("=");
-      const v = a.slice(eq + 1);
-      if (eq > 0 && PAGER_VARS.has(a.slice(0, eq)) && v.trim()) out.add(v);
+      if (eq <= 0 || !PAGER_VARS.has(a.slice(0, eq))) continue;
+      const mark = PAGER_VARS.get(a.slice(0, eq));
+      const v = mark ? a.slice(eq + 1).replace(mark, "") : a.slice(eq + 1);
+      if (v.trim()) out.add(v);
     }
   }
   return [...out];
