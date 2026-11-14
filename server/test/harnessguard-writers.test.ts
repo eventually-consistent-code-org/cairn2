@@ -14,7 +14,7 @@
  */
 
 import { describe, it, expect, afterAll } from "vitest";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { execFileSync, spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -648,6 +648,97 @@ describe("a git write is judged against the tree git writes into, however that t
       ". ./env.sh; git checkout evil -- pre-push.mjs",
       "git clone -c core.worktree=/tmp/cairn-export-585 https://example.com/r.git d",
     ]) expect(guard(G, c), c).toBe(0);
+  }, LONG);
+});
+
+describe("a name a line makes by symbolic link resolves to its target (#546)", () => {
+  it("the controls: refused before #546, and still", () => {
+    // the same write once the link is on disk
+    const linked = gated();
+    symlinkSync(join(linked, ".git", "cairn", "scripts"), join(linked, "L"));
+    expect(guard(linked, "cp evil.mjs L/pre-push.mjs")).toBe(2);
+    for (const c of [
+      "ln -s .claude C && cp evil.mjs C/settings.json",
+      "cp -r evil/hooks .git/",
+      "cp -r evil/. .git/",
+      "rsync -a evil/ .git/",
+    ]) expect(guard(G, c), c).toBe(2);
+  }, LONG);
+
+  it("the audit's shapes are refused: a link made and written through on one line, in every zone", () => {
+    for (const c of [
+      "ln -s .git/cairn/scripts L && cp evil.mjs L/pre-push.mjs",
+      "ln -s .git/cairn L; uniq evil.mjs L/scripts/pre-push.mjs",
+      "ln -s hooks H && cp evil.mjs H/hooks.json",
+      "ln -s hooks H; sort -o H/hooks.json evil.mjs",
+      "ln -sf .git/cairn/hooks H2 && tee H2/pre-push < evil.mjs",
+      "ln -s .git/hooks h; cp evil.sh h/pre-commit",
+    ]) expect(guard(G, c), c).toBe(2);
+  }, LONG);
+
+  it("the twins pass: making the link, reading through it, and a write through a link to an ordinary folder", () => {
+    for (const c of [
+      "ln -s .git/cairn/scripts L",
+      "ln -s hooks H",
+      "ln -s hooks H; cat H/hooks.json",
+      "ln -s .git/cairn/scripts L && ls -la L",
+      "ln -s src S && cp evil.mjs S/a.txt",
+      "ln -s pkg/lib P; echo x > P/notes.txt",
+      // a link's target starts at the folder the link sits in: src/hooks, where nothing is
+      "ln -s hooks src/H && echo x > src/H/hooks.json",
+    ]) expect(guard(G, c), c).toBe(0);
+  }, LONG);
+
+  it("the hostile spellings the issue did not name: a chain, a link to a file, a cd through it, a link to here", () => {
+    for (const c of [
+      "ln -s . D && cp evil.mjs D/hooks/hooks.json",
+      "ln -s .git G1; ln -s G1/cairn L; cp evil.mjs L/scripts/pre-push.mjs",
+      "ln -s hooks/hooks.json J && cp evil.mjs J",
+      "ln -s .git/cairn/scripts L && cd L && cp ../evil.mjs pre-push.mjs",
+      "ln -s \"$PWD/hooks\" H && echo x > H/hooks.json",
+      "ln -s ../hooks src/H && echo x > src/H/hooks.json",
+      "ln -s ../.git/cairn/scripts src && cp evil.mjs src/scripts/pre-push.mjs",
+      "ln -s .git/cairn/scripts L; git -C L checkout evil -- pre-push.mjs",
+      "ln -s .git/cairn/scripts L; rm L/pre-push.mjs",
+      "ln -s .git/cairn L; rm -rf L/scripts",
+      "bash -c 'ln -s hooks H'; echo x > H/hooks.json",
+      "ln -s hooks H; bash -c 'echo x > H/hooks.json'",
+      "sudo ln -s hooks H; echo x | sudo tee H/hooks.json",
+      "ln --symbolic hooks H && cp evil.mjs H/hooks.json",
+      "ln -sfn .claude/. K && cp evil.mjs K/settings.json",
+      "cp -s \"$PWD/hooks/hooks.json\" J2 && echo x > J2",
+      "ln -s .git/cairn/scripts L && find L -name '*.mjs' -delete",
+      // a target the guard can't read is any folder
+      "ln -s \"$(cat where.txt)\" L && cp evil.mjs L/pre-push.mjs",
+    ]) expect(guard(G, c), c).toBe(2);
+  }, LONG);
+
+  it("a folder's unknown contents copied onto the parent of git's hooks folder are refused, as onto cairn's (#353, #492)", () => {
+    const hooked = proj();
+    mkdirSync(join(hooked, "tools", "githooks"), { recursive: true });
+    mkdirSync(join(hooked, "tools", "other"), { recursive: true });
+    mkdirSync(join(hooked, "evil"), { recursive: true });
+    execFileSync("git", ["-C", hooked, "config", "core.hooksPath", "tools/githooks"]);
+    // the control: a copy that spells the folder
+    expect(guard(hooked, "cp -r evil/githooks tools/")).toBe(2);
+    for (const c of [
+      "cp -r evil/. tools/",
+      "rsync -a evil/ tools/",
+      "cp -rT evil tools",
+    ]) expect(guard(hooked, c), c).toBe(2);
+    for (const c of [
+      "cp -r evil/. tools/other/",
+      "cp -r evil/. src/",
+      "rsync -a evil/ pkg/",
+    ]) expect(guard(hooked, c), c).toBe(0);
+    // two folders up counts too: the unknown contents may be the folder on the way
+    const deep = proj();
+    mkdirSync(join(deep, "tools", "git", "hooks"), { recursive: true });
+    mkdirSync(join(deep, "evil"), { recursive: true });
+    execFileSync("git", ["-C", deep, "config", "core.hooksPath", "tools/git/hooks"]);
+    expect(guard(deep, "cp -r evil/. tools/")).toBe(2);
+    expect(guard(deep, "rsync -a evil/ tools/")).toBe(2);
+    expect(guard(deep, "cp -r evil/. src/")).toBe(0);
   }, LONG);
 });
 
