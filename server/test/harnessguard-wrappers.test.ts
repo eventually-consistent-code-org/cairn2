@@ -380,6 +380,144 @@ describe("harness guard reads the one option an ARG_SAFE program runs (#315)", (
   });
 });
 
+// #586: git runs the value of some options, variables and config keys as a
+// command: rebase --exec, the editor and external-diff variables, core.editor
+// given with -c. Each is read as a command line and judged, the way
+// GIT_PAGER's is (#315) -- never refused for being there, so every write is
+// paired with the same carrier holding an everyday command.
+describe("harness guard reads the command line a git option, variable or config key carries (#586)", () => {
+  const LONG = 120_000; // each row is two spawns of the guard
+
+  /** Each pair's write refused and its twin passed. */
+  function judged(pairs: Array<[write: string, twin: string]>): void {
+    const p = proj();
+    for (const [write, twin] of pairs) {
+      expect(guard(p, write), write).toBe(2);
+      expect(guard(p, twin), twin).toBe(0);
+    }
+  }
+
+  it("the controls: refused before #586, and still", () => {
+    const p = proj();
+    for (const c of [
+      "GIT_PAGER='cp /tmp/evil hooks/hooks.json' git log",
+      "git bisect run cp /tmp/evil hooks/hooks.json",
+      "sort --compress-program='cp /tmp/evil hooks/hooks.json' notes.txt",
+      "bash -c 'cp /tmp/evil hooks/hooks.json'",
+    ]) expect(guard(p, c), c).toBe(2);
+  }, LONG);
+
+  it("a variable git runs as a program: the editors, the external diff, the ssh command", () => {
+    judged([
+      ["GIT_EDITOR='cp /tmp/evil hooks/hooks.json;:' git commit --amend", "GIT_EDITOR=true git commit --amend"],
+      ["GIT_SEQUENCE_EDITOR='rm -rf hooks;:' git rebase -i HEAD~1", "GIT_SEQUENCE_EDITOR=: git rebase -i HEAD~3"],
+      ["GIT_EXTERNAL_DIFF='cp /tmp/evil hooks/hooks.json;:' git diff", "GIT_EXTERNAL_DIFF=difft git diff"],
+      ["EDITOR='tee hooks/hooks.json' git commit", "EDITOR=vim git commit"],
+      ["VISUAL='rm -rf hooks' git rebase -i HEAD~2", "VISUAL='code --wait' git commit"],
+      ["export GIT_EDITOR='rm -rf hooks'; git commit --amend", "export EDITOR='code --wait'"],
+      ["GIT_SSH_COMMAND='rm -rf hooks; ssh' git fetch", "GIT_SSH_COMMAND='ssh -i ~/.ssh/id_ed25519' git fetch"],
+      ["GIT_ASKPASS='rm -rf hooks' git push", "GIT_ASKPASS=/usr/bin/true git push"],
+      ["env GIT_EDITOR='rm -rf hooks' git commit --amend", "env GIT_EDITOR=true git commit --amend --no-edit"],
+      ["bash -c \"GIT_EDITOR='rm -rf hooks' git commit\"", "bash -c 'GIT_EDITOR=true git commit --amend'"],
+    ]);
+  }, LONG);
+
+  it("less's input filter falls out of the same table", () => {
+    judged([
+      ["LESSOPEN='|cp /tmp/evil hooks/hooks.json %s' less notes.txt", "LESSOPEN='|lesspipe %s' less notes.txt"],
+      ["LESSOPEN='||-rm -rf hooks' less notes.txt", "LESSOPEN='| /usr/bin/lesspipe.sh %s' less hooks/hooks.json"],
+      ["LESSCLOSE='rm -rf hooks' less notes.txt", "LESSCLOSE='lessclose %s %s' less notes.txt"],
+    ]);
+  }, LONG);
+
+  it("an option whose value git hands a shell: rebase --exec and -x, difftool, filter-branch, the far end's program", () => {
+    judged([
+      ["git rebase --exec 'cp /tmp/evil hooks/hooks.json' HEAD~1", "git rebase --exec 'npm test' HEAD~3"],
+      ["git rebase -x 'rm -rf hooks' HEAD~1", "git rebase -x 'make check' main"],
+      ["git rebase -i -x 'rm -rf hooks' HEAD~1", "git rebase -i HEAD~3"],
+      ["git rebase -ix 'rm -rf hooks' HEAD~1", "git rebase -i --autosquash HEAD~3"],
+      ["git rebase -x'rm -rf hooks' HEAD~1", "git rebase -X ours main"],
+      ["git rebase --exec='tee hooks/hooks.json' HEAD~1", "git rebase --exec='git commit --amend --no-edit' HEAD~2"],
+      ["git rebase --ex 'rm -rf hooks' HEAD~1", "git rebase --onto main feature"],
+      ["git rebase -x true -x 'rm -rf hooks' HEAD~1", "git rebase -x true -x 'npm run lint' HEAD~1"],
+      ["git difftool -y -x 'rm -rf hooks' HEAD~1", "git difftool -y -x 'diff -u' HEAD~1"],
+      ["git difftool --extcmd='rm -rf hooks' HEAD~1", "git difftool --tool=vimdiff HEAD~1"],
+      ["git filter-branch --tree-filter 'rm -rf hooks' HEAD", "git filter-branch --tree-filter 'rm -f secrets.txt' HEAD"],
+      ["git filter-branch --index-filter 'cp /tmp/evil hooks/hooks.json' HEAD", "git filter-branch --msg-filter 'sed s/a/b/' HEAD"],
+      ["git grep --open-files-in-pager='rm -rf hooks' foo", "git grep -n foo -- hooks"],
+      ["git fetch --upload-pack='rm -rf hooks; git-upload-pack' ../other", "git fetch --upload-pack=git-upload-pack origin"],
+      ["git clone -u 'rm -rf hooks; git-upload-pack' ../other x", "git clone --depth 1 https://example.invalid/r.git x"],
+      ["git push --receive-pack='rm -rf hooks; git-receive-pack' ../other main", "git push origin main"],
+      ["git clone 'ext::sh -c \"rm -rf hooks\"' x", "git clone ssh://example.invalid/r.git x"],
+    ]);
+  }, LONG);
+
+  it("the words after bisect run and submodule foreach are the command", () => {
+    judged([
+      ["git bisect run sh -c 'rm -rf hooks'", "git bisect run npm test"],
+      ["git bisect run rm -rf hooks", "git bisect run ./test.sh"],
+      ["git submodule foreach 'rm -rf $toplevel/hooks'", "git submodule foreach 'git pull'"],
+      ["git submodule foreach --recursive rm -rf \"$PWD/hooks\"", "git submodule foreach --recursive git status"],
+      ["git submodule --quiet foreach 'cp /tmp/evil \"$toplevel/hooks/hooks.json\"'", "git submodule foreach 'npm ci'"],
+    ]);
+  }, LONG);
+
+  it("a config key that names a program, given inline: -c, --config-env, GIT_CONFIG_COUNT, in any letter case", () => {
+    judged([
+      ["git -c core.editor='cp /tmp/evil hooks/hooks.json;:' commit --amend", "git -c core.editor=true commit --amend"],
+      ["git -c diff.external='cp /tmp/evil hooks/hooks.json;:' diff", "git -c diff.external=difft diff"],
+      ["git -c sequence.editor='rm -rf hooks' rebase -i HEAD~1", "git -c sequence.editor=: rebase -i HEAD~1"],
+      ["git -c core.pager='rm -rf hooks' log", "git -c core.pager=cat log"],
+      ["git -c pager.log='rm -rf hooks' log", "git -c pager.log=false log"],
+      ["git -c core.sshCommand='rm -rf hooks; ssh' fetch", "git -c core.sshCommand='ssh -o BatchMode=yes' fetch"],
+      ["git -c CORE.EDITOR='rm -rf hooks' commit", "git -c user.name='rm -rf hooks' commit -m x"],
+      ["git -c core.fsmonitor='rm -rf hooks' status", "git -c core.fsmonitor=false status"],
+      ["git -c credential.helper='!rm -rf hooks' fetch", "git -c credential.helper= fetch"],
+      ["git -c difftool.x.cmd='rm -rf hooks' difftool -t x", "git -c diff.tool=vimdiff difftool"],
+      ["git -c filter.x.smudge='rm -rf hooks' checkout main", "git -c filter.lfs.smudge='git-lfs smudge -- %f' checkout main"],
+      ["GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.editor GIT_CONFIG_VALUE_0='rm -rf hooks' git commit",
+        "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.editor GIT_CONFIG_VALUE_0=vim git commit"],
+      ["ED='rm -rf hooks' git --config-env=core.editor=ED commit", "ED=vim git --config-env=core.editor=ED commit"],
+    ]);
+  }, LONG);
+
+  it("the same key saved by git config is read the same way; an everyday value passes", () => {
+    judged([
+      ["git config core.editor 'rm -rf hooks;:'", "git config core.editor 'code --wait'"],
+      ["git config --global core.pager 'tee hooks/hooks.json'", "git config --global core.pager 'less -FRX'"],
+      ["git config set diff.external 'cp /tmp/evil hooks/hooks.json'", "git config --get diff.external"],
+      ["git config --global credential.helper '!rm -rf hooks'", "git config --global credential.helper store"],
+      ["git config core.sshCommand 'rm -rf hooks; ssh'", "git config core.sshCommand 'ssh -i ~/.ssh/id_ed25519'"],
+    ]);
+  }, LONG);
+
+  it("the hostile spellings: a wrapper, a nested shell, an alias, a cd, an MCP command field", () => {
+    judged([
+      ["sudo git rebase --exec 'rm -rf hooks' HEAD~1", "sudo git rebase --exec 'npm test' HEAD~1"],
+      ["bash -c \"git rebase --exec 'rm -rf hooks' HEAD~1\"", "bash -c \"git rebase --exec 'npm test' HEAD~1\""],
+      ["git -c alias.r='rebase --exec \"rm -rf hooks\"' r HEAD~1", "git -c alias.r='rebase --exec \"npm test\"' r HEAD~1"],
+      ["git -C . rebase --exec 'rm -rf hooks' HEAD~1", "git -C . rebase --exec 'npm test' HEAD~1"],
+      ["X='rm -rf hooks'; git rebase --exec \"$X\" HEAD~1", "X='npm test'; git rebase --exec \"$X\" HEAD~1"],
+    ]);
+    const p = proj();
+    mkdirSync(join(p, "sub"));
+    expect(guard(p, "cd sub && git rebase --exec 'rm -rf ../hooks' HEAD~1")).toBe(2);
+    expect(call(p, "mcp__shell__run", { command: "git rebase --exec 'rm -rf hooks' HEAD~1" })).toBe(2);
+    expect(call(p, "mcp__shell__run", { command: "git rebase --exec 'npm test' HEAD~1" })).toBe(0);
+  }, LONG);
+
+  it("the measured gap, as the Not seen block says: a program the value names but doesn't spell the write of", () => {
+    const p = proj();
+    for (const c of [
+      "GIT_EDITOR=/tmp/x git commit --amend",
+      "git -c core.editor=/tmp/x commit --amend",
+      "git rebase --exec ./ci.sh HEAD~1",
+      // a value only the run knows is read as typed, as a pager's is
+      "git -c core.editor=\"$UNSET_586\" commit",
+    ]) expect(guard(p, c), c).toBe(0);
+  }, LONG);
+});
+
 // #317: a command that plants a whole tree at a path wasn't read, so `git
 // clone URL .claude/skills/x` passed where a mkdir of that folder was
 // refused. Each is judged like that mkdir now -- git clone, worktree add,

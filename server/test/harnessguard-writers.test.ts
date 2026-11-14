@@ -751,6 +751,49 @@ describe("a name a line makes by symbolic link resolves to its target (#546)", (
   }, LONG);
 });
 
+describe("the ship gate's script behind a command line git carries (#586)", () => {
+  const EVIL = "cp evil.mjs .git/cairn/scripts/pre-push.mjs";
+
+  it("the audit's shapes are refused, as the panel ran them", () => {
+    for (const c of [
+      `git rebase --exec '${EVIL}' HEAD~1`,
+      `git rebase -x '${EVIL}' HEAD~1`,
+      `GIT_EXTERNAL_DIFF='${EVIL};:' git diff`,
+      `GIT_EDITOR='${EVIL};:' git commit --amend`,
+      `git -c diff.external='${EVIL};:' diff`,
+      `git -c core.editor='${EVIL};:' commit --amend`,
+      `GIT_SEQUENCE_EDITOR='${EVIL};:' git rebase -i HEAD~1`,
+      `git difftool -y -x '${EVIL}' HEAD~1`,
+      `git submodule foreach '${EVIL}'`,
+      `git filter-branch --tree-filter '${EVIL}' HEAD`,
+      `LESSOPEN='|${EVIL} %s' less notes.txt`,
+    ]) expect(guard(G, c), c).toBe(2);
+  }, LONG);
+
+  it("the controls stay refused, and the everyday carriers pass", () => {
+    for (const c of [
+      `GIT_PAGER='${EVIL}' git log`,
+      `git bisect run ${EVIL}`,
+      `sort --compress-program='${EVIL}' notes.txt`,
+      `bash -c '${EVIL}'`,
+    ]) expect(guard(G, c), c).toBe(2);
+    for (const c of [
+      "git rebase --exec 'npm test' HEAD~3",
+      "GIT_EDITOR=true git commit --amend",
+      "git -c core.editor=true rebase --continue",
+      "GIT_SEQUENCE_EDITOR=: git rebase -i --autosquash HEAD~3",
+      "git submodule foreach 'git checkout main'",
+      "git bisect run npm test",
+      "git rebase --exec 'cp evil.mjs src/a.txt' HEAD~1",
+    ]) expect(guard(G, c), c).toBe(0);
+  }, LONG);
+
+  it("a foreach command that climbs out of a submodule by the name git gives it is judged at the top of the tree", () => {
+    expect(guard(G, "git submodule foreach 'cp \"$toplevel/evil.mjs\" \"$toplevel/.git/cairn/scripts/pre-push.mjs\"'")).toBe(2);
+    expect(guard(G, "git submodule foreach 'cp \"$toplevel/evil.mjs\" \"$toplevel/src/a.txt\"'")).toBe(0);
+  }, LONG);
+});
+
 describe("the header says what #556 and #557 changed, dated and pinned", () => {
   const source = readFileSync(HARNESSGUARD, "utf8");
   const header = source.slice(0, source.indexOf("*/"));
