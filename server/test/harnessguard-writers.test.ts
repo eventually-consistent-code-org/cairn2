@@ -5,7 +5,8 @@
  *   output option does too. #557 -- git's working-tree writers are judged
  *   by their pathspec: a folder holding a protected place, the whole tree,
  *   a magic pathspec, checkout-index, and an --output file on any
- *   subcommand. Every refused shape carries its harmless twin, a run from a
+ *   subcommand. #585 -- each of those is placed under the tree git writes
+ *   into, however the line names it. Every refused shape carries its harmless twin, a run from a
  *   nested cwd and hostile spellings (#383); the over-refusal the flip
  *   costs is named and measured here, and so is what stays unseen. Only
  *   command strings are fed to the hook; nothing is ever run.
@@ -627,6 +628,27 @@ describe("a git write is judged against the tree git writes into, however that t
       "git --work-tree=src checkout -f evil",
     ]) expect(guard(G, c), c).toBe(0);
   }, LONG);
+
+  it("the cost, as the header says: a dotfiles repository's whole-tree moves onto the home folder refuse; the rest of its day passes", () => {
+    for (const c of [
+      "git --git-dir=$HOME/.cfg --work-tree=$HOME checkout",
+      "git --git-dir=$HOME/.cfg --work-tree=$HOME pull",
+    ]) expect(guard(G, c), c).toBe(2);
+    for (const c of [
+      "git --git-dir=$HOME/.cfg --work-tree=$HOME status",
+      "git --git-dir=$HOME/.cfg --work-tree=$HOME add .vimrc",
+      "git --git-dir=$HOME/.cfg --work-tree=$HOME commit -m dotfiles",
+      "git --git-dir=$HOME/.cfg --work-tree=$HOME push",
+      "git --git-dir=$HOME/.cfg --work-tree=$HOME checkout -- .vimrc",
+    ]) expect(guard(G, c), c).toBe(0);
+  }, LONG);
+
+  it("the measured gap, as the Not seen block says: a tree from a sourced file, and the key a clone writes", () => {
+    for (const c of [
+      ". ./env.sh; git checkout evil -- pre-push.mjs",
+      "git clone -c core.worktree=/tmp/cairn-export-585 https://example.com/r.git d",
+    ]) expect(guard(G, c), c).toBe(0);
+  }, LONG);
 });
 
 describe("the header says what #556 and #557 changed, dated and pinned", () => {
@@ -659,6 +681,15 @@ describe("the header says what #556 and #557 changed, dated and pinned", () => {
     for (const phrase of ["a move of the whole tree", "switch", "merge", "pull", "reset --hard", "stash pop",
       "the index alone"]) expect(git, phrase).toContain(phrase);
     expect(git.split("\n").length, git).toBe(7);
+  });
+
+  it("the tree git writes into (#585) is in the Coverage, its git claim dated, and its Not seen block pinned", () => {
+    expect(header).toContain("The tree git writes into (#585)");
+    expect(header).toContain('harnessguard-writers.test.ts "(#585)"');
+    expect(header).toContain("a claim about git, measured 2026-11-14");
+    const tree = block(" *   Not seen, dated 2026-11-14 (#585");
+    for (const phrase of ["a file the line sources", "content the line doesn't spell", "`git clone -c`"]) expect(tree, phrase).toContain(phrase);
+    expect(tree.split("\n").length, tree).toBe(5);
   });
 
   it("the cost is named where the rule is: a reader behind an unknown runner refuses", () => {

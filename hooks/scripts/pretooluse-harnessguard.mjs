@@ -414,6 +414,34 @@
  *   --staged` alone writes the index, and passes where it refused before.
  *   Asserted: harnessguard-writers.test.ts "(#557)".
  *
+ *   The tree git writes into (#585): each of those paths is placed under the
+ *   working tree the command names -- `--work-tree` in one word or two,
+ *   GIT_WORK_TREE on the command, set earlier on the line, or the session's
+ *   -- read like a cd target from the folder git stands in, and a path is
+ *   read from the top of that tree when git stands outside it. With no tree
+ *   named, git is asked for the one it would use (`rev-parse
+ *   --show-toplevel`), which is where a core.worktree saved in the
+ *   repository's config counts, under the --git-dir, GIT_DIR or
+ *   GIT_COMMON_DIR the line names. A core.worktree given inline (-c,
+ *   --config-env, GIT_CONFIG_COUNT) is judged as a tree beside that one: git
+ *   2.56.1 ignores the key there (a claim about git, measured 2026-11-14).
+ *   A tree the guard can't work out, a variable or a git folder it can't
+ *   read, refuses the write. Saving the key (`git config core.worktree`, or
+ *   its line written into a git config file) is refused like the hooks
+ *   pointer. A move of the whole tree into a named tree that is no checkout
+ *   of this project (a checkout or switch of a branch, merge, reset, stash
+ *   pop, a bare clean) is placed by the name: the tree, and whatever lands
+ *   in it. The cost, pinned there too: a dotfiles repository's whole-tree
+ *   moves onto the home folder refuse (`git --git-dir=$HOME/.cfg
+ *   --work-tree=$HOME checkout`); its add, commit, status and a checkout by
+ *   path pass. Asserted: harnessguard-writers.test.ts "(#585)".
+ *
+ *   Not seen, dated 2026-11-14 (#585; pinned by harnessguard-writers.test.ts
+ *   "(#585)"): a GIT_WORK_TREE from a file the line sources, which reads as
+ *   a name the line never set (#509); a core.worktree that reaches a git
+ *   config file in content the line doesn't spell, until the next call asks
+ *   git; the key `git clone -c` writes into the repository it makes.
+ *
  *   Not seen, dated 2026-11-10 (#556, by the decision of #289; pinned by
  *   harnessguard-writers.test.ts "(#556)"): a reader's option off its row that
  *   writes a file; code an interpreter runs (`python3 -c`, `node -e`) and the
@@ -588,8 +616,15 @@ const GIT_CONFIG_READS = new Set(["--get", "--get-all", "--get-regexp", "--get-u
 // The words a call must spell before a write to a git config file is
 // judged (#465): the key, an include that can carry it, or the template
 // folder (#507), which a refusal names on its own.
-const POINTER_WORDS = /hookspath|include|templatedir/;
+const POINTER_WORDS = /hookspath|include|templatedir|core\.worktree|worktree\s*=/;
 const HOOKS_POINTER_WORDS = /hookspath|include/;
+// #585 -- the key that moves the tree git writes into, what a refusal calls
+// it, and the words a call spells to save it: the key, or its line in a file.
+const WORK_TREE_KEY = "core.worktree";
+const WORK_TREE_WHAT = "the folder git writes its working tree into (core.worktree)";
+const WORK_TREE_WORDS = /core\.worktree|worktree\s*=/;
+// The variables that name the repository git reads a saved core.worktree from (#585).
+const GIT_REPO_VARS = ["GIT_DIR", "GIT_COMMON_DIR"];
 
 // Options whose value is the folder a runner works in (#316): uv's
 // --directory, npm's and pnpm's -C, bun's --cwd, as the next word or with
@@ -777,6 +812,12 @@ const GIT_READS = new Set(["status", "log", "diff", "show", "add", "commit", "br
   "check-ref-format", "check-mailmap", "update-index", "reset", "range-diff", "cherry", "verify-commit",
   "verify-tag", "verify-pack", "pack-refs", "pack-objects", "repack", "commit-tree", "write-tree", "mktree",
   "mktag", "merge-tree", "stripspace", "archive", "format-patch"]);
+// #585 -- which subcommands move a whole tree with no pathspec: every one off
+// GIT_READS, and reset, save the ones whose leg lays no tree and the ones
+// that place what they write by the pathspecs they are handed. checkout takes
+// a branch where a path goes, so only the paths past its `--` count as placed.
+const GIT_NO_TREE = new Set(["config", "clone", "init", "worktree", "submodule", "apply"]);
+const GIT_BY_PATHSPEC = new Set(["restore", "checkout-index", "clean", "rm", "mv"]);
 // The two whose -o is a file or folder they write; elsewhere -o is a switch (grep -o, ls-files -o).
 const GIT_SHORT_OUT = new Set(["archive", "format-patch"]);
 const GIT_RESTORE = { short: "s", long: ["--source", "--pathspec-from-file", "--conflict", "--unified",
@@ -1005,6 +1046,8 @@ let UNLISTED = [];
 // call spells one (POINTER_WORDS), empty otherwise.
 const GIT_ANSWERS = new Map();
 const GIT_WORKTREES = new Map();
+// The top of the working tree git answered for a folder, under the git folder a line named (#585).
+const GIT_TOPS = new Map();
 let GIT_CONFIGS = [];
 let GIT_CONFIG_WHAT = HOOKS_PATH_WHAT;
 
@@ -1556,8 +1599,11 @@ function gitHookDirs() {
   return [...new Set(dirs.flatMap((d) => spellings(d)))].filter((d) => !anchors.some((a) => holds(d, a)));
 }
 
-/** One git command from the project, or `cwd`, its stdout trimmed; "" when git is missing, hung past GIT_WAIT_MS, or fails. */
-function askGit(args, cwd = ROOTS[0]) {
+/**
+ * One git command from the project, or `cwd`, its stdout trimmed; "" when git is missing, hung past GIT_WAIT_MS, or fails.
+ * `env` is laid over the session's, for a question asked the way a line's own command would ask it (#585).
+ */
+function askGit(args, cwd = ROOTS[0], env = {}) {
   // #522 -- a git process per question is what a line of many git commands costs
   // most in: past the budget's clock it says nothing, and lineTargets refuses the line
   READ.budget.asks++;
@@ -1565,7 +1611,7 @@ function askGit(args, cwd = ROOTS[0]) {
   try {
     const r = spawnSync("git", args, {
       cwd, encoding: "utf8", timeout: GIT_WAIT_MS, stdio: ["ignore", "pipe", "ignore"],
-      env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" },
+      env: { ...process.env, ...env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" },
     });
     return r.status === 0 ? String(r.stdout).trim() : "";
   } catch {
@@ -2828,6 +2874,76 @@ function gitConfigTargets(rest, seg, ctx, add, out) {
   else if (could(key, TEMPLATE_KEY) || (onto !== null && could(onto, "init"))) {
     out.push({ raw: `${key} (a git config key)`, what: TEMPLATE_WHAT });
   }
+  // #585 -- saved, core.worktree moves the tree every later checkout writes into
+  else if (could(key, WORK_TREE_KEY)) out.push({ raw: `${key} (a git config key)`, what: WORK_TREE_WHAT });
+}
+
+/**
+ * Every value a variable git reads may hold on one command (#585): its own
+ * prefix, else what the line assigned before it (each value a loop gave it),
+ * else the session's. UNREADABLE for a name the line set from what the guard
+ * can't read; none when it is set nowhere.
+ */
+function heldEnv(name, ctx) {
+  const own = (ctx.assigns ?? []).filter((a) => a.startsWith(`${name}=`)).pop();
+  if (own !== undefined) return [own.slice(name.length + 1)];
+  if (!ctx.vars?.has(name)) return process.env[name] === undefined ? [] : [process.env[name]];
+  const held = ctx.vars.get(name);
+  return held === null || held === UNREADABLE ? [UNREADABLE] : [...held];
+}
+
+/** True when `dir` is `tree` or a folder in it, in any spelling of either. */
+function inTree(tree, dir) {
+  return spellings(tree).some((t) => spellings(dir).some((d) => holds(t, d)));
+}
+
+/**
+ * The trees one git command writes its working tree into (#585), as { tops,
+ * named }. `--work-tree`, else GIT_WORK_TREE, read like a cd target from the
+ * folder the command runs in. Else the tree git itself answers from there
+ * (`rev-parse --show-toplevel`), which is where a core.worktree saved in the
+ * repository's config is honoured, a relative one from the git folder
+ * (asserted: harnessguard-writers.test.ts "a saved relative core.worktree") --
+ * asked under the --git-dir, GIT_DIR or GIT_COMMON_DIR the line names, since
+ * those say whose config that is; with no git to ask, the nearest .git above.
+ * A core.worktree given inline (-c, --config-env, GIT_CONFIG_COUNT) is a tree
+ * too, beside the one git answers: git 2.56.1 reads the key from the
+ * repository's own config only and ignores it there (a claim about git,
+ * measured 2026-11-14), and another git may not. LOST stands for a tree the
+ * guard can't work out -- a variable it can't read, a git folder it can't --
+ * so a write under it refuses rather than land in a tree assumed. `named` is
+ * the ones that are no checkout this project already has.
+ */
+function writeTrees(inv, dir, ctx) {
+  const pwd = ctx.shellDir ?? ctx.dir;
+  const typed = inv.opts.GIT_WORK_TREE !== undefined ? [inv.opts.GIT_WORK_TREE] : heldEnv("GIT_WORK_TREE", ctx);
+  let tops = typed.flatMap((v) => (v === UNREADABLE ? [LOST] : dirTarget(v, dir, pwd)));
+  if (!typed.length) {
+    // whose config: the git folder the line names, the option before the variable
+    const env = {};
+    for (const name of GIT_REPO_VARS) {
+      const held = inv.opts[name] === undefined ? heldEnv(name, ctx) : [inv.opts[name]];
+      if (held.length) env[name] = held.at(-1);
+    }
+    const dark = Object.values(env).some((v) => v === UNREADABLE || /[$`]/.test(v));
+    const ask = (...args) => (dark || isLost(dir) ? "" : askGit(args, dir, env));
+    if (dark) tops = [LOST];
+    else {
+      const key = `${dir}\0${JSON.stringify(env)}`;
+      if (!GIT_TOPS.has(key)) GIT_TOPS.set(key, ask("rev-parse", "--show-toplevel").split("\n")[0]);
+      tops = [GIT_TOPS.get(key) ? resolve(GIT_TOPS.get(key)) : gitRoot(dir)];
+    }
+    const name = (c) => fold(c.includes("=") ? c.slice(0, c.indexOf("=")) : c);
+    const inline = inv.configs.filter((c) => c.includes("=") && name(c) === WORK_TREE_KEY).map((c) => c.slice(c.indexOf("=") + 1));
+    if (inline.length) {
+      const gitDir = ask("rev-parse", "--absolute-git-dir").split("\n")[0] || join(gitRoot(dir), ".git");
+      for (const v of inline) tops.push(dark || isLost(dir) ? LOST : resolve(gitDir, expandHome(v)));
+    }
+    if (inv.unread.some((u) => fold(u.key) === WORK_TREE_KEY)) tops.push(LOST);
+  }
+  tops = [...new Set(tops.map((t) => (isLost(t) ? LOST : t)))];
+  const own = [gitRoot(dir), ...ROOTS, ...PROJECTS.flatMap(gitWorktrees)].flatMap((d) => spellings(d));
+  return { tops, named: tops.filter((t) => isLost(t) || !own.some((o) => same(o, t))) };
 }
 
 /** True for a word the shell works out as the line runs, a substitution or a name the line set from one (#506). */
@@ -2965,16 +3081,25 @@ function gitTargets(args, seg, ctx, add, out) {
   // #557 -- a pathspec laid over the working tree: the path it names, and a
   // folder holding a protected place, the way a removal of that folder is
   // judged, since the tree git lays there replaces everything under it
+  // #585 -- under the tree git writes into, however the line names it: asked
+  // once, and only by a command that places a write. A path is read from the
+  // folder git stands in while that lies in the tree, and from the top of the
+  // tree when it lies outside (git moves there first) or the pathspec says top.
+  let trees = null;
+  const tree = () => (trees ??= writeTrees(inv, dir, ctx));
+  const from = (top = false) => [...new Set(tree().tops.map((t) => (top || !inTree(t, dir) ? t : dir)))];
   const lay = (a) => {
     const { path, top } = pathspec(a);
-    const at = top ? gitRoot(dir) : dir;
-    add(path, "write", at);
-    add(path, "remove", at);
+    for (const at of from(top)) {
+      add(path, "write", at);
+      add(path, "remove", at);
+    }
   };
   // #556 -- a file git writes for itself, on any subcommand: --output, and
-  // the -o of the two that have one
+  // the -o of the two that have one; opened where git stands, or in the tree
+  // it moved to, so both are judged (#585)
   const outs = GIT_SHORT_OUT.has(sub) ? ["--output", "--output-directory", "-o"] : ["--output"];
-  for (const f of optionValues(inv.args, outs)) add(f, "write", dir);
+  for (const f of optionValues(inv.args, outs)) for (const at of new Set([dir, ...from()])) add(f, "write", at);
   if (sub === "checkout" || sub === "restore") {
     const { opts } = parseOpts(inv.args, GIT_RESTORE);
     // `git restore --staged` alone writes the index, never the working tree
@@ -3013,17 +3138,19 @@ function gitTargets(args, seg, ctx, add, out) {
     // what it removes: the pathspecs it is handed. A bare clean is the run guard's.
     for (const a of ops) {
       const { path, top } = pathspec(a);
-      add(path, "remove", top ? gitRoot(dir) : dir);
+      for (const at of from(top)) add(path, "remove", at);
     }
-  } else if (sub === "rm") for (const a of ops) add(a, "remove", dir);
+  } else if (sub === "rm") for (const a of ops) for (const at of from()) add(a, "remove", at);
   else if (sub === "mv" && ops.length >= 2) {
-    const dest = ops.pop();
-    add(dest, "write", dir);
-    for (const s of ops) {
-      add(s, "remove", dir);
-      add(join(dest, basename(s)), "write", dir);
+    const dest = ops[ops.length - 1];
+    for (const at of from()) {
+      add(dest, "write", at);
+      for (const s of ops.slice(0, -1)) {
+        add(s, "remove", at);
+        add(join(dest, basename(s)), "write", at);
+      }
     }
-  } else if (sub === "apply") applyTargets(rest, seg, { ...ctx, dir }, add);
+  } else if (sub === "apply") for (const at of new Set([dir, ...from()])) applyTargets(rest, seg, { ...ctx, dir: at }, add);
   else if (["clone", "init", "worktree", "submodule"].includes(sub)) gitTreeTargets(sub, rest, dir, add);
   else if (sub === "config") gitConfigTargets(rest, seg, { ...ctx, dir }, add, out);
   // #557 -- any other subcommand off the reader list (stash, merge-file,
@@ -3033,9 +3160,23 @@ function gitTargets(args, seg, ctx, add, out) {
   else if (sub && !GIT_READS.has(sub)) {
     for (const a of ops) {
       const { path, top } = pathspec(a);
-      const at = top ? gitRoot(dir) : dir;
-      spelled(path, out, add, false, "write", at);
-      spelled(path, out, add, false, "remove", at);
+      for (const at of from(top)) {
+        spelled(path, out, add, false, "write", at);
+        spelled(path, out, add, false, "remove", at);
+      }
+    }
+  }
+  // #585 -- a move of the whole tree (a checkout or switch of a branch, a
+  // merge, a reset, a stash pop, a bare clean) names no path, and in a
+  // checkout the project already has that stays #557's Not seen. In a tree
+  // the line names, the name is the word that places it: the tree itself and
+  // whatever git lays in it, judged the way a folder's unknown contents
+  // copied there are.
+  const placed = sub === "checkout" ? inv.paths.length > 0 : GIT_BY_PATHSPEC.has(sub) && ops.length > 0;
+  if (sub && !(GIT_READS.has(sub) && sub !== "reset") && !GIT_NO_TREE.has(sub) && !placed) {
+    for (const t of tree().named) {
+      add(".", "write", t);
+      add(ANY, "write", t);
     }
   }
 }
@@ -4063,7 +4204,8 @@ try {
   const spelled = fold(JSON.stringify(withoutPaths(toolInput)));
   if (POINTER_WORDS.test(spelled)) {
     GIT_CONFIGS = gitConfigFiles();
-    GIT_CONFIG_WHAT = HOOKS_POINTER_WORDS.test(spelled) ? HOOKS_PATH_WHAT : TEMPLATE_WHAT;
+    GIT_CONFIG_WHAT = HOOKS_POINTER_WORDS.test(spelled) ? HOOKS_PATH_WHAT
+      : WORK_TREE_WORDS.test(spelled) ? WORK_TREE_WHAT : TEMPLATE_WHAT;
   }
 
   // The approval stamp (#460): the flag itself is the write, so the hit is

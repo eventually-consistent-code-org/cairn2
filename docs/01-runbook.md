@@ -2281,7 +2281,11 @@ the files the patch touches; `git checkout`, `restore`, `rm` and `mv` on
 those paths, and since #557 every git command that lays paths over the
 working tree, judged by its pathspec — `checkout-index`, `stash`, a
 folder that holds a protected place (`git checkout other -- .cairn`), the
-whole tree (`.`, `:/`), and the file `--output` names on any subcommand;
+whole tree (`.`, `:/`), and the file `--output` names on any subcommand,
+each placed under the tree git writes into, however the line names it
+(`--work-tree`, `GIT_WORK_TREE`, a saved `core.worktree`, which git is
+asked for; a tree the guard can't work out refuses the write, and so
+does saving `core.worktree`, #585);
 the folder a tree-creating command plants, judged like a
 `mkdir` of it — `git clone`, `git worktree add`, `git submodule add`,
 `git init`, `gh repo clone`, `gh repo fork --clone`, `npx degit` and the
