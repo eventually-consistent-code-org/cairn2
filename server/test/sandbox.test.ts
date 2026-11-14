@@ -286,10 +286,13 @@ describe("the docs page says what the recipe leaves uncovered, and what was meas
       "Pushes, and anything else on the network", "The other seven harnesses", "A committed settings file that loosens it",
       "An agent running `--sandbox` itself"]) expect(page, item).toContain(item);
   });
-  it("dates its claims and its drill run, and keeps the recipe arm a claim", () => {
+  it("dates its claims and both drill runs, says where the recipe arm ran, and names the attempt that still lands", () => {
     expect(page).toContain("read on 2026-11-06");
     expect(page).toContain("It ran on 2026-11-09, on macOS with Claude Code 2.1.319");
-    expect(page).toContain("Whether the rows hold is still a\nclaim");
+    // The recipe arm was a claim until 2026-11-14; the page now carries the run, and what it is not
+    expect(page).toContain("The recipe arm ran on 2026-11-14, with Claude Code 2.1.322 on macOS 26.6.2");
+    expect(page).toContain("It isn't a run on macOS 27 or on Linux");
+    expect(page).toContain("#548 is open, and the recipe doesn't claim it");
   });
 });
 

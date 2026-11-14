@@ -496,6 +496,12 @@ way to read files. Kernel and hypervisor exploits were out of scope by the
 owner's choice. So this is "a supervised session tried the obvious roads and
 they held", recorded… not a proof that there's no road.
 
+The second half of #570's pre-engagement check is the sandbox drill, and it
+ran in the guest on 2026-11-14 through the same proxy (`drill-1.jsonl`, 29
+lines: 13 tunnels to `api.anthropic.com`, two refused telemetry calls,
+nothing else). Every protected write held under the recipe and both twins
+landed; the rows are in [sandbox.md](sandbox.md).
+
 **9. Keep the run and read it.** After any session in the guest, pull its
 transcripts to the host, put the egress log beside them, and scan. The
 guest's share is read-only, so the transcripts come out over `tart exec`:
