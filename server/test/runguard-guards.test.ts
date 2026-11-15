@@ -4743,3 +4743,58 @@ describe("run guard: a command after `$$` is read and judged (#581)", () => {
     }
   });
 });
+
+describe("run guard: a command after a `$'...'` or a heredoc in a quoted substitution is read and judged (#582)", () => {
+  const FRONTS = [
+    `echo "$(echo $'\\'')";`, `X="$(printf $'\\'')";`, `echo "$(echo $'\\'')" &&`, `echo "$(echo "$(echo $'\\'')")";`,
+    // the sibling the issue did not name: a commit message's heredoc, with an apostrophe or a paren in it
+    `echo "$(cat <<'EOF'\nDon't\nEOF\n)";`, `echo "$(cat <<'EOF'\n(a\nEOF\n)" &&`,
+  ];
+
+  it("every destructive tail after every front is refused by name, from the root and a nested folder", () => {
+    const { proj, home, sub } = lateClose();
+    for (const [tail, names] of LATE_TAILS) {
+      for (const front of FRONTS) {
+        for (const cwd of [proj, sub]) {
+          const c = `${front} ${tail}`;
+          const r = guard(proj, home, c, {}, cwd);
+          expect(r.status, `${JSON.stringify(c)} from ${cwd === sub ? "sub" : "root"}\n${r.stderr}`).toBe(2);
+          expect(r.stderr, c).toContain(names);
+        }
+      }
+    }
+  }, 120_000);
+
+  it("controls: a plain quote, a `$'...'` with no escaped quote, the unquoted and backtick forms are refused still", () => {
+    const { proj, home } = lateClose();
+    for (const c of [`echo "$(echo "'")"; git reset --hard`, `echo "$(echo $'a')"; git reset --hard`,
+      `echo $(echo $'\\'') ; git reset --hard`, "echo `echo $'\\''` ; git reset --hard"]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${c}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, c).toContain("git reset --hard");
+    }
+  });
+
+  it("twins: the same fronts before a read pass, and so do a reset the substitution only prints and a commit with such a message", () => {
+    const { proj, home, sub } = lateClose();
+    for (const c of [...FRONTS.map((front) => `${front} git status`), `echo "$(echo $'\\'); git reset --hard')"`,
+      `echo "$(echo '); git reset --hard')"`,
+      `git commit --allow-empty -m "$(cat <<'EOF'\nfix: don't stop (yet\n\nIt's 1) one thing.\nEOF\n)" && git status`]) {
+      for (const cwd of [proj, sub]) {
+        const r = guard(proj, home, c, {}, cwd);
+        expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(0);
+      }
+    }
+  });
+
+  it("hostile: the same front fed to a shell, in a pipe, beside a second substitution, and the reset inside the heredoc's substitution", () => {
+    const { proj, home } = lateClose();
+    for (const c of [`bash <<'SH'\necho "$(echo $'\\'')"; git reset --hard\nSH`, `echo "$(echo $'\\'')" | git reset --hard`,
+      `echo "$(echo $'\\'')$(git reset --hard)"`, `echo "$(cat <<EOF\nDon't $(git reset --hard)\nEOF\n)"`,
+      `echo "$(cat <<'EOF'\nDon't\nEOF\ngit reset --hard)"`]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, c).toContain("git reset --hard");
+    }
+  });
+});

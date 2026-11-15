@@ -1425,3 +1425,67 @@ describe("`$$` is one name, and its second `$` opens nothing (#581)", () => {
     expect(words("echo $${a} $$ a$$b", GUARD_READS.harness)).toEqual([["echo", "$${a}", "$$", "a$$b"]]);
   });
 });
+
+describe("a `$'...'` inside a substitution keeps its escapes, and a heredoc in one keeps its body (#582)", () => {
+  // the issue's lines, then the siblings: nested twice, text after the escaped quote, a process substitution
+  const OPEN = [
+    `echo "$(echo $'\\'')"; echo TAIL`, `X="$(printf $'\\'')"; echo TAIL`, `echo "$(echo $'\\'')" && echo TAIL`,
+    `echo "$(echo "$(echo $'\\'')")"; echo TAIL`, `echo "$(echo $'a\\'b' c)"; echo TAIL`, `echo "$(echo $'\\'' $'\\'' $'\\'')"; echo TAIL`,
+    `echo "$(echo $'\\'')$(echo x)"; echo TAIL`, `cat <(echo $'\\'') "$(echo $'\\'')"; echo TAIL`,
+  ];
+  // The sibling the issue did not name, and the everyday one: a quoted heredoc
+  // inside "$(...)" whose body holds an apostrophe or a paren, the way a commit
+  // message is passed. A bash that parses the body (4 and later) runs the tail;
+  // 3.2 fails the line. The reader has to read the tail and never refuse the line.
+  const HEREDOCS = [
+    `echo "$(cat <<'EOF'\nDon't\nEOF\n)"; echo TAIL`, `echo "$(cat <<'EOF'\n(a\nEOF\n)"; echo TAIL`,
+    `echo "$(cat <<EOF\nit's 1) one\nEOF\n)" && echo TAIL`, `X="$(cat <<-'EOF'\n\tcan't (stop\n\tEOF\n)"; echo TAIL`,
+  ];
+  // refused before the fix, for a tail the guard read
+  const CONTROLS = [
+    `echo "$(echo "'")"; echo TAIL`, `echo "$(echo $'a')"; echo TAIL`, `echo $(echo $'\\'') ; echo TAIL`, "echo `echo $'\\''` ; echo TAIL",
+    `echo "$(echo $'\\\\')"; echo TAIL`,
+  ];
+  // a tail the quotes really hold
+  const HELD = [`echo "$(echo '); echo TAIL')"`, `echo "$(echo $'\\'); echo TAIL')"`, `echo "$(echo $'a'); echo TAIL"`];
+
+  it("the issue's lines and their siblings: bash runs the tail, and every guard's read holds it as a command", () => {
+    for (const line of OPEN) {
+      expect(ranTail(line), JSON.stringify(line)).toBe(true);
+      expect(tailRead(line), JSON.stringify(line)).toEqual(ALL_READ);
+    }
+  });
+
+  it("hostile, and everyday: a heredoc in a quoted substitution holds an apostrophe or a paren, and the tail is still read", () => {
+    let ran = 0;
+    for (const line of HEREDOCS) {
+      if (ranTail(line)) ran++;
+      expect(tailRead(line), JSON.stringify(line)).toEqual(ALL_READ);
+    }
+    // only a bash that parses the body runs these; where one is installed, it has to have run them all
+    const parses = TAIL_BASHES.some((exe) => Number(spawnSync(exe, ["-c", "echo ${BASH_VERSINFO[0]}"], { encoding: "utf8" }).stdout) >= 4);
+    expect(ran).toBe(parses ? HEREDOCS.length : 0);
+  });
+
+  it("controls: a plain quote, a `$'...'` with no escaped quote, the unquoted and backtick forms read as before", () => {
+    for (const line of CONTROLS) {
+      expect(ranTail(line), JSON.stringify(line)).toBe(true);
+      expect(tailRead(line), JSON.stringify(line)).toEqual(ALL_READ);
+    }
+  });
+
+  it("twins: a tail inside the substitution's own quotes is text to bash and to the reader", () => {
+    for (const line of HELD) {
+      expect(ranTail(line), JSON.stringify(line)).toBe(false);
+      expect(tailRead(line), JSON.stringify(line)).toEqual(ALL_MISSED);
+    }
+  });
+
+  it("the words: the substitution ends where bash ends it, and its body is read as a line", () => {
+    expect(words(`echo "$(echo $'\\'')"; x`, GUARD_READS.run)).toEqual([["echo", `$(echo $'\\'')`], ["x"], ["echo", "'"]]);
+    // an old bash pairs the apostrophe off, so the line is read its way as well: more segments, these among them
+    const doc = words(`echo "$(cat <<'EOF'\nDon't\nEOF\n)"; x`, GUARD_READS.run);
+    expect(doc.slice(0, 2)).toEqual([["echo", `$(cat <<'EOF'\nDon't\nEOF\n)`], ["x"]]);
+    expect(doc).toContainEqual(["cat"]);
+  });
+});

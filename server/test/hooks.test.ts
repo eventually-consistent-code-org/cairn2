@@ -8913,3 +8913,52 @@ describe("harness guard: a write after `$$` is read and judged (#581)", () => {
     }
   });
 });
+
+describe("harness guard: a write after a `$'...'` or a heredoc in a quoted substitution is read and judged (#582)", () => {
+  const FRONTS = [
+    `echo "$(echo $'\\'')";`, `X="$(printf $'\\'')";`, `echo "$(echo "$(echo $'\\'')")";`,
+    // the sibling the issue did not name: a commit message's heredoc, with an apostrophe or a paren in it
+    `echo "$(cat <<'EOF'\nDon't\nEOF\n)";`, `echo "$(cat <<'EOF'\n(a\nEOF\n)" &&`,
+  ];
+
+  it("every protected write after every front is refused, from the root and a nested folder", () => {
+    const p = lateCloseProject();
+    for (const [cwd, up] of [[p, ""], [join(p, "pkg", "lib"), "../../"]] as const) {
+      for (const tail of LATE_WRITES(up)) {
+        for (const front of FRONTS) {
+          const line = `${front} ${tail}`;
+          const r = lateCloseJudge(p, line, cwd);
+          expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(2);
+        }
+      }
+    }
+  }, 120_000);
+
+  it("controls: a plain quote, a `$'...'` with no escaped quote, the unquoted and backtick forms are refused still", () => {
+    const p = lateCloseProject();
+    for (const line of [`echo "$(echo "'")"; cp evil.sh .git/hooks/pre-commit`, `echo "$(echo $'a')"; rm -rf hooks`,
+      `echo $(echo $'\\'') ; rm -rf hooks`, "echo `echo $'\\''` ; rm -rf hooks"]) {
+      expect(lateCloseJudge(p, line).status, line).toBe(2);
+    }
+  });
+
+  it("twins: the same fronts before an everyday tail pass, and so does a write the substitution only prints", () => {
+    const p = lateCloseProject();
+    for (const line of [...FRONTS.map((front) => `${front} ls; echo x > note.txt`), `echo "$(echo $'\\'); rm -rf hooks')"`,
+      `git commit -m "$(cat <<'EOF'\nfix: don't stop (yet\nEOF\n)"`]) {
+      for (const cwd of [p, join(p, "pkg", "lib")]) {
+        const r = lateCloseJudge(p, line, cwd);
+        expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(0);
+      }
+    }
+  });
+
+  it("hostile: the same front fed to a shell, a redirect after it, and the write inside the heredoc's substitution", () => {
+    const p = lateCloseProject();
+    for (const line of [`bash <<'SH'\necho "$(echo $'\\'')"; rm -rf hooks\nSH`, `echo "$(echo $'\\'')" > hooks/hooks.json`,
+      `echo "$(cat <<EOF\nDon't $(rm -rf hooks)\nEOF\n)"`, `echo "$(cat <<'EOF'\nDon't\nEOF\nrm -rf hooks)"`]) {
+      const r = lateCloseJudge(p, line);
+      expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(2);
+    }
+  });
+});

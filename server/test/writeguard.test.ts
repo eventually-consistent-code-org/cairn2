@@ -862,3 +862,37 @@ describe("write guard: a write after `$$` is read and judged (#581)", () => {
     }
   });
 });
+
+describe("write guard: a write after a `$'...'` or a heredoc in a quoted substitution is read and judged (#582)", () => {
+  const FRONTS = [`echo "$(echo $'\\'')";`, `X="$(printf $'\\'')";`, `echo "$(echo "$(echo $'\\'')")";`,
+    `echo "$(cat <<'EOF'\nDon't\nEOF\n)";`, `echo "$(cat <<'EOF'\n(a\nEOF\n)" &&`];
+
+  for (const where of ["root", "nested"] as const) {
+    it(`a read-only type's write after every front is refused, from the ${where}`, () => {
+      const c = at(fixture(), where);
+      for (const front of FRONTS) {
+        const line = `${front} echo x > ${c.rel}src/x.ts`;
+        const r = judge(c, sh(line));
+        expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(2);
+        expect(r.stderr, line).toContain("src/x.ts");
+      }
+    });
+
+    it(`twins: the same fronts reading, and a write the substitution only prints, pass, from the ${where}`, () => {
+      const c = at(fixture(), where);
+      for (const line of [...FRONTS.map((front) => `${front} cat ${c.rel}seed.txt`), `echo "$(echo $'\\'); echo x > ${c.rel}src/x.ts')"`]) {
+        const r = judge(c, sh(line));
+        expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(0);
+      }
+    });
+  }
+
+  it("controls and a hostile redirect: forms read before, and a redirect right after the substitution", () => {
+    const c = at(fixture(), "root");
+    for (const line of [`echo "$(echo "'")"; echo x > src/x.ts`, `echo "$(echo $'a')"; echo x > src/x.ts`, `echo "$(echo $'\\'')" > src/x.ts`,
+      `echo "$(cat <<'EOF'\nDon't\nEOF\n)" > src/x.ts`]) {
+      const r = judge(c, sh(line));
+      expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(2);
+    }
+  });
+});
