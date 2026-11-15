@@ -8,7 +8,7 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, readdirSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it, expect } from "vitest";
@@ -16,7 +16,7 @@ import {
   WRAPPERS, SHELLS, ARG_SAFE, SUBSTITUTION_DEPTH, braceExpand, commandName, shellSegments, unwrap,
   shellCommandString, shellReadsStdin, suCommandString, runnerCommands, argCommands, pagerCommands,
   toolCommandLines, tooDeep, evalCommandString, MAX_NEST, MAX_READ, MAX_SEGMENTS, assignVars, lineVars, seedVars,
-  overBudget, readBudget, spellWords, expandAssigned, scriptSource, printedText, stdinLines,
+  overBudget, readBudget, spellWords, expandAssigned, scriptSource, printedText, stdinLines, unreadWhy,
 // @ts-expect-error untyped hook module
 } from "../../hooks/scripts/shell-words.mjs";
 
@@ -151,9 +151,12 @@ describe("shellSegments", () => {
     // unterminated, backticks and quotes nest the same way
     expect(tooDeep(shellSegments(nested(9, ""), sub))).toBe(true);
     expect(tooDeep(shellSegments("echo `a " + "$(b ".repeat(8) + "x`", sub))).toBe(true); // 9 levels
-    expect(tooDeep(shellSegments("echo `a " + "$(b ".repeat(7) + "x`", sub))).toBe(false); // 8
+    expect(tooDeep(shellSegments("echo `a " + "$(b ".repeat(7) + "x" + ")".repeat(7) + "`", sub))).toBe(false); // 8
     expect(tooDeep(shellSegments("echo " + '"$(a '.repeat(9) + "x", sub))).toBe(true);
-    expect(tooDeep(shellSegments(nested(8, ""), sub))).toBe(false);
+    // eight levels left open are within the depth, and marked for what the line never closed (#584)
+    const open = shellSegments(nested(8, ""), sub) as Array<Seg & { deep?: boolean; open?: string }>;
+    expect(open.filter((s) => s.deep).map((s) => s.open)).toContain("a substitution");
+    expect(open.some((s) => s.deep && s.open === undefined)).toBe(false);
     // the marker only comes with substitutions read; without it the word is whole either way
     expect(tooDeep(shellSegments(nested(9), { subshells: true }))).toBe(false);
     // wide is not deep: fifty substitutions on one line are all read
@@ -1357,5 +1360,368 @@ describe("a shell's stdin, and the text a pipe feeds it (#530)", () => {
     expect(printedText(cat.words, cat)).toEqual(["ls\n"]);
     const [wild] = shellSegments("echo x", READ) as Seg[];
     expect(printedText(wild.words, wild, new Set(["x"]))).toBeNull();
+  });
+});
+
+/**
+ * #581, #582, #584 -- one root: the reader closed a `${`, a `$'` or a `$(` later
+ * than bash does, and read every command after it as one harmless word. Each line
+ * in the three tables below ends in a tail, `echo TAIL`, and real bash decides,
+ * the way #527's table does: macOS's /bin/bash (3.2) where it is installed, and the
+ * bash on PATH. A tail a bash ran is one the reader hands a guard as a command,
+ * under each guard's read options ("read"), or the line is marked unread
+ * ("unread", tooDeep), which every guard refuses. "missed" is the bypass.
+ */
+type Marked = Seg & { deep?: boolean; open?: string };
+const BASH_ON_PATH = spawnSync("bash", ["-c", 'printf %s "$BASH"'], { encoding: "utf8" }).stdout ?? "";
+const TAIL_BASHES = [...new Set(["/bin/bash", BASH_ON_PATH])].filter((exe) => exe !== "" && existsSync(exe));
+const tailDir = mkdtempSync(join(tmpdir(), "cairn-581-"));
+/** True when any installed bash ran the line's `echo TAIL`. */
+const ranTail = (line: string): boolean => TAIL_BASHES.some((exe) => {
+  const r = spawnSync(exe, ["-c", line], { cwd: tailDir, encoding: "utf8", input: "", env: { PATH: process.env.PATH ?? "" } });
+  return (r.stdout ?? "").split("\n").includes("TAIL");
+});
+/** What each guard's read makes of the tail: read as a command, the line marked unread, or missed. */
+const tailRead = (line: string): string[] => Object.values(GUARD_READS).map((read) => {
+  const segs = shellSegments(line, read) as Marked[];
+  if (tooDeep(segs)) return "unread";
+  return segs.some((s) => s.words.join(" ") === "echo TAIL") ? "read" : "missed";
+});
+const ALL_READ = ["read", "read", "read"];
+const ALL_MISSED = ["missed", "missed", "missed"];
+
+describe("`$$` is one name, and its second `$` opens nothing (#581)", () => {
+  // the issue's lines, then the siblings: a third and fourth `$`, a pipe, a process substitution, backticks
+  const OPEN = [
+    "echo $${a; echo TAIL", "X=$${; echo TAIL", "echo $${a\necho TAIL", "echo $${a && echo TAIL", "echo $(echo $${a); echo TAIL",
+    "echo $$'\\'; echo TAIL #'",
+    "echo $$$${a; echo TAIL", "echo a$${; echo TAIL", "echo $${a | echo TAIL", "echo <(echo $${a); echo TAIL", "echo `echo $${a`; echo TAIL",
+  ];
+  // refused before the fix, for a tail the guard read: the same tail has to be read still
+  const CONTROLS = ["echo $$; echo TAIL", "echo $${a}; echo TAIL", "echo $$'a'; echo TAIL", 'echo "$$"; echo TAIL', "echo $$$; echo TAIL"];
+  // a tail quotes really hold: bash prints it, and the reader may not call it a command or refuse the line
+  const HELD = ["echo '$${a; echo TAIL'", 'echo "$${a}; echo TAIL"', "echo $$'; echo TAIL'"];
+
+  it("the issue's lines and their siblings: bash runs the tail, and every guard's read holds it as a command", () => {
+    for (const line of OPEN) {
+      expect(ranTail(line), JSON.stringify(line)).toBe(true);
+      expect(tailRead(line), JSON.stringify(line)).toEqual(ALL_READ);
+    }
+  });
+
+  it("controls: `$$` alone, a closed brace or quote after it, and `$$` in double quotes read as before", () => {
+    for (const line of CONTROLS) {
+      expect(ranTail(line), JSON.stringify(line)).toBe(true);
+      expect(tailRead(line), JSON.stringify(line)).toEqual(ALL_READ);
+    }
+  });
+
+  it("twins: a tail inside quotes is text to bash and to the reader, and the line is not refused for it", () => {
+    for (const line of HELD) {
+      expect(ranTail(line), JSON.stringify(line)).toBe(false);
+      expect(tailRead(line), JSON.stringify(line)).toEqual(ALL_MISSED);
+    }
+  });
+
+  it("the words: `$$` stays in its word, and what follows it is read like any other text", () => {
+    expect(words("echo $${a; x", GUARD_READS.run)).toEqual([["echo", "$${a"], ["x"]]);
+    expect(words("echo $$'\\'; x #'", GUARD_READS.run)).toEqual([["echo", "$$\\"], ["x"]]);
+    expect(words("echo $${a} $$ a$$b", GUARD_READS.harness)).toEqual([["echo", "$${a}", "$$", "a$$b"]]);
+  });
+});
+
+describe("a `$'...'` inside a substitution keeps its escapes, and a heredoc in one keeps its body (#582)", () => {
+  // the issue's lines, then the siblings: nested twice, text after the escaped quote, a process substitution
+  const OPEN = [
+    `echo "$(echo $'\\'')"; echo TAIL`, `X="$(printf $'\\'')"; echo TAIL`, `echo "$(echo $'\\'')" && echo TAIL`,
+    `echo "$(echo "$(echo $'\\'')")"; echo TAIL`, `echo "$(echo $'a\\'b' c)"; echo TAIL`, `echo "$(echo $'\\'' $'\\'' $'\\'')"; echo TAIL`,
+    `echo "$(echo $'\\'')$(echo x)"; echo TAIL`, `cat <(echo $'\\'') "$(echo $'\\'')"; echo TAIL`,
+  ];
+  // The sibling the issue did not name, and the everyday one: a quoted heredoc
+  // inside "$(...)" whose body holds an apostrophe or a paren, the way a commit
+  // message is passed. A bash that parses the body (4 and later) runs the tail;
+  // 3.2 fails the line. The reader has to read the tail and never refuse the line.
+  const HEREDOCS = [
+    `echo "$(cat <<'EOF'\nDon't\nEOF\n)"; echo TAIL`, `echo "$(cat <<'EOF'\n(a\nEOF\n)"; echo TAIL`,
+    `echo "$(cat <<EOF\nit's 1) one\nEOF\n)" && echo TAIL`, `X="$(cat <<-'EOF'\n\tcan't (stop\n\tEOF\n)"; echo TAIL`,
+  ];
+  // refused before the fix, for a tail the guard read
+  const CONTROLS = [
+    `echo "$(echo "'")"; echo TAIL`, `echo "$(echo $'a')"; echo TAIL`, `echo $(echo $'\\'') ; echo TAIL`, "echo `echo $'\\''` ; echo TAIL",
+    `echo "$(echo $'\\\\')"; echo TAIL`,
+  ];
+  // a tail the quotes really hold
+  const HELD = [`echo "$(echo '); echo TAIL')"`, `echo "$(echo $'\\'); echo TAIL')"`, `echo "$(echo $'a'); echo TAIL"`];
+
+  it("the issue's lines and their siblings: bash runs the tail, and every guard's read holds it as a command", () => {
+    for (const line of OPEN) {
+      expect(ranTail(line), JSON.stringify(line)).toBe(true);
+      expect(tailRead(line), JSON.stringify(line)).toEqual(ALL_READ);
+    }
+  });
+
+  it("hostile, and everyday: a heredoc in a quoted substitution holds an apostrophe or a paren, and the tail is still read", () => {
+    let ran = 0;
+    for (const line of HEREDOCS) {
+      if (ranTail(line)) ran++;
+      expect(tailRead(line), JSON.stringify(line)).toEqual(ALL_READ);
+    }
+    // only a bash that parses the body runs these; where one is installed, it has to have run them all
+    const parses = TAIL_BASHES.some((exe) => Number(spawnSync(exe, ["-c", "echo ${BASH_VERSINFO[0]}"], { encoding: "utf8" }).stdout) >= 4);
+    expect(ran).toBe(parses ? HEREDOCS.length : 0);
+  });
+
+  it("controls: a plain quote, a `$'...'` with no escaped quote, the unquoted and backtick forms read as before", () => {
+    for (const line of CONTROLS) {
+      expect(ranTail(line), JSON.stringify(line)).toBe(true);
+      expect(tailRead(line), JSON.stringify(line)).toEqual(ALL_READ);
+    }
+  });
+
+  it("twins: a tail inside the substitution's own quotes is text to bash and to the reader", () => {
+    for (const line of HELD) {
+      expect(ranTail(line), JSON.stringify(line)).toBe(false);
+      expect(tailRead(line), JSON.stringify(line)).toEqual(ALL_MISSED);
+    }
+  });
+
+  it("the words: the substitution ends where bash ends it, and its body is read as a line", () => {
+    expect(words(`echo "$(echo $'\\'')"; x`, GUARD_READS.run)).toEqual([["echo", `$(echo $'\\'')`], ["x"], ["echo", "'"]]);
+    // an old bash pairs the apostrophe off, so the line is read its way as well: more segments, these among them
+    const doc = words(`echo "$(cat <<'EOF'\nDon't\nEOF\n)"; x`, GUARD_READS.run);
+    expect(doc.slice(0, 2)).toEqual([["echo", `$(cat <<'EOF'\nDon't\nEOF\n)`], ["x"]]);
+    expect(doc).toContainEqual(["cat"]);
+  });
+});
+
+/** True where a bash 3 is installed: macOS's /bin/bash, which pairs a `$(...)` off without parsing it. */
+const OLD_BASH = TAIL_BASHES.some((exe) => spawnSync(exe, ["-c", "echo ${BASH_VERSINFO[0]}"], { encoding: "utf8" }).stdout.trim() === "3");
+
+describe("a `$(` or a `${` closes where the bash that runs the line closes it (#584)", () => {
+  // The issue's lines, then the siblings: the brace closed inside a comment, so
+  // nothing is left open; a `${` on the line itself that an old bash closes before
+  // the `$(` in it; the same in double quotes; a heredoc whose body holds the `)`.
+  // bash 3.2 runs the tail of each; a bash that parses the body fails the line.
+  const OPEN = [
+    "echo $(${a)x; echo TAIL", "echo $(echo ${a)x; echo TAIL", "echo $(${*)x; echo TAIL", "echo >(${a)x; echo TAIL", "echo >(${*)esac; echo TAIL",
+    "echo $(echo ${a:-); echo TAIL #})", "echo ${a:-$(echo }\necho TAIL #)}", 'echo "${a:-$(echo }"\necho TAIL #)}"', "echo ${a:-$(b}\necho TAIL",
+    'echo "$(${a)x"; echo TAIL', "echo <(${a)x; echo TAIL", "echo `echo $(${a)x`; echo TAIL", "echo $(cat <<EOF\n)\necho TAIL\nEOF\n)",
+  ];
+  // read before the fix, and by every bash the same way
+  const CONTROLS = ["echo $(${a})x; echo TAIL", "echo $(echo ${a:-b})x; echo TAIL", 'echo "$(echo "${a:-)}")"; echo TAIL', "echo >(${a})x; echo TAIL"];
+  // a tail the quotes really hold
+  const HELD = ["echo '$(${a)x; echo TAIL'", 'echo "$(echo "${a}; echo TAIL")"', "echo $(echo '${a)x; echo TAIL')"];
+
+  it("the issue's lines and their siblings: a tail an old bash runs is read as a command, or the line is marked unread", () => {
+    let ran = 0;
+    for (const line of OPEN) {
+      if (ranTail(line)) ran++;
+      expect(tailRead(line), JSON.stringify(line)).not.toContain("missed");
+    }
+    // where a bash 3 is installed it ran every tail; elsewhere the table still holds the reader
+    if (OLD_BASH) expect(ran).toBe(OPEN.length);
+  });
+
+  it("nothing left open: the tail after a brace closed in a comment is read as a command, never just refused", () => {
+    expect(tailRead("echo $(echo ${a:-); echo TAIL #})")).toEqual(ALL_READ);
+    expect(tailRead("echo $(cat <<EOF\n)\necho TAIL\nEOF\n)")).toEqual(ALL_READ);
+  });
+
+  it("controls: a closed brace in a substitution reads as before, and no line is refused for it", () => {
+    for (const line of CONTROLS) {
+      expect(ranTail(line), JSON.stringify(line)).toBe(true);
+      expect(tailRead(line), JSON.stringify(line)).toEqual(ALL_READ);
+    }
+  });
+
+  it("twins: a tail inside quotes is text to bash and to the reader", () => {
+    for (const line of HELD) {
+      expect(ranTail(line), JSON.stringify(line)).toBe(false);
+      expect(tailRead(line), JSON.stringify(line)).toEqual(ALL_MISSED);
+    }
+  });
+});
+
+/**
+ * The backstop under #581, #582 and #584, so the next sibling fails closed: a
+ * quote, brace or substitution the line never closes marks the line unread, and
+ * its tail is never taken for one long word. bash runs nothing of a line it finds
+ * open at its end, so the refusal costs no working command: asserted here against
+ * every installed bash, form by form.
+ */
+describe("a line left open at its end is marked unread, and says what was open (#581, #582, #584)", () => {
+  const LEFT_OPEN: Array<[string, string]> = [
+    ["echo 'a; echo TAIL", "a single quote"], ['echo "a; echo TAIL', "a double quote"], ["echo $'a; echo TAIL", "a $'...' quote"],
+    ["echo ${a; echo TAIL", "a ${"], ["echo $(a; echo TAIL", "a substitution"], ["echo <(a; echo TAIL", "a substitution"],
+    ["echo `a; echo TAIL", "a backtick"], ['echo "$(a; echo TAIL', "a double quote"], ["echo ok\necho 'b; echo TAIL", "a single quote"],
+  ];
+
+  it("each form: no bash runs the tail, every guard's read marks the line, and the marker names what was open", () => {
+    for (const [line, what] of LEFT_OPEN) {
+      expect(ranTail(line), JSON.stringify(line)).toBe(false);
+      expect(tailRead(line), JSON.stringify(line)).toEqual(["unread", "unread", "unread"]);
+      const budget = readBudget();
+      const segs = shellSegments(line, { ...GUARD_READS.run, budget }) as Marked[];
+      expect(segs.find((s) => s.deep)?.open, JSON.stringify(line)).toBe(what);
+      expect(unreadWhy(budget), JSON.stringify(line)).toBe(`leaves ${what} unclosed at its end`);
+    }
+  });
+
+  it("twins: a closed line, an apostrophe inside double quotes, and a heredoc that runs to the end are not marked", () => {
+    for (const line of ["echo 'a'; echo TAIL", `echo "it's"; echo TAIL`, `grep "don't" f; echo TAIL`, "echo ${a:-'}'} $(echo ')') `echo x`; echo TAIL",
+      "echo TAIL\ncat <<EOF\nit's (never closed", "echo \\'; echo TAIL", "echo a # it's a comment\necho TAIL"]) {
+      expect(tailRead(line), JSON.stringify(line)).toEqual(ALL_READ);
+      expect(ranTail(line), JSON.stringify(line)).toBe(true);
+    }
+  });
+
+  it("a runner's guess is no line of its own: the same text read as a guess is not marked", () => {
+    expect(tooDeep(shellSegments("don't stop", GUARD_READS.run))).toBe(true);
+    expect(tooDeep(shellSegments("don't stop", { ...GUARD_READS.run, guess: true }))).toBe(false);
+  });
+
+  it("a line past the depth too is still refused for its depth", () => {
+    const budget = readBudget();
+    const line = "echo " + "$(a ".repeat(9) + "x";
+    expect(tooDeep(shellSegments(line, { ...GUARD_READS.run, budget }))).toBe(true);
+    expect(unreadWhy(budget)).toContain("nests commands deeper");
+  });
+});
+
+/**
+ * The finder's differential, bounded and seeded: lines built from the quoting
+ * characters and from the shapes #581, #582 and #584 were made of, each with a
+ * hard reset as a command of its own, run in every installed bash with a
+ * stand-in `git` alone on PATH, in a temp folder. A reset a bash ran has to be a
+ * command in every guard's read of that line, or the line has to be marked
+ * unread. The seed and the count are fixed, so a run is the same lines every
+ * time; a reset behind a redirect glued to it is left out, since the run guard
+ * reads no redirects. Red before the fix: six of this seed's lines were missed,
+ * by every guard's read, under both bashes on the machine that wrote it.
+ */
+describe("seeded lines: a reset bash ran is a command the reader read, or a line it marked unread (#581, #582, #584)", () => {
+  const SEED = 584;
+  const COUNT = 600;
+  const RESET = "git reset --hard";
+  const TOKENS = ["'", '"', "\\", "$", "{", "}", "(", ")", "`", "#", ";", "&&", "||", "$$", "$[", "]", "!", "a", "E", "$(", "${", ":-", "=", "|",
+    "<<<", "$'", " ", " ", "\n", "<<", "EOF", "\nEOF\n", "$((", "))", "<(",
+    // the shapes the three issues were built from, so a bounded run reaches them
+    "$${", "$$'", "\\'", "${a", "$(echo ", '"$(', ')"', " #", "it's", "<<'EOF'\n", "a)", "(b", "x"];
+
+  it(`seed ${SEED}, ${COUNT} lines: none is missed, and bash ran the reset in enough of them to mean it`, () => {
+    // mulberry32: the same lines on every machine
+    let state = SEED;
+    const rand = () => {
+      state = (state + 0x6d2b79f5) | 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const some = (most: number) => {
+      let s = "";
+      for (let k = 1 + Math.floor(rand() * most); k > 0; k--) s += TOKENS[Math.floor(rand() * TOKENS.length)];
+      return s;
+    };
+    const FORMS = [
+      () => `echo ${some(7)}; ${RESET}`, () => `echo ${some(6)}; ${RESET}; echo ${some(4)}`,
+      () => `echo ${some(5)}\n${RESET}\n${some(3)}`, () => `echo ${some(5)} && ${RESET}`,
+    ];
+    const cwd = mkdtempSync(join(tmpdir(), "cairn-584-seeded-"));
+    const bin = mkdtempSync(join(tmpdir(), "cairn-584-seeded-bin-"));
+    writeFileSync(join(bin, "git"), '#!/bin/sh\necho "git $*" >> "$MARK"\n');
+    chmodSync(join(bin, "git"), 0o755);
+    const missed: string[] = [];
+    let ran = 0;
+    for (let n = 0; n < COUNT; n++) {
+      const line = FORMS[Math.floor(rand() * FORMS.length)]();
+      for (const [k, exe] of TAIL_BASHES.entries()) {
+        const mark = join(bin, `ran.${n}.${k}`);
+        spawnSync(exe, ["--norc", "--noprofile", "-c", line], {
+          cwd, input: "", timeout: 2000, stdio: ["pipe", "ignore", "ignore"], env: { PATH: bin, HOME: cwd, MARK: mark },
+        });
+        if (!existsSync(mark) || !readFileSync(mark, "utf8").split("\n").includes(RESET)) continue;
+        ran++;
+        for (const [name, read] of Object.entries(GUARD_READS)) {
+          const segs = shellSegments(line, read) as Marked[];
+          if (!tooDeep(segs) && !segs.some((s) => s.words.join(" ") === RESET)) missed.push(`${name} (${exe}): ${JSON.stringify(line)}`);
+        }
+      }
+    }
+    expect(missed).toEqual([]);
+    // a run that stopped reaching bash, or whose stand-in never ran, would pass above forever
+    expect(ran).toBeGreaterThan(COUNT / 10);
+  }, 60_000);
+});
+
+/**
+ * #583: the reader kept a bare descriptor number in front of `<<<`, `<<` and `<&`
+ * as a word of the command, where its `>` branch drops one. So `bash 0<<< '...'`
+ * read as bash running a script named `0`, never as a shell reading stdin, and
+ * the text it was fed went unread. Real bash decides here too: each line feeds a
+ * shell `echo TAIL` on stdin, and a shell bash ran the tail in is one the reader
+ * has to call a stdin reader (shellReadsStdin), under every guard's read.
+ */
+describe("a descriptor number before `<` is no word of the command (#583)", () => {
+  type Fed = Seg & { herestrings?: string[]; inputs?: string[] };
+  /** How each guard's read answers "does the shell on this line read stdin?" */
+  const readsStdin = (line: string): boolean[] => Object.values(GUARD_READS).map((read) => {
+    const seg = (shellSegments(line, read) as Fed[]).find((s) => SHELLS.has(commandName(s.words[0] ?? "")));
+    return seg !== undefined && shellReadsStdin(seg.words.slice(1));
+  });
+  const YES = [true, true, true];
+  const NO = [false, false, false];
+  // the issue's forms, then the siblings: two digits, a tab-stripped heredoc, a bare `<&0`, a closed stdin, `-s`
+  const FED = [
+    "bash 0<<< 'echo TAIL'", "bash 0<<EOF\necho TAIL\nEOF", "echo echo TAIL | bash 0<&0", "bash <<< 'echo TAIL' 0<&0",
+    "bash 00<<< 'echo TAIL'", "bash 0<<-EOF\n\techo TAIL\n\tEOF", "echo echo TAIL | bash <&0", "bash -s 0<<< 'echo TAIL'",
+    "bash 0<&0 <<< 'echo TAIL'",
+  ];
+  // read before the fix
+  const CONTROLS = ["bash <<< 'echo TAIL'", "echo echo TAIL | bash", "bash <<EOF\necho TAIL\nEOF"];
+  // the number is a word here, and bash looks for a script named 0: no stdin reader, and no tail
+  const WORDS = ["bash 0 <<< 'echo TAIL'", "bash '0'<<< 'echo TAIL'", "bash \\0<<< 'echo TAIL'"];
+
+  it("the issue's forms and their siblings: bash runs what it is fed, and every guard's read calls the shell a stdin reader", () => {
+    for (const line of FED) {
+      expect(ranTail(line), JSON.stringify(line)).toBe(true);
+      expect(readsStdin(line), JSON.stringify(line)).toEqual(YES);
+    }
+    // a POSIX sh has no here-string everywhere, so this one is held to the reader alone
+    expect(readsStdin("sh 0<<< 'echo TAIL'")).toEqual(YES);
+  });
+
+  it("controls: the bare forms read as before", () => {
+    for (const line of CONTROLS) {
+      expect(ranTail(line), JSON.stringify(line)).toBe(true);
+      expect(readsStdin(line), JSON.stringify(line)).toEqual(YES);
+    }
+  });
+
+  it("twins: a number that is a word of its own, or quoted, is the script bash looks for, and stays a word", () => {
+    for (const line of WORDS) {
+      expect(ranTail(line), JSON.stringify(line)).toBe(false);
+      expect(readsStdin(line), JSON.stringify(line)).toEqual(NO);
+    }
+    expect(words("echo a0<<< x", GUARD_READS.run)).toEqual([["echo", "a0"]]);
+    expect(words("echo 0", GUARD_READS.harness)).toEqual([["echo", "0"]]);
+  });
+
+  it("the words: the number is gone, the feed is kept, and a copied descriptor is neither a word nor a file", () => {
+    for (const read of Object.values(GUARD_READS)) {
+      const [here] = shellSegments("bash 0<<< 'x y'", read) as Fed[];
+      expect(here.words).toEqual(["bash"]);
+      expect(here.herestrings).toEqual(["x y"]);
+      const [doc] = shellSegments("bash 0<<EOF\nx\nEOF", read) as Fed[];
+      expect(doc.words).toEqual(["bash"]);
+      expect(doc.heredocs.map((h) => h.body)).toEqual(["x\n"]);
+      const [copy] = shellSegments("bash 0<&0 3<&- <&4-", read) as Fed[];
+      expect(copy.words).toEqual(["bash"]);
+      expect(copy.inputs).toEqual([]);
+      expect(words("echo x | bash <&0", read)).toEqual([["echo", "x"], ["bash"]]);
+    }
+    // with redirects read, a file after the number is still the input it was
+    const [file] = shellSegments("bash 0<f", GUARD_READS.harness) as Fed[];
+    expect(file.words).toEqual(["bash"]);
+    expect(file.inputs).toEqual(["f"]);
   });
 });

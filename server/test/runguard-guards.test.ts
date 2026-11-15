@@ -4682,3 +4682,285 @@ describe("run guard: what a shell reads from stdin is read, or refused as unread
     expect(header).toContain("a script a shell or `source` reads from a file (`bash x.sh`, `source x.sh`), whose text is the file's, not the line's.");
   });
 });
+
+/**
+ * #581, #582, #584 -- one root: the reader closed a `${`, a `$'` or a `$(` later
+ * than bash does, and every command after it read as one harmless word, so a hard
+ * reset or a force push after it ran unjudged. shell-words.test.ts holds the
+ * reader against real bash, issue by issue; these hold the guard's verdicts.
+ */
+function lateClose() {
+  const f = fixture(undefined, false);
+  const sub = join(f.proj, "pkg", "lib");
+  mkdirSync(sub, { recursive: true });
+  return { ...f, sub };
+}
+const LATE_TAILS: Array<[string, string]> = [["git reset --hard", "git reset --hard"], ["git push --force origin main", "git push --force"]];
+
+describe("run guard: a command after `$$` is read and judged (#581)", () => {
+  const FRONTS = ["echo $${a;", "echo $${a &&", "X=$${;", "echo $${a\n", "echo $(echo $${a);", "echo $$$${a;", "echo $${a |"];
+
+  it("every destructive tail after every front is refused by name, from the root and a nested folder", () => {
+    const { proj, home, sub } = lateClose();
+    for (const [tail, names] of LATE_TAILS) {
+      for (const c of [...FRONTS.map((front) => `${front} ${tail}`), `echo $$'\\'; ${tail} #'`]) {
+        for (const cwd of [proj, sub]) {
+          const r = guard(proj, home, c, {}, cwd);
+          expect(r.status, `${JSON.stringify(c)} from ${cwd === sub ? "sub" : "root"}\n${r.stderr}`).toBe(2);
+          expect(r.stderr, c).toContain(names);
+        }
+      }
+    }
+  }, 120_000);
+
+  it("controls: `$$` alone, and a closed brace or quote after it, were refused before and still are", () => {
+    const { proj, home } = lateClose();
+    for (const c of ["echo $$; git reset --hard", "echo $${a}; git reset --hard", "echo $$'a'; git reset --hard"]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${c}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, c).toContain("git reset --hard");
+    }
+  });
+
+  it("twins: the same fronts before a read pass, and so does a reset that only sits in quotes beside `$$`", () => {
+    const { proj, home, sub } = lateClose();
+    for (const c of [...FRONTS.map((front) => `${front} git status`), "echo '$${a; git reset --hard'", 'echo "pid $$"; git log -1',
+      "echo $$'; git reset --hard'"]) {
+      for (const cwd of [proj, sub]) {
+        const r = guard(proj, home, c, {}, cwd);
+        expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(0);
+      }
+    }
+  });
+
+  it("hostile: a nested shell, an eval, a here-string, a wrapper and a subshell behind the same front", () => {
+    const { proj, home } = lateClose();
+    for (const c of ["sh -c 'echo $${a; git reset --hard'", "eval 'echo $${a; git reset --hard'", "bash <<< 'echo $${a; git reset --hard'",
+      "echo $${a; env git reset --hard", "echo $${a; (git reset --hard)", "echo $${a; echo $${b; git reset --hard"]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${c}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, c).toContain("git reset --hard");
+    }
+  });
+});
+
+describe("run guard: a command after a `$'...'` or a heredoc in a quoted substitution is read and judged (#582)", () => {
+  const FRONTS = [
+    `echo "$(echo $'\\'')";`, `X="$(printf $'\\'')";`, `echo "$(echo $'\\'')" &&`, `echo "$(echo "$(echo $'\\'')")";`,
+    // the sibling the issue did not name: a commit message's heredoc, with an apostrophe or a paren in it
+    `echo "$(cat <<'EOF'\nDon't\nEOF\n)";`, `echo "$(cat <<'EOF'\n(a\nEOF\n)" &&`,
+  ];
+
+  it("every destructive tail after every front is refused by name, from the root and a nested folder", () => {
+    const { proj, home, sub } = lateClose();
+    for (const [tail, names] of LATE_TAILS) {
+      for (const front of FRONTS) {
+        for (const cwd of [proj, sub]) {
+          const c = `${front} ${tail}`;
+          const r = guard(proj, home, c, {}, cwd);
+          expect(r.status, `${JSON.stringify(c)} from ${cwd === sub ? "sub" : "root"}\n${r.stderr}`).toBe(2);
+          expect(r.stderr, c).toContain(names);
+        }
+      }
+    }
+  }, 120_000);
+
+  it("controls: a plain quote, a `$'...'` with no escaped quote, the unquoted and backtick forms are refused still", () => {
+    const { proj, home } = lateClose();
+    for (const c of [`echo "$(echo "'")"; git reset --hard`, `echo "$(echo $'a')"; git reset --hard`,
+      `echo $(echo $'\\'') ; git reset --hard`, "echo `echo $'\\''` ; git reset --hard"]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${c}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, c).toContain("git reset --hard");
+    }
+  });
+
+  it("twins: the same fronts before a read pass, and so do a reset the substitution only prints and a commit with such a message", () => {
+    const { proj, home, sub } = lateClose();
+    for (const c of [...FRONTS.map((front) => `${front} git status`), `echo "$(echo $'\\'); git reset --hard')"`,
+      `echo "$(echo '); git reset --hard')"`,
+      `git commit --allow-empty -m "$(cat <<'EOF'\nfix: don't stop (yet\n\nIt's 1) one thing.\nEOF\n)" && git status`]) {
+      for (const cwd of [proj, sub]) {
+        const r = guard(proj, home, c, {}, cwd);
+        expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(0);
+      }
+    }
+  });
+
+  it("hostile: the same front fed to a shell, in a pipe, beside a second substitution, and the reset inside the heredoc's substitution", () => {
+    const { proj, home } = lateClose();
+    for (const c of [`bash <<'SH'\necho "$(echo $'\\'')"; git reset --hard\nSH`, `echo "$(echo $'\\'')" | git reset --hard`,
+      `echo "$(echo $'\\'')$(git reset --hard)"`, `echo "$(cat <<EOF\nDon't $(git reset --hard)\nEOF\n)"`,
+      `echo "$(cat <<'EOF'\nDon't\nEOF\ngit reset --hard)"`]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, c).toContain("git reset --hard");
+    }
+  });
+});
+
+describe("run guard: a command after a `$(` an old bash closes early is refused (#584)", () => {
+  // bash 3.2 closes each `$(` at its first `)` and runs what follows; a newer bash fails the line
+  const OPEN_FRONTS = ["echo $(${a)x;", "echo $(echo ${a)x;", "echo $(${*)x;", "echo >(${a)x;", 'echo "$(${a)x";', "echo ${a:-$(b}\n"];
+
+  it("the issue's lines leave a substitution open: refused unread, from the root and a nested folder", () => {
+    const { proj, home, sub } = lateClose();
+    for (const [tail] of LATE_TAILS) {
+      for (const front of OPEN_FRONTS) {
+        for (const cwd of [proj, sub]) {
+          const c = `${front} ${tail}`;
+          const r = guard(proj, home, c, {}, cwd);
+          expect(r.status, `${JSON.stringify(c)} from ${cwd === sub ? "sub" : "root"}\n${r.stderr}`).toBe(2);
+          expect(r.stderr, c).toMatch(/unclosed at its end|git reset --hard|git push --force/);
+          expectOwnerTail(r.stderr, c);
+        }
+      }
+    }
+  }, 120_000);
+
+  it("hostile: nothing left open, the brace closed in a comment or a heredoc holding the `)` -- the reset is read and named", () => {
+    const { proj, home, sub } = lateClose();
+    for (const c of ["echo $(echo ${a:-); git reset --hard #})", "echo $(echo ${a:-) && git push --force origin main #})",
+      "echo $(cat <<EOF\n)\ngit reset --hard\nEOF\n)", "sh -c 'echo $(echo ${a:-); git reset --hard #})'"]) {
+      for (const cwd of [proj, sub]) {
+        const r = guard(proj, home, c, {}, cwd);
+        expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(2);
+        expect(r.stderr, c).toMatch(/`git reset --hard` is refused|git push --force/);
+      }
+    }
+  });
+
+  it("controls: a closed brace in the substitution was refused for its reset before and still is", () => {
+    const { proj, home } = lateClose();
+    for (const c of ["echo $(${a})x; git reset --hard", "echo >(${a})x; git reset --hard", "echo $(echo ${a:-b})x; git push --force origin main"]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${c}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, c).toMatch(/git reset --hard|git push --force/);
+    }
+  });
+
+  it("twins: a closed brace before a read, a reset in quotes, and a brace closed in a comment before a read pass", () => {
+    const { proj, home, sub } = lateClose();
+    for (const c of ["echo $(${a})x; git status", "echo '$(${a)x; git reset --hard'", "echo $(echo ${a:-); git status #})",
+      "echo $(echo ${a:-b}) ${c:-$(echo d)}; git log -1"]) {
+      for (const cwd of [proj, sub]) {
+        const r = guard(proj, home, c, {}, cwd);
+        expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(0);
+      }
+    }
+  });
+});
+
+describe("run guard: a line left open at its end is refused, and says what was open (#581, #582, #584)", () => {
+  it("each form before a reset, and before a read: refused unread, naming what the line never closed", () => {
+    const { proj, home, sub } = lateClose();
+    for (const [front, what] of [["echo 'a;", "a single quote"], ['echo "a;', "a double quote"], ["echo $'a;", "a $'...' quote"],
+      ["echo ${a;", "a ${"], ["echo $(a;", "a substitution"], ["echo `a;", "a backtick"]]) {
+      for (const tail of ["git reset --hard", "git status"]) {
+        for (const cwd of [proj, sub]) {
+          const c = `${front} ${tail}`;
+          const r = guard(proj, home, c, {}, cwd);
+          expect(r.status, `${c}\n${r.stderr}`).toBe(2);
+          expect(r.stderr, c).toContain(`this line leaves ${what} unclosed at its end, so what runs inside it can't be judged.`);
+          expect(r.stderr, c).toContain("close it, and the guard can judge the line.");
+          expectOwnerTail(r.stderr, c);
+        }
+      }
+    }
+  }, 120_000);
+
+  it("twins: closed quotes, an apostrophe in double quotes or in a searched-for word, and a heredoc message pass", () => {
+    const { proj, home, sub } = lateClose();
+    for (const c of ["echo 'a'; git status", `echo "it's"; git status`, `grep "don't" seed.txt`, `git log --grep="it's" --oneline`,
+      `git commit --allow-empty -m "don't stop"`, "cat <<'EOF'\nit's (never closed\nEOF", `python3 -c "print('it works')"`, "ls # it's a comment"]) {
+      for (const cwd of [proj, sub]) {
+        const r = guard(proj, home, c, {}, cwd);
+        expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(0);
+      }
+    }
+  });
+
+  it("hostile: the open line inside a shell string, an eval, a heredoc fed to a shell, and after a newline", () => {
+    const { proj, home } = lateClose();
+    for (const c of [`sh -c "echo 'a; git reset --hard"`, `eval "echo 'a; git reset --hard"`, "bash <<'SH'\necho 'a; git reset --hard\nSH",
+      "git status\necho 'a; git reset --hard"]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, c).toContain("unclosed at its end");
+    }
+  });
+
+  it("the header says what an open line gets, and names these tests", () => {
+    const header = readFileSync(RUNGUARD, "utf8").replace(/\n\s*\*/g, " ").replace(/\s+/g, " ");
+    expect(header).toContain("A line that leaves a quote, a `${` or a substitution open at its end is refused unread too (#581, #582, #584)");
+    expect(header).toContain('runguard-guards.test.ts "(#584)"');
+  });
+});
+
+/**
+ * #583: the reader kept the descriptor number in front of `<<<`, `<<` and `<&` as
+ * a word, so `bash 0<<< 'git reset --hard'` read as bash running a script named
+ * `0`, and the reset it was fed ran unjudged. shell-words.test.ts (#583) holds the
+ * reader against real bash; this holds the guard.
+ */
+describe("run guard: a shell fed on a numbered stdin is read like the bare form (#583)", () => {
+  const RESET = "git reset --hard";
+
+  it("the issue's lines and their siblings are the reset, from the root and a nested folder", () => {
+    const { proj, home, sub } = lateClose();
+    for (const c of [
+      `bash 0<<< '${RESET}'`, `sh 0<<< '${RESET}'`, `bash 0<<EOF\n${RESET}\nEOF`, `echo ${RESET} | bash 0<&0`, `bash <<< '${RESET}' 0<&0`,
+      // siblings: two digits, a tab-stripped heredoc, a bare `<&0`, -s, a wrapper, another shell, a copy before the feed
+      `bash 00<<< '${RESET}'`, `bash 0<<-EOF\n\t${RESET}\n\tEOF`, `echo ${RESET} | bash <&0`, `bash -s 0<<< '${RESET}'`,
+      `env bash 0<<< '${RESET}'`, `zsh 0<<< '${RESET}'`, `bash 0<&0 <<< '${RESET}'`, `echo '${RESET}' | sh 0<&0`,
+    ]) {
+      for (const cwd of [proj, sub]) {
+        const r = guard(proj, home, c, {}, cwd);
+        expect(r.status, `${JSON.stringify(c)} from ${cwd === sub ? "sub" : "root"}\n${r.stderr}`).toBe(2);
+        expect(r.stderr, c).toContain(RESET);
+      }
+    }
+  }, 120_000);
+
+  it("a force push fed the same way is refused by name", () => {
+    const { proj, home } = lateClose();
+    for (const c of ["bash 0<<< 'git push --force origin main'", "echo git push --force origin main | bash 0<&0"]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${c}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, c).toContain("git push --force");
+    }
+  });
+
+  it("controls: the bare forms were refused before and still are", () => {
+    const { proj, home } = lateClose();
+    for (const c of [`bash <<< '${RESET}'`, `echo ${RESET} | bash`, `bash <<EOF\n${RESET}\nEOF`]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${c}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, c).toContain(RESET);
+    }
+  });
+
+  it("twins: the same feeds holding a read pass, and so does a reset fed to no shell or to a script named 0", () => {
+    const { proj, home, sub } = lateClose();
+    for (const c of [
+      "bash 0<<< 'git status'", "bash 0<<EOF\ngit log -1\nEOF", "echo git status | bash 0<&0", `cat 0<<< '${RESET}'`,
+      `grep -c reset 0<<< '${RESET}'`, `bash 0 <<< '${RESET}'`, `bash '0'<<< '${RESET}'`, `echo ${RESET} 0<&0`,
+    ]) {
+      for (const cwd of [proj, sub]) {
+        const r = guard(proj, home, c, {}, cwd);
+        expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(0);
+      }
+    }
+  });
+
+  it("Not seen: stdin from another descriptor or a process substitution, and a redirect word beside the feed, pass; the header says so", () => {
+    const { proj, home } = lateClose();
+    for (const c of [`exec 3<<< '${RESET}'; bash <&3`, `bash < <(echo ${RESET})`, `bash <<< '${RESET}' 2>/dev/null`, `echo ${RESET} | bash 2>/dev/null`]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${c}\n${r.stderr}`).toBe(0);
+    }
+    const header = readFileSync(RUNGUARD, "utf8").replace(/\n\s*\*/g, " ").replace(/\s+/g, " ");
+    expect(header).toContain("A descriptor number in front of the feed is no word of the shell (#583)");
+    expect(header).toContain("Not seen, dated 2026-11-14, open and not by decision (found fixing #583");
+  });
+});

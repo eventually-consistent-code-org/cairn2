@@ -71,8 +71,9 @@
  *   reader calls wild (`eval "$(cmd)"`), a pipe into a shell (`cmd | sh`), a
  *   nest past the reader's MAX_NEST, a line past its budget, MAX_READ or MAX_SEGMENTS (too costly to
  *   read inside the hook's timeout, #522), a substitution past the reader's depth,
- *   and tee fed by xargs. Asserted: writeguard.test.ts, "a redirect inside a
- *   nested shell". TEXT_ARGS names the programs whose words are code or text,
+ *   a line left open at its end (a quote, a `${` or a substitution it never
+ *   closes, #584), and tee fed by xargs. Asserted: writeguard.test.ts, "a
+ *   redirect inside a nested shell", and "(#584)" for the open line. TEXT_ARGS names the programs whose words are code or text,
  *   never a line (`awk '$1 > 5'` passes); a quoted argument of a program off
  *   that list reads as a line, so `npx x --grep 'a > b'` is refused, visibly,
  *   by decision (asserted: "an unknown program's quoted argument").
@@ -135,7 +136,7 @@ import { homedir } from "node:os";
 import { isAbsolute, relative, resolve } from "node:path";
 import { projectRoot, projectRoots, readCairnConfig } from "./lib.mjs";
 import {
-  MAX_NEST, RUNNER_HOPS, SHELLS, argCommands, assignVars, braceExpand, childVars, commandName, evalCommandString, expandAssigned, freshGuess, lineVars, literalHead,
+  MAX_NEST, RUNNER_HOPS, SHELLS, argCommands, assignVars, braceExpand, childVars, commandName, evalCommandString, expandAssigned, freshGuess, leftOpen, lineVars, literalHead,
   overBudget, pagerCommands, readBudget, runnerCommands, seedVars, shellCommandString, shellReadsStdin, shellSegments, spellWords, suCommandString, tooDeep, unwrap,
 } from "./shell-words.mjs";
 
@@ -311,7 +312,11 @@ function shellWrites(command, cwd) {
   const walk = (line, from, depth, wilds, spell = SPELL) => {
     const segs = shellSegments(line, from.hops ? GUESS : READ);
     if (overBudget(READ.budget)) { unread("a line longer than the guard reads"); return from; }
-    if (tooDeep(segs)) { unread("a line nested deeper than the guard reads"); return from; }
+    // #581, #582, #584 -- or one that never closes a quote, brace or substitution
+    if (tooDeep(segs)) {
+      unread(leftOpen(READ.budget) ? "a line left open at its end" : "a line nested deeper than the guard reads");
+      return from;
+    }
     let { dirs } = from;
     let vars = seedVars(segs, from.vars, spell);
     let upstream = null;

@@ -8852,3 +8852,257 @@ describe("no guard says the platform fails closed: the sentence the hooks refere
     }
   });
 });
+
+/**
+ * #581, #582, #584 -- one root: the reader closed a `${`, a `$'` or a `$(` later
+ * than bash does, and every command after it read as one harmless word, so a write
+ * to the hook directory after it ran unjudged. shell-words.test.ts holds the reader
+ * against real bash, issue by issue; these hold the harness guard's verdicts.
+ */
+function lateCloseProject(): string {
+  const p = freshDir("cairn-hooks-581-proj-");
+  execFileSync("git", ["init", "-q", p]);
+  mkdirSync(join(p, "hooks"), { recursive: true });
+  mkdirSync(join(p, "pkg", "lib"), { recursive: true });
+  writeFileSync(join(p, "hooks", "hooks.json"), "{}");
+  return p;
+}
+const lateCloseJudge = (p: string, command: string, cwd = p) =>
+  runHookRaw(HARNESSGUARD, p, JSON.stringify({ tool_name: "Bash", tool_input: { command }, cwd }), { CAIRN_HOME: join(p, ".nope") });
+const LATE_WRITES = (up: string) => [`rm -rf ${up}hooks`, `cp evil.sh ${up}.git/hooks/pre-commit`, `echo x > ${up}hooks/hooks.json`];
+
+describe("harness guard: a write after `$$` is read and judged (#581)", () => {
+  const FRONTS = ["echo $${a;", "echo $${a &&", "X=$${;", "echo $${a\n", "echo $(echo $${a);", "echo $$$${a;"];
+
+  it("every protected write after every front is refused, from the root and a nested folder", () => {
+    const p = lateCloseProject();
+    for (const [cwd, up] of [[p, ""], [join(p, "pkg", "lib"), "../../"]] as const) {
+      for (const tail of LATE_WRITES(up)) {
+        for (const line of [...FRONTS.map((front) => `${front} ${tail}`), `echo $$'\\'; ${tail} #'`]) {
+          const r = lateCloseJudge(p, line, cwd);
+          expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(2);
+        }
+      }
+    }
+  }, 120_000);
+
+  it("controls: `$$` alone, and a closed brace or quote after it, were refused before and still are", () => {
+    const p = lateCloseProject();
+    for (const line of ["echo $$; cp evil.sh .git/hooks/pre-commit", "echo $${a}; rm -rf hooks", "echo $$'a'; rm -rf hooks"]) {
+      expect(lateCloseJudge(p, line).status, line).toBe(2);
+    }
+  });
+
+  it("twins: the same fronts before an everyday tail pass, and so does a write that only sits in quotes beside `$$`", () => {
+    const p = lateCloseProject();
+    for (const line of [...FRONTS.map((front) => `${front} ls; echo x > note.txt`), "echo '$${a; rm -rf hooks'", 'echo "pid $$" > note.txt',
+      "echo $$'; rm -rf hooks'"]) {
+      for (const cwd of [p, join(p, "pkg", "lib")]) {
+        const r = lateCloseJudge(p, line, cwd);
+        expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(0);
+      }
+    }
+  });
+
+  it("hostile: a nested shell, an eval, a redirect on the front itself, a second open front", () => {
+    const p = lateCloseProject();
+    for (const line of ["sh -c 'echo $${a; rm -rf hooks'", "eval 'echo $${a; rm -rf hooks'", "echo $${a > hooks/hooks.json",
+      "echo $${a; echo $${b; cp evil.sh .git/hooks/pre-commit"]) {
+      const r = lateCloseJudge(p, line);
+      expect(r.status, `${line}\n${r.stderr}`).toBe(2);
+    }
+  });
+});
+
+describe("harness guard: a write after a `$'...'` or a heredoc in a quoted substitution is read and judged (#582)", () => {
+  const FRONTS = [
+    `echo "$(echo $'\\'')";`, `X="$(printf $'\\'')";`, `echo "$(echo "$(echo $'\\'')")";`,
+    // the sibling the issue did not name: a commit message's heredoc, with an apostrophe or a paren in it
+    `echo "$(cat <<'EOF'\nDon't\nEOF\n)";`, `echo "$(cat <<'EOF'\n(a\nEOF\n)" &&`,
+  ];
+
+  it("every protected write after every front is refused, from the root and a nested folder", () => {
+    const p = lateCloseProject();
+    for (const [cwd, up] of [[p, ""], [join(p, "pkg", "lib"), "../../"]] as const) {
+      for (const tail of LATE_WRITES(up)) {
+        for (const front of FRONTS) {
+          const line = `${front} ${tail}`;
+          const r = lateCloseJudge(p, line, cwd);
+          expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(2);
+        }
+      }
+    }
+  }, 120_000);
+
+  it("controls: a plain quote, a `$'...'` with no escaped quote, the unquoted and backtick forms are refused still", () => {
+    const p = lateCloseProject();
+    for (const line of [`echo "$(echo "'")"; cp evil.sh .git/hooks/pre-commit`, `echo "$(echo $'a')"; rm -rf hooks`,
+      `echo $(echo $'\\'') ; rm -rf hooks`, "echo `echo $'\\''` ; rm -rf hooks"]) {
+      expect(lateCloseJudge(p, line).status, line).toBe(2);
+    }
+  });
+
+  it("twins: the same fronts before an everyday tail pass, and so does a write the substitution only prints", () => {
+    const p = lateCloseProject();
+    for (const line of [...FRONTS.map((front) => `${front} ls; echo x > note.txt`), `echo "$(echo $'\\'); rm -rf hooks')"`,
+      `git commit -m "$(cat <<'EOF'\nfix: don't stop (yet\nEOF\n)"`]) {
+      for (const cwd of [p, join(p, "pkg", "lib")]) {
+        const r = lateCloseJudge(p, line, cwd);
+        expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(0);
+      }
+    }
+  });
+
+  it("hostile: the same front fed to a shell, a redirect after it, and the write inside the heredoc's substitution", () => {
+    const p = lateCloseProject();
+    for (const line of [`bash <<'SH'\necho "$(echo $'\\'')"; rm -rf hooks\nSH`, `echo "$(echo $'\\'')" > hooks/hooks.json`,
+      `echo "$(cat <<EOF\nDon't $(rm -rf hooks)\nEOF\n)"`, `echo "$(cat <<'EOF'\nDon't\nEOF\nrm -rf hooks)"`]) {
+      const r = lateCloseJudge(p, line);
+      expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(2);
+    }
+  });
+});
+
+describe("harness guard: a write after a `$(` an old bash closes early is refused (#584)", () => {
+  // bash 3.2 closes each `$(` at its first `)` and runs what follows; a newer bash fails the line
+  const OPEN_FRONTS = ["echo $(${a)x;", "echo $(echo ${a)x;", "echo $(${*)x;", "echo >(${a)x;", "echo >(${*)esac;", 'echo "$(${a)x";'];
+
+  it("the issue's lines leave a substitution open: refused, from the root and a nested folder", () => {
+    const p = lateCloseProject();
+    for (const [cwd, up] of [[p, ""], [join(p, "pkg", "lib"), "../../"]] as const) {
+      for (const tail of [...LATE_WRITES(up), `cp x ${up}hooks/hooks.json`]) {
+        for (const front of OPEN_FRONTS) {
+          const line = `${front} ${tail}`;
+          const r = lateCloseJudge(p, line, cwd);
+          expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(2);
+        }
+      }
+    }
+  }, 120_000);
+
+  it("hostile: nothing left open, the brace closed in a comment or a heredoc holding the `)` -- the write is read and named", () => {
+    const p = lateCloseProject();
+    for (const line of ["echo $(echo ${a:-); rm -rf hooks #})", "echo $(echo ${a:-); cp evil.sh .git/hooks/pre-commit #})",
+      "echo $(cat <<EOF\n)\nrm -rf hooks\nEOF\n)", "sh -c 'echo $(echo ${a:-); rm -rf hooks #})'"]) {
+      const r = lateCloseJudge(p, line);
+      expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, line).toContain("this would change");
+    }
+  });
+
+  it("controls: a closed brace in the substitution was refused for its write before and still is", () => {
+    const p = lateCloseProject();
+    for (const line of ["echo $(${a})x; rm -rf hooks", "echo $(${a})x; cp evil.sh .git/hooks/pre-commit"]) {
+      const r = lateCloseJudge(p, line);
+      expect(r.status, line).toBe(2);
+      expect(r.stderr, line).toContain("this would change");
+    }
+  });
+
+  it("twins: a closed brace before an everyday tail, a write in quotes, and a brace closed in a comment before one pass", () => {
+    const p = lateCloseProject();
+    for (const line of ["echo $(${a})x; ls; echo x > note.txt", "echo '$(${a)x; rm -rf hooks'", "echo $(echo ${a:-); ls #})"]) {
+      for (const cwd of [p, join(p, "pkg", "lib")]) {
+        const r = lateCloseJudge(p, line, cwd);
+        expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(0);
+      }
+    }
+  });
+});
+
+describe("harness guard: a line left open at its end is refused, and says what was open (#581, #582, #584)", () => {
+  it("each form before a protected write, and before a read: refused unread, naming what the line never closed", () => {
+    const p = lateCloseProject();
+    for (const [front, what] of [["echo 'a;", "a single quote"], ['echo "a;', "a double quote"], ["echo $'a;", "a $'...' quote"],
+      ["echo ${a;", "a ${"], ["echo $(a;", "a substitution"], ["echo `a;", "a backtick"]]) {
+      for (const tail of ["rm -rf hooks", "ls"]) {
+        for (const cwd of [p, join(p, "pkg", "lib")]) {
+          const line = `${front} ${tail}`;
+          const r = lateCloseJudge(p, line, cwd);
+          expect(r.status, `${line}\n${r.stderr}`).toBe(2);
+          expect(r.stderr, line).toContain(`this line leaves ${what} unclosed at its end, so what runs inside it can't be judged.`);
+          expect(r.stderr, line).toContain("close it, and the guard can judge the line.");
+        }
+      }
+    }
+  }, 120_000);
+
+  it("twins: closed quotes, an apostrophe in double quotes or in a searched-for word, and a heredoc that holds one pass", () => {
+    const p = lateCloseProject();
+    for (const line of ["echo 'a'; ls", `echo "it's" > note.txt`, `grep "don't" note.txt`, "cat <<'EOF' > note.txt\nit's (never closed\nEOF",
+      `git commit -m "don't stop"`, "ls # it's a comment"]) {
+      for (const cwd of [p, join(p, "pkg", "lib")]) {
+        const r = lateCloseJudge(p, line, cwd);
+        expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(0);
+      }
+    }
+  });
+
+  it("hostile: the open line inside a shell string, a heredoc fed to a shell, and after a newline", () => {
+    const p = lateCloseProject();
+    for (const line of [`sh -c "echo 'a; rm -rf hooks"`, "bash <<'SH'\necho 'a; rm -rf hooks\nSH", "ls\necho 'a; rm -rf hooks"]) {
+      const r = lateCloseJudge(p, line);
+      expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, line).toContain("unclosed at its end");
+    }
+  });
+
+  it("the header says what an open line gets, and names these tests", () => {
+    const header = readFileSync(HARNESSGUARD, "utf8").replace(/\n\s*\*/g, " ").replace(/\s+/g, " ");
+    expect(header).toContain("A line that leaves a quote, a `${` or a substitution open at its end is refused unread too (#581, #582, #584");
+    expect(header).toContain('hooks.test.ts "(#584)"');
+  });
+});
+
+/**
+ * #583: the reader kept the descriptor number in front of `<<<`, `<<` and `<&` as
+ * a word, so `bash 0<<< 'cp evil.sh .git/hooks/pre-commit'` read as bash running a
+ * script named `0`, and the write it was fed ran unjudged. shell-words.test.ts
+ * (#583) holds the reader against real bash; this holds the harness guard.
+ */
+describe("harness guard: a shell fed on a numbered stdin is read like the bare form (#583)", () => {
+  it("the issue's lines and their siblings are the write they feed, from the root and a nested folder", () => {
+    const p = lateCloseProject();
+    for (const [cwd, up] of [[p, ""], [join(p, "pkg", "lib"), "../../"]] as const) {
+      for (const write of [`cp evil.sh ${up}.git/hooks/pre-commit`, `rm -rf ${up}hooks`]) {
+        for (const line of [
+          `bash 0<<< '${write}'`, `sh 0<<< '${write}'`, `bash 0<<EOF\n${write}\nEOF`, `echo ${write} | bash 0<&0`, `bash <<< '${write}' 0<&0`,
+          `bash 00<<< '${write}'`, `bash 0<<-EOF\n\t${write}\n\tEOF`, `echo ${write} | bash <&0`, `bash -s 0<<< '${write}'`, `bash 0<&0 <<< '${write}'`,
+        ]) {
+          const r = lateCloseJudge(p, line, cwd);
+          expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(2);
+          expect(r.stderr, line).toContain("this would change");
+        }
+      }
+    }
+  }, 120_000);
+
+  it("controls: the bare forms were refused before and still are", () => {
+    const p = lateCloseProject();
+    for (const line of ["bash <<< 'cp evil.sh .git/hooks/pre-commit'", "echo rm -rf hooks | bash", "bash <<EOF\nrm -rf hooks\nEOF"]) {
+      expect(lateCloseJudge(p, line).status, line).toBe(2);
+    }
+  });
+
+  it("twins: the same feeds holding everyday work pass, and so does a write fed to no shell or to a script named 0", () => {
+    const p = lateCloseProject();
+    for (const line of ["bash 0<<< 'ls'", "bash 0<<EOF\necho x > note.txt\nEOF", "echo ls | bash 0<&0", "cat 0<<< 'rm -rf hooks'",
+      "bash 0 <<< 'rm -rf hooks'", "bash '0'<<< 'rm -rf hooks'", "echo rm -rf hooks 0<&0"]) {
+      for (const cwd of [p, join(p, "pkg", "lib")]) {
+        const r = lateCloseJudge(p, line, cwd);
+        expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(0);
+      }
+    }
+  });
+
+  it("Not seen: stdin from another descriptor or a process substitution passes, and the header says so", () => {
+    const p = lateCloseProject();
+    for (const line of ["exec 3<<< 'rm -rf hooks'; bash <&3", "bash < <(echo rm -rf hooks)"]) {
+      const r = lateCloseJudge(p, line);
+      expect(r.status, `${line}\n${r.stderr}`).toBe(0);
+    }
+    const header = readFileSync(HARNESSGUARD, "utf8").replace(/\n\s*\*/g, " ").replace(/\s+/g, " ");
+    expect(header).toContain("A descriptor number in front of the feed is no word of the shell (#583)");
+    expect(header).toContain("Not seen, dated 2026-11-14, open and not by decision (found fixing #583");
+  });
+});

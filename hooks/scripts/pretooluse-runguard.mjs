@@ -196,7 +196,11 @@
  *   sh`), a word the line can't spell, and a shell reading stdin further down a
  *   line a pipe feeds (`x | (true; sh)`, `x | sh -c sh`). Asserted by
  *   runguard-guards.test.ts (#530); printedText is held against the real shells
- *   by shell-words.test.ts (#530).
+ *   by shell-words.test.ts (#530). A descriptor number in front of the feed is
+ *   no word of the shell (#583): `bash 0<<< '...'`, `0<<EOF` and a pipe into
+ *   `bash 0<&0` are read like the bare forms. Asserted by
+ *   runguard-guards.test.ts (#583), and against real bash by
+ *   shell-words.test.ts (#583).
  *
  *   The push action by another route (#483): moves-shared-ref is reachable
  *   with no git on the line -- `gh pr merge`; a `gh api` write (-X PUT,
@@ -388,6 +392,13 @@
  *   dated 2026-11-05 (#530, pinned by runguard-guards.test.ts (#530) "Not
  *   seen"): a script a shell or `source` reads from a file (`bash x.sh`,
  *   `source x.sh`), whose text is the file's, not the line's.
+ *   Not seen, dated 2026-11-14, open and not by decision (found fixing #583,
+ *   pinned by runguard-guards.test.ts (#583) "Not seen"): a shell whose stdin
+ *   is another descriptor or a process substitution (`exec 3<<< '...'; bash
+ *   <&3`, `bash < <(echo ...)`); and a shell fed on stdin with any other
+ *   redirect beside it (`bash <<< '...' 2>/dev/null`, `echo ... | bash
+ *   2>/dev/null`), since this guard reads no `>` redirect and the redirect
+ *   word passes for the script's path.
  *
  *   Which tools (#310): the Bash tool's command, and the same line from any
  *   other tool -- an MCP server's shell tool -- found by its input's fields:
@@ -420,7 +431,7 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { defaultBranches, projectKey, readShipGateStamp, shipGateMismatch, worktreeKey } from "./lib.mjs";
 import {
   MAX_NEST, RUNNER_HOPS, SHELLS, UNREADABLE, argCommands, assignVars, commandName, evalCommandString, freshGuess,
-  holdsBraceList, lineVars, overBudget, pagerCommands, printedText, readBudget, runnerCommands, scriptSource, seedVars,
+  holdsBraceList, leftOpen, lineVars, overBudget, pagerCommands, printedText, readBudget, runnerCommands, scriptSource, seedVars,
   shellCommandString, shellSegments, spellWords, stdinLines, tooDeep, toolCommandLines, unreadWhy, unwrap,
 } from "./shell-words.mjs";
 import {
@@ -447,10 +458,19 @@ const BREAKER = await import("./breaker.mjs").catch(() => null);
  * (#320) -- and backslash-newline joins lines. Bodies and the lines a shell
  * is handed nest MAX_NEST levels; a line nested deeper is refused unread (#321,
  * #521), and so is one past the call's read budget, which this READ carries (#522).
+ * A line that leaves a quote, a `${` or a substitution open at its end is
+ * refused unread too (#581, #582, #584), whatever follows: its tail is never
+ * taken for one long word. A `$(` or `${` that bash 3.2 closes earlier than a
+ * newer bash is read both ways, so what either runs after it is judged.
+ * Asserted: runguard-guards.test.ts "(#584)", and against real bash by
+ * shell-words.test.ts "(#584)". Over-refused, by decision, dated 2026-11-14: a
+ * line only zsh or a POSIX sh reads as closed (`echo "${X:-it's}"`).
  * A heredoc body is data, never command lines (#322): only the
  * substitutions an unquoted body runs are read, each as a line of its
  * own, so a README written through `cat <<'EOF'` can mention a hard
- * reset. Redirects are not modelled: `>` and `< file` are word text.
+ * reset. Redirects are not modelled: `>` and `< file` are word text. A `<&`
+ * copy is read, and a bare number before `<<`, `<<<` or `<&` is its descriptor,
+ * never a word (#583).
  */
 const READ = {
   subshells: true, comments: true, substitutions: true, heredocs: true,
@@ -1939,7 +1959,8 @@ function toolLines(payload) {
 
 /**
  * The refusal for a line the guard did not read to its end: past the reader's depth or the call's budget (#321, #522),
- * or a shell fed text the guard can't read (#530), `why`.
+ * or a shell fed text the guard can't read (#530), `why`, or a quote, brace or substitution the line never closes
+ * (#581, #582, #584), whose tail is no harmless word.
  */
 function refuseUnread(why) {
   if (why) {
@@ -1947,6 +1968,12 @@ function refuseUnread(why) {
       `cairn run guard: this line ${why}, so what runs inside it can't be judged.`,
       "  run the commands on the line itself, or in a heredoc, and the guard can judge them.",
     ], undefined, { effect: "unread", reason: "a shell fed text the guard can't read" });
+  }
+  if (leftOpen(READ.budget)) {
+    refuse([
+      `cairn run guard: this line ${unreadWhy(READ.budget)}, so what runs inside it can't be judged.`,
+      "  close it, and the guard can judge the line.",
+    ], undefined, { effect: "unread", reason: "a line left open at its end" });
   }
   refuse([
     `cairn run guard: this line ${unreadWhy(READ.budget)}, so what runs inside it can't be judged.`,
