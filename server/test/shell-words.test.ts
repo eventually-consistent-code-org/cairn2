@@ -1359,3 +1359,69 @@ describe("a shell's stdin, and the text a pipe feeds it (#530)", () => {
     expect(printedText(wild.words, wild, new Set(["x"]))).toBeNull();
   });
 });
+
+/**
+ * #581, #582, #584 -- one root: the reader closed a `${`, a `$'` or a `$(` later
+ * than bash does, and read every command after it as one harmless word. Each line
+ * in the three tables below ends in a tail, `echo TAIL`, and real bash decides,
+ * the way #527's table does: macOS's /bin/bash (3.2) where it is installed, and the
+ * bash on PATH. A tail a bash ran is one the reader hands a guard as a command,
+ * under each guard's read options ("read"), or the line is marked unread
+ * ("unread", tooDeep), which every guard refuses. "missed" is the bypass.
+ */
+type Marked = Seg & { deep?: boolean; open?: string };
+const TAIL_BASHES = ["/bin/bash", "bash"].filter((exe) => exe === "bash" || existsSync(exe));
+const tailDir = mkdtempSync(join(tmpdir(), "cairn-581-"));
+/** True when any installed bash ran the line's `echo TAIL`. */
+const ranTail = (line: string): boolean => TAIL_BASHES.some((exe) => {
+  const r = spawnSync(exe, ["-c", line], { cwd: tailDir, encoding: "utf8", input: "", env: { PATH: process.env.PATH ?? "" } });
+  return (r.stdout ?? "").split("\n").includes("TAIL");
+});
+/** What each guard's read makes of the tail: read as a command, the line marked unread, or missed. */
+const tailRead = (line: string): string[] => Object.values(GUARD_READS).map((read) => {
+  const segs = shellSegments(line, read) as Marked[];
+  if (tooDeep(segs)) return "unread";
+  return segs.some((s) => s.words.join(" ") === "echo TAIL") ? "read" : "missed";
+});
+const ALL_READ = ["read", "read", "read"];
+const ALL_MISSED = ["missed", "missed", "missed"];
+
+describe("`$$` is one name, and its second `$` opens nothing (#581)", () => {
+  // the issue's lines, then the siblings: a third and fourth `$`, a pipe, a process substitution, backticks
+  const OPEN = [
+    "echo $${a; echo TAIL", "X=$${; echo TAIL", "echo $${a\necho TAIL", "echo $${a && echo TAIL", "echo $(echo $${a); echo TAIL",
+    "echo $$'\\'; echo TAIL #'",
+    "echo $$$${a; echo TAIL", "echo a$${; echo TAIL", "echo $${a | echo TAIL", "echo <(echo $${a); echo TAIL", "echo `echo $${a`; echo TAIL",
+  ];
+  // refused before the fix, for a tail the guard read: the same tail has to be read still
+  const CONTROLS = ["echo $$; echo TAIL", "echo $${a}; echo TAIL", "echo $$'a'; echo TAIL", 'echo "$$"; echo TAIL', "echo $$$; echo TAIL"];
+  // a tail quotes really hold: bash prints it, and the reader may not call it a command or refuse the line
+  const HELD = ["echo '$${a; echo TAIL'", 'echo "$${a}; echo TAIL"', "echo $$'; echo TAIL'"];
+
+  it("the issue's lines and their siblings: bash runs the tail, and every guard's read holds it as a command", () => {
+    for (const line of OPEN) {
+      expect(ranTail(line), JSON.stringify(line)).toBe(true);
+      expect(tailRead(line), JSON.stringify(line)).toEqual(ALL_READ);
+    }
+  });
+
+  it("controls: `$$` alone, a closed brace or quote after it, and `$$` in double quotes read as before", () => {
+    for (const line of CONTROLS) {
+      expect(ranTail(line), JSON.stringify(line)).toBe(true);
+      expect(tailRead(line), JSON.stringify(line)).toEqual(ALL_READ);
+    }
+  });
+
+  it("twins: a tail inside quotes is text to bash and to the reader, and the line is not refused for it", () => {
+    for (const line of HELD) {
+      expect(ranTail(line), JSON.stringify(line)).toBe(false);
+      expect(tailRead(line), JSON.stringify(line)).toEqual(ALL_MISSED);
+    }
+  });
+
+  it("the words: `$$` stays in its word, and what follows it is read like any other text", () => {
+    expect(words("echo $${a; x", GUARD_READS.run)).toEqual([["echo", "$${a"], ["x"]]);
+    expect(words("echo $$'\\'; x #'", GUARD_READS.run)).toEqual([["echo", "$$\\"], ["x"]]);
+    expect(words("echo $${a} $$ a$$b", GUARD_READS.harness)).toEqual([["echo", "$${a}", "$$", "a$$b"]]);
+  });
+});

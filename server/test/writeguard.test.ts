@@ -824,3 +824,41 @@ describe("write guard: a line of cds is bounded inside its time (#528)", () => {
     });
   }
 });
+
+/**
+ * #581, #582, #584 -- one root: the reader closed a `${`, a `$'` or a `$(` later
+ * than bash does, and every command after it read as one harmless word, so a
+ * read-only type's write after it ran unjudged. shell-words.test.ts holds the
+ * reader against real bash, issue by issue; these hold the write guard's verdicts.
+ */
+describe("write guard: a write after `$$` is read and judged (#581)", () => {
+  const FRONTS = ["echo $${a;", "echo $${a &&", "X=$${;", "echo $${a\n", "echo $(echo $${a);", "echo $$$${a;"];
+
+  for (const where of ["root", "nested"] as const) {
+    it(`a read-only type's write after every front is refused, from the ${where}`, () => {
+      const c = at(fixture(), where);
+      for (const line of [...FRONTS.map((front) => `${front} echo x > ${c.rel}src/x.ts`), `echo $$'\\'; echo x > ${c.rel}src/x.ts #'`]) {
+        const r = judge(c, sh(line));
+        expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(2);
+        expect(r.stderr, line).toContain("src/x.ts");
+      }
+    });
+
+    it(`twins: the same fronts reading, and a write that only sits in quotes beside \`$$\`, pass, from the ${where}`, () => {
+      const c = at(fixture(), where);
+      for (const line of [...FRONTS.map((front) => `${front} cat ${c.rel}seed.txt`), `echo '$\${a; echo x > ${c.rel}src/x.ts'`, 'echo "pid $$"']) {
+        const r = judge(c, sh(line));
+        expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(0);
+      }
+    });
+  }
+
+  it("controls and a hostile nest: `$$` alone before the write, a closed brace after it, and the front inside a shell string", () => {
+    const c = at(fixture(), "root");
+    for (const line of ["echo $$; echo x > src/x.ts", "echo $${a}; echo x > src/x.ts", "sh -c 'echo $${a; echo x > src/x.ts'",
+      "echo $${a > src/x.ts"]) {
+      const r = judge(c, sh(line));
+      expect(r.status, `${line}\n${r.stderr}`).toBe(2);
+    }
+  });
+});

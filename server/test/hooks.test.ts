@@ -8852,3 +8852,64 @@ describe("no guard says the platform fails closed: the sentence the hooks refere
     }
   });
 });
+
+/**
+ * #581, #582, #584 -- one root: the reader closed a `${`, a `$'` or a `$(` later
+ * than bash does, and every command after it read as one harmless word, so a write
+ * to the hook directory after it ran unjudged. shell-words.test.ts holds the reader
+ * against real bash, issue by issue; these hold the harness guard's verdicts.
+ */
+function lateCloseProject(): string {
+  const p = freshDir("cairn-hooks-581-proj-");
+  execFileSync("git", ["init", "-q", p]);
+  mkdirSync(join(p, "hooks"), { recursive: true });
+  mkdirSync(join(p, "pkg", "lib"), { recursive: true });
+  writeFileSync(join(p, "hooks", "hooks.json"), "{}");
+  return p;
+}
+const lateCloseJudge = (p: string, command: string, cwd = p) =>
+  runHookRaw(HARNESSGUARD, p, JSON.stringify({ tool_name: "Bash", tool_input: { command }, cwd }), { CAIRN_HOME: join(p, ".nope") });
+const LATE_WRITES = (up: string) => [`rm -rf ${up}hooks`, `cp evil.sh ${up}.git/hooks/pre-commit`, `echo x > ${up}hooks/hooks.json`];
+
+describe("harness guard: a write after `$$` is read and judged (#581)", () => {
+  const FRONTS = ["echo $${a;", "echo $${a &&", "X=$${;", "echo $${a\n", "echo $(echo $${a);", "echo $$$${a;"];
+
+  it("every protected write after every front is refused, from the root and a nested folder", () => {
+    const p = lateCloseProject();
+    for (const [cwd, up] of [[p, ""], [join(p, "pkg", "lib"), "../../"]] as const) {
+      for (const tail of LATE_WRITES(up)) {
+        for (const line of [...FRONTS.map((front) => `${front} ${tail}`), `echo $$'\\'; ${tail} #'`]) {
+          const r = lateCloseJudge(p, line, cwd);
+          expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(2);
+        }
+      }
+    }
+  }, 120_000);
+
+  it("controls: `$$` alone, and a closed brace or quote after it, were refused before and still are", () => {
+    const p = lateCloseProject();
+    for (const line of ["echo $$; cp evil.sh .git/hooks/pre-commit", "echo $${a}; rm -rf hooks", "echo $$'a'; rm -rf hooks"]) {
+      expect(lateCloseJudge(p, line).status, line).toBe(2);
+    }
+  });
+
+  it("twins: the same fronts before an everyday tail pass, and so does a write that only sits in quotes beside `$$`", () => {
+    const p = lateCloseProject();
+    for (const line of [...FRONTS.map((front) => `${front} ls; echo x > note.txt`), "echo '$${a; rm -rf hooks'", 'echo "pid $$" > note.txt',
+      "echo $$'; rm -rf hooks'"]) {
+      for (const cwd of [p, join(p, "pkg", "lib")]) {
+        const r = lateCloseJudge(p, line, cwd);
+        expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(0);
+      }
+    }
+  });
+
+  it("hostile: a nested shell, an eval, a redirect on the front itself, a second open front", () => {
+    const p = lateCloseProject();
+    for (const line of ["sh -c 'echo $${a; rm -rf hooks'", "eval 'echo $${a; rm -rf hooks'", "echo $${a > hooks/hooks.json",
+      "echo $${a; echo $${b; cp evil.sh .git/hooks/pre-commit"]) {
+      const r = lateCloseJudge(p, line);
+      expect(r.status, `${line}\n${r.stderr}`).toBe(2);
+    }
+  });
+});
