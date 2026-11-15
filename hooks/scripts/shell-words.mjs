@@ -450,9 +450,13 @@ function ansiQuoted(body, stop = "'") {
  *                  asserted against both by hooks.test.ts). `<` operands go to `inputs` and
  *                  `<<<` text to `herestrings` -- read, never words; a `<<`
  *                  heredoc body is data -- skipped through its delimiter line
- *                  and kept on its segment (see heredocs). Off: those
+ *                  and kept on its segment (see heredocs). A bare number right
+ *                  before `<` is its descriptor, as before `>`, and what
+ *                  follows `<&` is one too when it is a number or `-`: neither
+ *                  is a word (#583, asserted against real bash by
+ *                  shell-words.test.ts "(#583)"). Off: those
  *                  characters are word text and body lines are commands.
- *   heredocs       just the `<<` and `<<<` parts of redirects: a heredoc body
+ *   heredocs       just the `<<`, `<<<` and `<&` parts of redirects: a heredoc body
  *                  is data on its segment, never command lines, and a
  *                  here-string's text goes to `herestrings` (#530), while `<`
  *                  and `>` stay word text. An unquoted delimiter (`<<EOF`)
@@ -538,7 +542,7 @@ export function shellSegments(command, read = {}, depth = 0) {
   let inputs = [];
   let cur = null;
   let spans = []; // the same, for the word being read
-  // what the next completed word is: word | redirect | dup | heredoc | herestring | input
+  // what the next completed word is: word | redirect | dup | heredoc | herestring | input | copy
   let next = "word";
   let strip = false; // `<<-` strips leading tabs before matching the delimiter
   let quoted = false; // any quote or backslash in the delimiter word keeps the body literal
@@ -555,7 +559,10 @@ export function shellSegments(command, read = {}, depth = 0) {
       quoted = false;
     } else if (next === "herestring") herestrings.push(cur);
     else if (next === "input") inputs.push(cur);
-    else if (next === "word") {
+    else if (next === "copy") {
+      // what follows `<&` (#583): a descriptor is dropped, any other word is a file bash reads
+      if (!DESCRIPTOR.test(cur)) inputs.push(cur);
+    } else if (next === "word") {
       words.push(cur);
       quotes.push(spans.length ? spans : null);
     }
@@ -849,9 +856,15 @@ export function shellSegments(command, read = {}, depth = 0) {
     }
 
     // `<` is read when redirects are; `<<` when heredocs alone are (#322), and
-    // `<<<` with it, since a here-string is a shell's script as much as a heredoc (#530)
-    if (c === "<" && (read.redirects || (read.heredocs && n === "<" && command[i - 1] !== "<"))) {
-      pushWord();
+    // `<<<` with it, since a here-string is a shell's script as much as a heredoc (#530);
+    // `<&` with either, since a descriptor copied onto another is no word and no file (#583)
+    if (c === "<" && (read.redirects || (read.heredocs && ((n === "<" && command[i - 1] !== "<") || n === "&")))) {
+      // a bare number right before `<` is the descriptor, not a word (#583), as before `>`:
+      // `bash 0<<< x` is fed x on stdin, and runs no script named 0. A quoted or
+      // escaped number is a word to bash (`bash '0'<<< x`), and stays one.
+      if (cur !== null && !spans.length && /^\d+$/.test(cur)) cur = null;
+      else pushWord();
+      if (n === "&") { next = "copy"; i += 2; continue; } // `<&0`, `<&-`, `<&3-`: the word says which
       if (command.startsWith("<<<", i)) { next = "herestring"; i += 3; continue; }
       if (n === "<") {
         strip = command[i + 2] === "-";

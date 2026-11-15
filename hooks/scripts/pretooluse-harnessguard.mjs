@@ -108,7 +108,13 @@
  *   through wrappers and program runners (xcrun, script, flock, #307;
  *   strace, runuser, #311), bash -c, su -c, find -exec, xargs and a heredoc
  *   fed to a shell (asserted: hooks.test.ts "Not seen block (#289)", and
- *   the #383 rows). An `eval` runs its words joined by one space, read as
+ *   the #383 rows). A descriptor number in front of the feed is no word of
+ *   the shell (#583): `bash 0<<< '...'`, `0<<EOF` and a pipe into `bash
+ *   0<&0` are read like the bare forms (asserted: hooks.test.ts "(#583)").
+ *   Not seen, dated 2026-11-14, open and not by decision (found fixing #583,
+ *   pinned by hooks.test.ts "(#583)" "Not seen"): a shell whose stdin is
+ *   another descriptor or a process substitution (`exec 3<<< '...'; bash
+ *   <&3`, `bash < <(echo ...)`). An `eval` runs its words joined by one space, read as
  *   a line through the function the run guard reads it with (#283,
  *   shell-words.mjs evalCommandString), and an unquoted `#` at a word
  *   start comments out the rest of its line, so a write spelled behind one

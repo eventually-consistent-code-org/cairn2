@@ -196,7 +196,11 @@
  *   sh`), a word the line can't spell, and a shell reading stdin further down a
  *   line a pipe feeds (`x | (true; sh)`, `x | sh -c sh`). Asserted by
  *   runguard-guards.test.ts (#530); printedText is held against the real shells
- *   by shell-words.test.ts (#530).
+ *   by shell-words.test.ts (#530). A descriptor number in front of the feed is
+ *   no word of the shell (#583): `bash 0<<< '...'`, `0<<EOF` and a pipe into
+ *   `bash 0<&0` are read like the bare forms. Asserted by
+ *   runguard-guards.test.ts (#583), and against real bash by
+ *   shell-words.test.ts (#583).
  *
  *   The push action by another route (#483): moves-shared-ref is reachable
  *   with no git on the line -- `gh pr merge`; a `gh api` write (-X PUT,
@@ -388,6 +392,13 @@
  *   dated 2026-11-05 (#530, pinned by runguard-guards.test.ts (#530) "Not
  *   seen"): a script a shell or `source` reads from a file (`bash x.sh`,
  *   `source x.sh`), whose text is the file's, not the line's.
+ *   Not seen, dated 2026-11-14, open and not by decision (found fixing #583,
+ *   pinned by runguard-guards.test.ts (#583) "Not seen"): a shell whose stdin
+ *   is another descriptor or a process substitution (`exec 3<<< '...'; bash
+ *   <&3`, `bash < <(echo ...)`); and a shell fed on stdin with any other
+ *   redirect beside it (`bash <<< '...' 2>/dev/null`, `echo ... | bash
+ *   2>/dev/null`), since this guard reads no `>` redirect and the redirect
+ *   word passes for the script's path.
  *
  *   Which tools (#310): the Bash tool's command, and the same line from any
  *   other tool -- an MCP server's shell tool -- found by its input's fields:
@@ -457,7 +468,9 @@ const BREAKER = await import("./breaker.mjs").catch(() => null);
  * A heredoc body is data, never command lines (#322): only the
  * substitutions an unquoted body runs are read, each as a line of its
  * own, so a README written through `cat <<'EOF'` can mention a hard
- * reset. Redirects are not modelled: `>` and `< file` are word text.
+ * reset. Redirects are not modelled: `>` and `< file` are word text. A `<&`
+ * copy is read, and a bare number before `<<`, `<<<` or `<&` is its descriptor,
+ * never a word (#583).
  */
 const READ = {
   subshells: true, comments: true, substitutions: true, heredocs: true,
