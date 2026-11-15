@@ -759,9 +759,24 @@ describe("argCommands and pagerCommands (#315)", () => {
     }
     expect(pagerCommands(["PAGER=cat"], ["git", "log"])).toEqual(["cat"]);
     expect(pagerCommands(["FOO=1", "PAGER="], ["man", "ls"])).toEqual([]);
-    expect(pagerCommands(["GIT_DIR=/x", "EDITOR=vim"], ["git", "log"])).toEqual([]);
+    expect(pagerCommands(["GIT_DIR=/x", "TERM=xterm"], ["git", "log"])).toEqual([]);
     expect(pagerCommands([], ["echo", "PAGER=x"])).toEqual([]);
     expect(pagerCommands(undefined, undefined)).toEqual([]);
+  });
+
+  it("the variables git runs as a program are rows of the same table, and less's filter loses its pipe mark (#586)", () => {
+    for (const name of ["GIT_EDITOR", "GIT_SEQUENCE_EDITOR", "VISUAL", "EDITOR", "GIT_EXTERNAL_DIFF", "GIT_SSH_COMMAND",
+      "GIT_SSH", "GIT_ASKPASS", "SSH_ASKPASS", "GIT_PROXY_COMMAND", "LESSCLOSE"]) {
+      expect(pagerCommands([`${name}=${R}`], ["git", "commit"]), name).toEqual([R]);
+      expect(pagerCommands([], ["export", `${name}=${R}`]), name).toEqual([R]);
+    }
+    for (const mark of ["|", "||", "|-", "||-", ""]) {
+      expect(pagerCommands([`LESSOPEN=${mark}${R}`], ["less", "x"]), mark).toEqual([R]);
+    }
+    // an everyday value is handed back like any other: the guard judges it, and vim writes nothing
+    expect(pagerCommands(["EDITOR=vim"], ["git", "commit"])).toEqual(["vim"]);
+    expect(pagerCommands(["LESSOPEN=|"], ["less", "x"])).toEqual([]);
+    expect(pagerCommands(["GIT_EDITORS=x", "MY_EDITOR=x"], ["git", "commit"])).toEqual([]);
   });
 });
 

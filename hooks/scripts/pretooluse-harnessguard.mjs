@@ -129,7 +129,8 @@
  *   (echo, grep, cat ...) runs none of them, but the one option that runs a
  *   program is read as a command line (#315: man -P, rg --pre, gh alias set
  *   --shell, a gh extension ...), and so is a pager variable set on the
- *   line (PAGER=, MANPAGER=, GIT_PAGER= ...). A
+ *   line (PAGER=, MANPAGER=, GIT_PAGER= ...), or any other variable a
+ *   program runs as a command (GIT_EDITOR=, GIT_EXTERNAL_DIFF= ..., #586). A
  *   relative path is judged from every folder a cd, env -C or git -C on the
  *   line can reach (#258); after a cd it can't follow, refused. A git -C or
  *   tar -C value is read like a cd target (#318): ~, $HOME and $PWD spelled
@@ -274,11 +275,42 @@
  *   Not seen, dated 2026-11-05 (#508): a renamed copy of setup run directly,
  *   and setup started from an interpreter. Pinned by hooks.test.ts "(#508)".
  *
- *   Not seen, dated 2026-11-05 (#506, by decision: the filed scope is the
- *   pointer, and refusing every key below would refuse daily configuration):
- *   a git config key other than the pointer that names a program git runs
- *   later -- core.fsmonitor, core.sshCommand, a `!` alias running a program
- *   the line doesn't write. Pinned by hooks.test.ts "(#506)".
+ *   Not seen, dated 2026-11-05 (#506), re-read 2026-11-14 (#586): a program
+ *   a git config key other than the pointer names for git to run later,
+ *   when the line doesn't spell what it writes -- `git config core.fsmonitor
+ *   /tmp/x`, core.sshCommand, a `!` alias running a script. Since #586 the
+ *   value of such a key is read as a command line, saved by `git config` or
+ *   given with -c, so a write the value spells is refused and the key itself
+ *   never is: refusing the key would refuse daily configuration. Pinned by
+ *   hooks.test.ts "(#506)" and harnessguard-wrappers.test.ts "(#586)".
+ *
+ *   The command lines git carries (#586): git runs the value of some
+ *   options, variables and config keys as a program, and each is read as a
+ *   command line of its own, the way a pager's is (#315) -- judged, never
+ *   refused for being there, so `git rebase --exec 'npm test'` and
+ *   `GIT_EDITOR=true git commit --amend` pass. Three tables, the next
+ *   carrier a row in one: the variables (shell-words.mjs PAGER_VARS:
+ *   GIT_EDITOR, GIT_SEQUENCE_EDITOR, VISUAL, EDITOR, GIT_EXTERNAL_DIFF,
+ *   GIT_SSH_COMMAND, GIT_SSH, GIT_ASKPASS, SSH_ASKPASS, GIT_PROXY_COMMAND,
+ *   and less's LESSOPEN and LESSCLOSE); the options and verbs (git-effects.mjs
+ *   COMMAND_OPTS and COMMAND_VERBS: rebase --exec and -x, difftool --extcmd
+ *   and -x, filter-branch's filters, grep's pager, the far end's program on
+ *   clone, fetch, pull, push and archive, the words after `bisect run` and
+ *   `submodule foreach`, with `$toplevel` spelled as git sets it); and the
+ *   config keys (COMMAND_KEYS: core.editor, core.pager, sequence.editor,
+ *   diff.external, core.sshCommand and kin), read wherever the command gets
+ *   them -- -c, --config-env, GIT_CONFIG_COUNT -- and when `git config`
+ *   saves one. An `ext::` remote is the command it names. Asserted:
+ *   harnessguard-wrappers.test.ts "(#586)", harnessguard-writers.test.ts
+ *   "(#586)".
+ *
+ *   Not seen, dated 2026-11-14 (#586, by the decision of #289; pinned by
+ *   harnessguard-wrappers.test.ts "(#586)"): a program a carrier names
+ *   without spelling its write (`--exec ./ci.sh`, `GIT_EDITOR=/tmp/x`); a
+ *   value only the run knows, read as typed; the file less is handed
+ *   standing in for `%s` in its filter; a relative path in a foreach
+ *   command, judged where git stands and at the top of the tree, never in
+ *   each submodule's folder.
  *
  *   The ship gate's own folders (#492): the hook git runs is a thin caller,
  *   so protecting the caller and not what it calls left the body an ordinary
@@ -426,6 +458,53 @@
  *   --staged` alone writes the index, and passes where it refused before.
  *   Asserted: harnessguard-writers.test.ts "(#557)".
  *
+ *   The tree git writes into (#585): each of those paths is placed under the
+ *   working tree the command names -- `--work-tree` in one word or two,
+ *   GIT_WORK_TREE on the command, set earlier on the line, or the session's
+ *   -- read like a cd target from the folder git stands in, and a path is
+ *   read from the top of that tree when git stands outside it. With no tree
+ *   named, git is asked for the one it would use (`rev-parse
+ *   --show-toplevel`), which is where a core.worktree saved in the
+ *   repository's config counts, under the --git-dir, GIT_DIR or
+ *   GIT_COMMON_DIR the line names. A core.worktree given inline (-c,
+ *   --config-env, GIT_CONFIG_COUNT) is judged as a tree beside that one: git
+ *   2.56.1 ignores the key there (a claim about git, measured 2026-11-14).
+ *   A tree the guard can't work out, a variable or a git folder it can't
+ *   read, refuses the write. Saving the key (`git config core.worktree`, or
+ *   its line written into a git config file) is refused like the hooks
+ *   pointer. A move of the whole tree into a named tree that is no checkout
+ *   of this project (a checkout or switch of a branch, merge, reset, stash
+ *   pop, a bare clean) is placed by the name: the tree, and whatever lands
+ *   in it. The cost, pinned there too: a dotfiles repository's whole-tree
+ *   moves onto the home folder refuse (`git --git-dir=$HOME/.cfg
+ *   --work-tree=$HOME checkout`); its add, commit, status and a checkout by
+ *   path pass. Asserted: harnessguard-writers.test.ts "(#585)".
+ *
+ *   Not seen, dated 2026-11-14 (#585; pinned by harnessguard-writers.test.ts
+ *   "(#585)"): a GIT_WORK_TREE from a file the line sources, which reads as
+ *   a name the line never set (#509); a core.worktree that reaches a git
+ *   config file in content the line doesn't spell, until the next call asks
+ *   git; the key `git clone -c` writes into the repository it makes.
+ *
+ *   A symbolic link the line makes (#546): the disk has no such link when
+ *   the guard reads the line, so the real path can't show where a write
+ *   through the new name lands, and the guard follows it itself -- `ln -s
+ *   .git/cairn L && cp x L/scripts/y` is a write under .git/cairn, for
+ *   every protected place alike. `ln -s` and `cp -s` name the link (the
+ *   destination, or the source's own name inside it), its text is read
+ *   from the folder the link sits in, a chain is followed link by link, a
+ *   cd through the link too, and a link whose target the guard can't read
+ *   makes a write through it one it can't place. Making the link passes, as
+ *   it did (#292). And a folder's unknown contents copied above any zone
+ *   (onto the parent of git's hooks folder, or two folders up) count as
+ *   they did above cairn's (#492) and above a protected script (#312).
+ *   Asserted: harnessguard-writers.test.ts "(#546)".
+ *
+ *   Not seen, dated 2026-11-14 (#546, by the decision of #289; pinned by
+ *   harnessguard-writers.test.ts "(#546)"): a link made by code the guard
+ *   doesn't read as one (an interpreter, an archive's member), written
+ *   through on the same line; once it is on disk the real path shows it.
+ *
  *   Not seen, dated 2026-11-10 (#556, by the decision of #289; pinned by
  *   harnessguard-writers.test.ts "(#556)"): a reader's option off its row that
  *   writes a file; code an interpreter runs (`python3 -c`, `node -e`) and the
@@ -477,7 +556,7 @@ import {
   overBudget, pagerCommands, printedText, quoteWord, readBudget, runnerCommands, scriptSource, seedVars, shellCommandString,
   shellSegments, spellWords, stdinLines, suCommandString, toolCommandLines, tooDeep, unreadWhy, unwrap,
 } from "./shell-words.mjs";
-import { SHELL_ALIAS, aliasWords, envConfig, parseInvocation, resolveAlias } from "./git-effects.mjs";
+import { SHELL_ALIAS, aliasWords, carriedCommands, envConfig, parseInvocation, resolveAlias, runsCommand } from "./git-effects.mjs";
 import { projectRoots } from "./lib.mjs";
 import { OWNER_ONLY_KEYS, OWNER_ONLY_SAFE } from "./owner-keys.mjs";
 
@@ -600,8 +679,15 @@ const GIT_CONFIG_READS = new Set(["--get", "--get-all", "--get-regexp", "--get-u
 // The words a call must spell before a write to a git config file is
 // judged (#465): the key, an include that can carry it, or the template
 // folder (#507), which a refusal names on its own.
-const POINTER_WORDS = /hookspath|include|templatedir/;
+const POINTER_WORDS = /hookspath|include|templatedir|core\.worktree|worktree\s*=/;
 const HOOKS_POINTER_WORDS = /hookspath|include/;
+// #585 -- the key that moves the tree git writes into, what a refusal calls
+// it, and the words a call spells to save it: the key, or its line in a file.
+const WORK_TREE_KEY = "core.worktree";
+const WORK_TREE_WHAT = "the folder git writes its working tree into (core.worktree)";
+const WORK_TREE_WORDS = /core\.worktree|worktree\s*=/;
+// The variables that name the repository git reads a saved core.worktree from (#585).
+const GIT_REPO_VARS = ["GIT_DIR", "GIT_COMMON_DIR"];
 
 // Options whose value is the folder a runner works in (#316): uv's
 // --directory, npm's and pnpm's -C, bun's --cwd, as the next word or with
@@ -653,6 +739,10 @@ const LOST = join(sep, "\u0004");
 
 // The most folders a line is tracked as maybe being in before it counts as lost.
 const MAX_PLACES = 16;
+// #546 -- the most places one path is followed to through the links a line
+// makes, and what a refusal calls a write through a link it couldn't read.
+const MAX_LINKED = 64;
+const LINK_WHAT = "a place behind a symbolic link this line makes, whose target the guard can't read";
 
 // Reserved words that open a loop, whose body may run any number of times.
 const LOOPS = new Set(["while", "until", "for", "select"]);
@@ -789,6 +879,12 @@ const GIT_READS = new Set(["status", "log", "diff", "show", "add", "commit", "br
   "check-ref-format", "check-mailmap", "update-index", "reset", "range-diff", "cherry", "verify-commit",
   "verify-tag", "verify-pack", "pack-refs", "pack-objects", "repack", "commit-tree", "write-tree", "mktree",
   "mktag", "merge-tree", "stripspace", "archive", "format-patch"]);
+// #585 -- which subcommands move a whole tree with no pathspec: every one off
+// GIT_READS, and reset, save the ones whose leg lays no tree and the ones
+// that place what they write by the pathspecs they are handed. checkout takes
+// a branch where a path goes, so only the paths past its `--` count as placed.
+const GIT_NO_TREE = new Set(["config", "clone", "init", "worktree", "submodule", "apply"]);
+const GIT_BY_PATHSPEC = new Set(["restore", "checkout-index", "clean", "rm", "mv"]);
 // The two whose -o is a file or folder they write; elsewhere -o is a switch (grep -o, ls-files -o).
 const GIT_SHORT_OUT = new Set(["archive", "format-patch"]);
 const GIT_RESTORE = { short: "s", long: ["--source", "--pathspec-from-file", "--conflict", "--unified",
@@ -1017,6 +1113,12 @@ let UNLISTED = [];
 // call spells one (POINTER_WORDS), empty otherwise.
 const GIT_ANSWERS = new Map();
 const GIT_WORKTREES = new Map();
+// The top of the working tree git answered for a folder, under the git folder a line named (#585).
+const GIT_TOPS = new Map();
+// The symbolic links this call's lines make (#546), each { path, target,
+// maker }: the name, where it points (LOST when the guard can't read it), and
+// the mark of the command that makes it.
+const LINKS = [];
 let GIT_CONFIGS = [];
 let GIT_CONFIG_WHAT = HOOKS_PATH_WHAT;
 
@@ -1568,8 +1670,11 @@ function gitHookDirs() {
   return [...new Set(dirs.flatMap((d) => spellings(d)))].filter((d) => !anchors.some((a) => holds(d, a)));
 }
 
-/** One git command from the project, or `cwd`, its stdout trimmed; "" when git is missing, hung past GIT_WAIT_MS, or fails. */
-function askGit(args, cwd = ROOTS[0]) {
+/**
+ * One git command from the project, or `cwd`, its stdout trimmed; "" when git is missing, hung past GIT_WAIT_MS, or fails.
+ * `env` is laid over the session's, for a question asked the way a line's own command would ask it (#585).
+ */
+function askGit(args, cwd = ROOTS[0], env = {}) {
   // #522 -- a git process per question is what a line of many git commands costs
   // most in: past the budget's clock it says nothing, and lineTargets refuses the line
   READ.budget.asks++;
@@ -1577,7 +1682,7 @@ function askGit(args, cwd = ROOTS[0]) {
   try {
     const r = spawnSync("git", args, {
       cwd, encoding: "utf8", timeout: GIT_WAIT_MS, stdio: ["ignore", "pipe", "ignore"],
-      env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" },
+      env: { ...process.env, ...env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" },
     });
     return r.status === 0 ? String(r.stdout).trim() : "";
   } catch {
@@ -1627,7 +1732,8 @@ function gitWorktrees(project) {
  * directory (#558), where setup installs the hook and its script now: the
  * folder beside the common config git names (`--git-path config`, already
  * asked), else the nearest .git folder when there is no git to ask. `within`
- * marks a zone a whole tree can be dropped on (dirRule, zoneGlob).
+ * marks a zone a whole tree can be dropped on (dirRule; since #546 zoneGlob
+ * counts a folder's unknown contents above any zone).
  */
 function cairnZones() {
   const zones = [];
@@ -1777,10 +1883,14 @@ function couldManifest(comp, dir) {
 }
 
 /** The protected place outside the project a wildcard path could reach (#263). */
-function zoneGlob(p, remove) {
+function zoneGlob(p) {
   for (const z of ZONES) {
     const d = z.dir.split(sep).filter(Boolean);
     const n = d.length;
+    // #546 -- a folder's unknown contents laid above a zone may be the folders
+    // on the way to it, whoever's zone it is: `cp -r src/. tools/` onto the
+    // parent of git's hooks folder, as onto the parent of a protected script
+    if (n && p.length < n && STANDINS.includes(p[p.length - 1]) && p.every((x, j) => could(x, d[j]))) return z.what;
     if (!n || p.length < n || !d.slice(0, -1).every((x, j) => could(p[j], x))) continue;
     // a path spelled plainly into a carved-out project folder is that project's business
     const carved = z.carve.some((c) => {
@@ -1789,8 +1899,9 @@ function zoneGlob(p, remove) {
     });
     if (carved) continue;
     if (p.length === n) {
-      // a folder's unknown contents can be cairn's zone (#492): `cp -r src/. .cairn/`
-      if (could(p[n - 1], d[n - 1], remove || Boolean(z.within))) return z.what;
+      // a folder's unknown contents can be the zone itself (#492: `cp -r src/.` onto the planning folder),
+      // cairn's or any other (#546)
+      if (could(p[n - 1], d[n - 1])) return z.what;
     } else if (could(p[n - 1], d[n - 1]) &&
       (z.tree || (p.length === n + 1 && couldManifest(p[n], z.dir)))) return z.what;
   }
@@ -1947,7 +2058,7 @@ function globRule(abs, mode) {
       if (rest.length === 1 && names.some((s) => could(rest[0], s))) return what;
     }
   }
-  const zone = zoneGlob(p, remove);
+  const zone = zoneGlob(p);
   if (zone) return zone;
   // a protected script (#312, #314): its own name, or a folder on the way
   // to it that a removal takes or a copied folder's unknown contents fill
@@ -1967,6 +2078,37 @@ function globRule(abs, mode) {
 }
 
 /**
+ * Every spelling of a path, and where it lands through the symbolic links
+ * this call's lines make (#546): the disk has none of them yet, so the real
+ * path can't show what `ln -s .git/cairn L && cp x L/scripts/y` reaches. A
+ * link counts for every write the call reads, wherever it sits on the line,
+ * the way a cd does (#258); a chain is followed link by link, a pattern in
+ * the path is matched against the link's name, and LOST comes back for a
+ * link whose target the guard couldn't read. `maker` is the mark of the
+ * command whose own words are being judged: the links it makes are skipped.
+ */
+function reached(abs, maker) {
+  const seen = new Set(spellings(abs));
+  if (!LINKS.length) return [...seen];
+  const queue = [...seen];
+  for (let k = 0; k < queue.length && seen.size <= MAX_LINKED; k++) {
+    const at = queue[k].split(sep).filter(Boolean);
+    for (const link of LINKS) {
+      if (link.maker === maker) continue;
+      const l = link.path.split(sep).filter(Boolean);
+      if (at.length < l.length || !l.every((x, j) => same(at[j], x) || (HAS_STANDIN.test(at[j]) && could(at[j], x)))) continue;
+      const next = isLost(link.target) ? [LOST] : spellings(join(link.target, ...at.slice(l.length)));
+      for (const n of next) {
+        if (seen.has(n)) continue;
+        seen.add(n);
+        queue.push(n);
+      }
+    }
+  }
+  return [...seen];
+}
+
+/**
  * Which protected thing a path would change, or null. `mode` is what the
  * command does to it: write (the file, or into the folder it names),
  * create (mkdir/touch -- an empty folder changes nothing), remove, or perm
@@ -1974,9 +2116,10 @@ function globRule(abs, mode) {
  * counts). Both the path as written and its real path are checked, so a
  * symlinked project folder can't hide either spelling.
  */
-function judge(abs, mode, literal = false) {
+function judge(abs, mode, literal = false, maker = undefined) {
   const holder = mode === "remove" || mode === "perm";
-  for (const p of spellings(abs)) {
+  for (const p of reached(abs, maker)) {
+    if (isLost(p)) return LINK_WHAT;
     const what = fileRule(p) ??
       (mode !== "create" ? dirRule(p) : null) ??
       (holder ? holderRule(p) : null) ??
@@ -2436,8 +2579,13 @@ function holdersUnder(start) {
  * -name .cairn -exec chmod 000 {} +`.
  */
 function walkHit(spec, dir, mode = "write") {
-  for (const s of spec.starts) {
-    const start = resolveIn(dir, expandVars(s)); // `find ~/.cairn` walks the home folder (#263)
+  // `find ~/.cairn` walks the home folder (#263); a start that is a link the line makes walks its target (#546)
+  const starts = spec.starts.flatMap((s) => {
+    const typed = resolveIn(dir, expandVars(s));
+    return (LINKS.length ? [typed, ...reached(typed)] : [typed]).map((start) => ({ s, start }));
+  });
+  for (const { s, start } of starts) {
+    if (isLost(start)) return { path: s, what: LINK_WHAT };
     const inside = fileRule(start) ?? treeRule(start);
     if (inside) return { path: s, what: inside };
     const entries = protectedEntries();
@@ -2566,6 +2714,48 @@ function copyTargets(cmd, args, add) {
     else if (hasOpt(opts, "--parents")) add(join(dest, local));
     else if (basename(local)) add(join(dest, basename(local)));
   }
+}
+
+/**
+ * The names one `ln -s` (or `cp -s`) gives a place (#546), kept in LINKS for
+ * every write this call reads: the link is the destination, or sits in it
+ * under the source's own name when the destination is a folder -- both are
+ * kept, since which one holds is the disk's to say when the line runs. A
+ * link's text is read from the folder the link sits in, as the system reads
+ * it; one the guard can't spell (a substitution, a name the line never set)
+ * points at LOST, and a write through it can't be placed. Returns the mark
+ * its links carry, so the command's own words are not followed through them;
+ * undefined for a command that makes no symbolic link.
+ */
+function linkNames(cmd, args, place) {
+  const { opts, operands } = parseOpts(args, COPIES.get(cmd));
+  const soft = (cmd === "ln" && hasOpt(opts, "-s", "--symbolic")) || (cmd === "cp" && hasOpt(opts, "-s", "--symbolic-link"));
+  if (!soft) return undefined;
+  let dest = optValue(opts, "-t", "--target-directory");
+  let srcs = operands;
+  if (dest === undefined) {
+    if (operands.length >= 2) {
+      dest = operands[operands.length - 1];
+      srcs = operands.slice(0, -1);
+    } else if (operands.length === 1) dest = ".";
+    else return undefined;
+  }
+  const maker = [cmd, ...args].join("\0");
+  for (const s of srcs) {
+    const texts = place(s).map(({ r, abs }) => (isLost(abs) || /[$`]/.test(r) || HAS_STANDIN.test(r) ? null : r));
+    for (const name of [dest, join(dest, basename(s))]) {
+      for (const { abs: path } of place(name)) {
+        if (isLost(path)) continue; // a write from there is refused as it stands
+        for (const text of texts) {
+          const target = text === null ? LOST : resolveIn(dirname(path), text);
+          for (const p of spellings(path)) {
+            if (!LINKS.some((l) => l.path === p && l.target === target && l.maker === maker)) LINKS.push({ path: p, target, maker });
+          }
+        }
+      }
+    }
+  }
+  return maker;
 }
 
 /**
@@ -2831,6 +3021,10 @@ function gitConfigTargets(rest, seg, ctx, add, out) {
     if (keyed[1].startsWith("!")) out.push(...shellAliasTargets(keyed[1].slice(1), ctx.dir, ctx));
     else gitTargets(aliasWords(keyed[1]), seg, ctx, add, out);
   }
+  // #586 -- a key whose value git runs as a command, saved: judged as that command, the way a saved alias is
+  if (runsCommand(key) && keyed[1] !== undefined && !section) {
+    gather(out, shellAliasTargets(keyed[1].replace(/^!/, ""), ctx.dir, ctx));
+  }
   // a section renamed onto one holds the same key under the new name
   const onto = section && keyed[1] !== undefined ? keyed[1] : null;
   const pointer = could(key, HOOKS_PATH_KEY) || POINTER_KEY.test(fold(key)) ||
@@ -2840,6 +3034,76 @@ function gitConfigTargets(rest, seg, ctx, add, out) {
   else if (could(key, TEMPLATE_KEY) || (onto !== null && could(onto, "init"))) {
     out.push({ raw: `${key} (a git config key)`, what: TEMPLATE_WHAT });
   }
+  // #585 -- saved, core.worktree moves the tree every later checkout writes into
+  else if (could(key, WORK_TREE_KEY)) out.push({ raw: `${key} (a git config key)`, what: WORK_TREE_WHAT });
+}
+
+/**
+ * Every value a variable git reads may hold on one command (#585): its own
+ * prefix, else what the line assigned before it (each value a loop gave it),
+ * else the session's. UNREADABLE for a name the line set from what the guard
+ * can't read; none when it is set nowhere.
+ */
+function heldEnv(name, ctx) {
+  const own = (ctx.assigns ?? []).filter((a) => a.startsWith(`${name}=`)).pop();
+  if (own !== undefined) return [own.slice(name.length + 1)];
+  if (!ctx.vars?.has(name)) return process.env[name] === undefined ? [] : [process.env[name]];
+  const held = ctx.vars.get(name);
+  return held === null || held === UNREADABLE ? [UNREADABLE] : [...held];
+}
+
+/** True when `dir` is `tree` or a folder in it, in any spelling of either. */
+function inTree(tree, dir) {
+  return spellings(tree).some((t) => spellings(dir).some((d) => holds(t, d)));
+}
+
+/**
+ * The trees one git command writes its working tree into (#585), as { tops,
+ * named }. `--work-tree`, else GIT_WORK_TREE, read like a cd target from the
+ * folder the command runs in. Else the tree git itself answers from there
+ * (`rev-parse --show-toplevel`), which is where a core.worktree saved in the
+ * repository's config is honoured, a relative one from the git folder
+ * (asserted: harnessguard-writers.test.ts "a saved relative core.worktree") --
+ * asked under the --git-dir, GIT_DIR or GIT_COMMON_DIR the line names, since
+ * those say whose config that is; with no git to ask, the nearest .git above.
+ * A core.worktree given inline (-c, --config-env, GIT_CONFIG_COUNT) is a tree
+ * too, beside the one git answers: git 2.56.1 reads the key from the
+ * repository's own config only and ignores it there (a claim about git,
+ * measured 2026-11-14), and another git may not. LOST stands for a tree the
+ * guard can't work out -- a variable it can't read, a git folder it can't --
+ * so a write under it refuses rather than land in a tree assumed. `named` is
+ * the ones that are no checkout this project already has.
+ */
+function writeTrees(inv, dir, ctx) {
+  const pwd = ctx.shellDir ?? ctx.dir;
+  const typed = inv.opts.GIT_WORK_TREE !== undefined ? [inv.opts.GIT_WORK_TREE] : heldEnv("GIT_WORK_TREE", ctx);
+  let tops = typed.flatMap((v) => (v === UNREADABLE ? [LOST] : dirTarget(v, dir, pwd)));
+  if (!typed.length) {
+    // whose config: the git folder the line names, the option before the variable
+    const env = {};
+    for (const name of GIT_REPO_VARS) {
+      const held = inv.opts[name] === undefined ? heldEnv(name, ctx) : [inv.opts[name]];
+      if (held.length) env[name] = held.at(-1);
+    }
+    const dark = Object.values(env).some((v) => v === UNREADABLE || /[$`]/.test(v));
+    const ask = (...args) => (dark || isLost(dir) ? "" : askGit(args, dir, env));
+    if (dark) tops = [LOST];
+    else {
+      const key = `${dir}\0${JSON.stringify(env)}`;
+      if (!GIT_TOPS.has(key)) GIT_TOPS.set(key, ask("rev-parse", "--show-toplevel").split("\n")[0]);
+      tops = [GIT_TOPS.get(key) ? resolve(GIT_TOPS.get(key)) : gitRoot(dir)];
+    }
+    const name = (c) => fold(c.includes("=") ? c.slice(0, c.indexOf("=")) : c);
+    const inline = inv.configs.filter((c) => c.includes("=") && name(c) === WORK_TREE_KEY).map((c) => c.slice(c.indexOf("=") + 1));
+    if (inline.length) {
+      const gitDir = ask("rev-parse", "--absolute-git-dir").split("\n")[0] || join(gitRoot(dir), ".git");
+      for (const v of inline) tops.push(dark || isLost(dir) ? LOST : resolve(gitDir, expandHome(v)));
+    }
+    if (inv.unread.some((u) => fold(u.key) === WORK_TREE_KEY)) tops.push(LOST);
+  }
+  tops = [...new Set(tops.map((t) => (isLost(t) ? LOST : t)))];
+  const own = [gitRoot(dir), ...ROOTS, ...PROJECTS.flatMap(gitWorktrees)].flatMap((d) => spellings(d));
+  return { tops, named: tops.filter((t) => isLost(t) || !own.some((o) => same(o, t))) };
 }
 
 /** True for a word the shell works out as the line runs, a substitution or a name the line set from one (#506). */
@@ -2854,13 +3118,15 @@ function unspelled(word, ctx) {
 /**
  * A `!` alias's body, read as a line (#506): git runs it in a shell from the
  * top of the worktree, so it is judged there and from the folder the command
- * stands in, under the variables the line gave it.
+ * stands in, under the variables the line gave it. Any other command line
+ * git carries is read the same way (#586); `more` holds the assignments git
+ * itself makes for it (`toplevel` in a `submodule foreach`).
  */
-function shellAliasTargets(line, dir, ctx) {
+function shellAliasTargets(line, dir, ctx, more = []) {
   if (ctx.depth >= MAX_NEST) return [{ deep: true }];
   const out = [];
   for (const at of new Set([dir, gitRoot(dir)])) {
-    out.push(...lineTargets(line, at, ctx.depth + 1, { walk: ctx.walk, vars: assignVars(ctx.assigns ?? [], ctx.vars, SPELL) }));
+    out.push(...lineTargets(line, at, ctx.depth + 1, { walk: ctx.walk, vars: assignVars([...(ctx.assigns ?? []), ...more], ctx.vars, SPELL) }));
   }
   return out;
 }
@@ -2959,6 +3225,20 @@ function gitTargets(args, seg, ctx, add, out) {
   const { inv, dir } = gitInvocation(words, ctx);
   const { sub } = inv;
   const rest = inv.paths.length ? [...inv.args, "--", ...inv.paths] : inv.args;
+  // #585 -- the tree git writes into, however the line names it: asked once,
+  // and only by a command that places a write
+  let trees = null;
+  const tree = () => (trees ??= writeTrees(inv, dir, ctx));
+  // #586 -- the command lines this one carries, each read as a line the way
+  // a pager's is (#315): an option's value (rebase --exec), the words after
+  // bisect run or submodule foreach, a program-naming config key given inline.
+  // Read, never refused for being there: `--exec 'npm test'` writes nothing.
+  for (const c of carriedCommands(inv)) {
+    const line = c.line ?? (c.words.length === 1 ? c.words[0] : c.words.map(quoteWord).join(" "));
+    const tops = c.top ? tree().tops.filter((t) => !isLost(t)) : [];
+    if (!tops.length) gather(out, shellAliasTargets(line, dir, ctx));
+    for (const t of tops) gather(out, shellAliasTargets(line, dir, ctx, [`${c.top}=${t}`]));
+  }
   if (sub === SHELL_ALIAS) {
     // git hands a shell alias the words typed after it
     out.push(...shellAliasTargets([inv.shell, ...rest.map(quoteWord)].join(" "), dir, ctx));
@@ -2977,16 +3257,22 @@ function gitTargets(args, seg, ctx, add, out) {
   // #557 -- a pathspec laid over the working tree: the path it names, and a
   // folder holding a protected place, the way a removal of that folder is
   // judged, since the tree git lays there replaces everything under it
+  // #585 -- under the tree git writes into: a path is read from the folder
+  // git stands in while that lies in the tree, and from the top of the tree
+  // when it lies outside (git moves there first) or the pathspec says top.
+  const from = (top = false) => [...new Set(tree().tops.map((t) => (top || !inTree(t, dir) ? t : dir)))];
   const lay = (a) => {
     const { path, top } = pathspec(a);
-    const at = top ? gitRoot(dir) : dir;
-    add(path, "write", at);
-    add(path, "remove", at);
+    for (const at of from(top)) {
+      add(path, "write", at);
+      add(path, "remove", at);
+    }
   };
   // #556 -- a file git writes for itself, on any subcommand: --output, and
-  // the -o of the two that have one
+  // the -o of the two that have one; opened where git stands, or in the tree
+  // it moved to, so both are judged (#585)
   const outs = GIT_SHORT_OUT.has(sub) ? ["--output", "--output-directory", "-o"] : ["--output"];
-  for (const f of optionValues(inv.args, outs)) add(f, "write", dir);
+  for (const f of optionValues(inv.args, outs)) for (const at of new Set([dir, ...from()])) add(f, "write", at);
   if (sub === "checkout" || sub === "restore") {
     const { opts } = parseOpts(inv.args, GIT_RESTORE);
     // `git restore --staged` alone writes the index, never the working tree
@@ -3025,17 +3311,19 @@ function gitTargets(args, seg, ctx, add, out) {
     // what it removes: the pathspecs it is handed. A bare clean is the run guard's.
     for (const a of ops) {
       const { path, top } = pathspec(a);
-      add(path, "remove", top ? gitRoot(dir) : dir);
+      for (const at of from(top)) add(path, "remove", at);
     }
-  } else if (sub === "rm") for (const a of ops) add(a, "remove", dir);
+  } else if (sub === "rm") for (const a of ops) for (const at of from()) add(a, "remove", at);
   else if (sub === "mv" && ops.length >= 2) {
-    const dest = ops.pop();
-    add(dest, "write", dir);
-    for (const s of ops) {
-      add(s, "remove", dir);
-      add(join(dest, basename(s)), "write", dir);
+    const dest = ops[ops.length - 1];
+    for (const at of from()) {
+      add(dest, "write", at);
+      for (const s of ops.slice(0, -1)) {
+        add(s, "remove", at);
+        add(join(dest, basename(s)), "write", at);
+      }
     }
-  } else if (sub === "apply") applyTargets(rest, seg, { ...ctx, dir }, add);
+  } else if (sub === "apply") for (const at of new Set([dir, ...from()])) applyTargets(rest, seg, { ...ctx, dir: at }, add);
   else if (["clone", "init", "worktree", "submodule"].includes(sub)) gitTreeTargets(sub, rest, dir, add);
   else if (sub === "config") gitConfigTargets(rest, seg, { ...ctx, dir }, add, out);
   // #557 -- any other subcommand off the reader list (stash, merge-file,
@@ -3045,9 +3333,23 @@ function gitTargets(args, seg, ctx, add, out) {
   else if (sub && !GIT_READS.has(sub)) {
     for (const a of ops) {
       const { path, top } = pathspec(a);
-      const at = top ? gitRoot(dir) : dir;
-      spelled(path, out, add, false, "write", at);
-      spelled(path, out, add, false, "remove", at);
+      for (const at of from(top)) {
+        spelled(path, out, add, false, "write", at);
+        spelled(path, out, add, false, "remove", at);
+      }
+    }
+  }
+  // #585 -- a move of the whole tree (a checkout or switch of a branch, a
+  // merge, a reset, a stash pop, a bare clean) names no path, and in a
+  // checkout the project already has that stays #557's Not seen. In a tree
+  // the line names, the name is the word that places it: the tree itself and
+  // whatever git lays in it, judged the way a folder's unknown contents
+  // copied there are.
+  const placed = sub === "checkout" ? inv.paths.length > 0 : GIT_BY_PATHSPEC.has(sub) && ops.length > 0;
+  if (sub && !(GIT_READS.has(sub) && sub !== "reset") && !GIT_NO_TREE.has(sub) && !placed) {
+    for (const t of tree().named) {
+      add(".", "write", t);
+      add(ANY, "write", t);
     }
   }
 }
@@ -3421,20 +3723,20 @@ function writeTargets(seg, ctx) {
   const own = {
     seg, up: ctx.up, dir: ctx.dir, shellDir: ctx.shellDir, argFiles: xargs ? argFiles(xargs.args) : [],
   };
-  const add = (raw, mode = "write", dir = ctx.dir, pipe = false) => {
+  // every reading of one typed path, spelled and placed from `dir`
+  const place = (raw, dir = ctx.dir) => {
     // a nested shell's "$1" / "$@" is whatever path its caller handed it
     const mapped = ctx.positional && raw.search(POSITIONAL) >= 0;
     // #291 -- a variable the line assigned earlier is spelled out first, in
     // every value a loop gave it; one assigned from a substitution, leading
     // the path, puts the write where the guard can't follow
     const { raws, typed, lost } = expandAssigned(mapped ? raw.replace(POSITIONAL, ctx.positional) : raw, ctx.vars, MAX_PLACES);
-    for (const one of raws) {
+    return raws.map((one) => {
       // the shell spells out $PWD, $HOME, ~ and $CAIRN_HOME before the command
       // sees them (#258, #263), $PWD and $HOME wherever they stand (#524), and a
       // folder it computes in front of the path when the guard knows which:
       // $(pwd) and the repo root (#321)
       const r = expandVars(computedDir(spellKnown(one, ctx.vars, ctx.shellDir ?? ctx.dir), ctx.shellDir ?? ctx.dir));
-      const feed = pipe || xargs ? own : (ctx.argvFeed ?? own);
       // a path with nothing in front of any other substitution to anchor it
       // (`$(somecmd)/notes.txt`, `\`dirname x\`/y`) lands where the guard can't
       // follow, like a cd it can't (#319): there is no tail it could clear
@@ -3442,6 +3744,12 @@ function writeTargets(seg, ctx) {
       // computed name under a folder it knows (`/tmp/$(date +%s).bak`) is
       // judged there, as a $NAME the line never assigned is
       const abs = lost || /^(?:\.\/)*(?:\$\(|`)[^]*\//.test(r) ? LOST : resolveIn(dir, r);
+      return { one, r, abs, typed };
+    });
+  };
+  const add = (raw, mode = "write", dir = ctx.dir, pipe = false) => {
+    for (const { one, r, abs, typed } of place(raw, dir)) {
+      const feed = pipe || xargs ? own : (ctx.argvFeed ?? own);
       // only as typed: with $OUT gone, `$OUT/$(date).log` has a `/` in front that the line never wrote (#524)
       out.push({ raw: r, abs, mode, feed, walk: ctx.walk, reaches: !ctx.gone && typed.includes(one) && headReaches(r, dir) });
     }
@@ -3546,8 +3854,15 @@ function writeTargets(seg, ctx) {
   else if (CHANGES.has(cmd)) for (const o of plain(args)) add(o);
   else if (PERMS.has(cmd)) permTargets(args, ctx, add);
   else if (cmd === "xattr") xattrTargets(args, add);
-  else if (COPIES.has(cmd)) copyTargets(cmd, args, add);
-  else if ((cmd === "sed" || cmd === "perl") &&
+  else if (COPIES.has(cmd)) {
+    const mine = out.length;
+    copyTargets(cmd, args, add);
+    // #546 -- the names it gives a place by symbolic link, for every write on
+    // the line to be followed through; its own words name the link, never
+    // what lies behind it, so they are not followed through the one they make
+    const maker = linkNames(cmd, args, place);
+    if (maker) for (let k = mine; k < out.length; k++) out[k].maker = maker;
+  } else if ((cmd === "sed" || cmd === "perl") &&
       args.some((a) => /^-[A-Za-z]*i/.test(a) || a.startsWith("--in-place"))) {
     for (const o of plain(args)) add(o);
   } else if (cmd === "dd") {
@@ -3944,7 +4259,7 @@ function judgeTarget(t) {
     return walkHit(t.walk.spec, t.walk.dir, t.mode);
   }
   if (isLost(t.abs)) return lost;
-  const what = judge(t.abs, t.mode, t.literal);
+  const what = judge(t.abs, t.mode, t.literal, t.maker);
   if (what) return { path: t.raw, what };
   // nothing it can name, and what the shell fills in decides where it lands (#524)
   return t.reaches ? lost : null;
@@ -4075,7 +4390,8 @@ try {
   const spelled = fold(JSON.stringify(withoutPaths(toolInput)));
   if (POINTER_WORDS.test(spelled)) {
     GIT_CONFIGS = gitConfigFiles();
-    GIT_CONFIG_WHAT = HOOKS_POINTER_WORDS.test(spelled) ? HOOKS_PATH_WHAT : TEMPLATE_WHAT;
+    GIT_CONFIG_WHAT = HOOKS_POINTER_WORDS.test(spelled) ? HOOKS_PATH_WHAT
+      : WORK_TREE_WORDS.test(spelled) ? WORK_TREE_WHAT : TEMPLATE_WHAT;
   }
 
   // The approval stamp (#460): the flag itself is the write, so the hit is

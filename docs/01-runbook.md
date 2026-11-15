@@ -2049,7 +2049,10 @@ a command line of its own: `man -P` / `--pager`, `gh alias set --shell`
 a word that isn't a `gh` command is an extension or alias, an unknown
 program judged like any runner; and a pager variable set on the line
 (`PAGER=`, `MANPAGER=`, `GIT_PAGER=`, `GH_PAGER=`) runs on the `man`,
-`git` or `gh` it rides on. `man git-reset`, `gh pr create --body "…"`,
+`git` or `gh` it rides on, and so does any other variable a program
+runs as a command (`GIT_EDITOR=`, `GIT_SEQUENCE_EDITOR=`,
+`GIT_EXTERNAL_DIFF=`, `GIT_SSH_COMMAND=`, `EDITOR=`, `VISUAL=`, less's
+`LESSOPEN=`, #586). `man git-reset`, `gh pr create --body "…"`,
 `GIT_PAGER=cat git log` and `rg --pre-glob` stay allowed. An MCP tool's
 command line is read the same way (see *Which tools
 the guards see*, below). Quoted text that only mentions git never trips
@@ -2275,13 +2278,18 @@ The guard reads Bash with the same shell reader as the run guard and
 looks for what a line *writes*: redirects; the operands of commands that
 remove, create or change files (`rm`, `touch`, `tee`, `chmod`, `sed -i`,
 `dd of=`); `cp`, `mv`, `ln`, `install` or `rsync` into a protected
-folder; downloads (`curl -o` / `-O`, `wget -O`); archives unpacked there
+folder, reached by its own name or through a symbolic link the same
+line makes (`ln -s hooks H && cp x H/hooks.json`, #546); downloads (`curl -o` / `-O`, `wget -O`); archives unpacked there
 (`tar -C`, `unzip -d`); patch tools (`git apply`, `patch`), judged by
 the files the patch touches; `git checkout`, `restore`, `rm` and `mv` on
 those paths, and since #557 every git command that lays paths over the
 working tree, judged by its pathspec — `checkout-index`, `stash`, a
 folder that holds a protected place (`git checkout other -- .cairn`), the
-whole tree (`.`, `:/`), and the file `--output` names on any subcommand;
+whole tree (`.`, `:/`), and the file `--output` names on any subcommand,
+each placed under the tree git writes into, however the line names it
+(`--work-tree`, `GIT_WORK_TREE`, a saved `core.worktree`, which git is
+asked for; a tree the guard can't work out refuses the write, and so
+does saving `core.worktree`, #585);
 the folder a tree-creating command plants, judged like a
 `mkdir` of it — `git clone`, `git worktree add`, `git submodule add`,
 `git init`, `gh repo clone`, `gh repo fork --clone`, `npx degit` and the
@@ -2292,7 +2300,11 @@ into `.claude/skills` or `~/.claude/skills` — the install line a skill
 README carries, which can plant a plugin with hooks and MCP servers of
 its own — is refused while one into `src/`, `/tmp` or the project root
 passes; `find -delete` or `-exec` over them; paths piped into
-`xargs`; the file a wrapper writes itself (`time -o`, `script`'s
+`xargs`; the command line a git option, verb or config key carries
+(`git rebase --exec`, `git bisect run`, `git submodule foreach`,
+`git -c core.editor=…`, a `git config core.editor …` that saves one,
+#586), read as a line of its own, so `git rebase --exec 'npm test'`
+passes and one that spells a protected write is refused; the file a wrapper writes itself (`time -o`, `script`'s
 typescript); and all of these inside wrappers and the same program
 runners the run guard reads through — including the off-table backstop,
 so a write behind `op run --`, `bundle exec`, `pnpm exec`, `uv run` or
