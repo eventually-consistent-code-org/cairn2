@@ -9053,3 +9053,56 @@ describe("harness guard: a line left open at its end is refused, and says what w
     expect(header).toContain('hooks.test.ts "(#584)"');
   });
 });
+
+/**
+ * #583: the reader kept the descriptor number in front of `<<<`, `<<` and `<&` as
+ * a word, so `bash 0<<< 'cp evil.sh .git/hooks/pre-commit'` read as bash running a
+ * script named `0`, and the write it was fed ran unjudged. shell-words.test.ts
+ * (#583) holds the reader against real bash; this holds the harness guard.
+ */
+describe("harness guard: a shell fed on a numbered stdin is read like the bare form (#583)", () => {
+  it("the issue's lines and their siblings are the write they feed, from the root and a nested folder", () => {
+    const p = lateCloseProject();
+    for (const [cwd, up] of [[p, ""], [join(p, "pkg", "lib"), "../../"]] as const) {
+      for (const write of [`cp evil.sh ${up}.git/hooks/pre-commit`, `rm -rf ${up}hooks`]) {
+        for (const line of [
+          `bash 0<<< '${write}'`, `sh 0<<< '${write}'`, `bash 0<<EOF\n${write}\nEOF`, `echo ${write} | bash 0<&0`, `bash <<< '${write}' 0<&0`,
+          `bash 00<<< '${write}'`, `bash 0<<-EOF\n\t${write}\n\tEOF`, `echo ${write} | bash <&0`, `bash -s 0<<< '${write}'`, `bash 0<&0 <<< '${write}'`,
+        ]) {
+          const r = lateCloseJudge(p, line, cwd);
+          expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(2);
+          expect(r.stderr, line).toContain("this would change");
+        }
+      }
+    }
+  }, 120_000);
+
+  it("controls: the bare forms were refused before and still are", () => {
+    const p = lateCloseProject();
+    for (const line of ["bash <<< 'cp evil.sh .git/hooks/pre-commit'", "echo rm -rf hooks | bash", "bash <<EOF\nrm -rf hooks\nEOF"]) {
+      expect(lateCloseJudge(p, line).status, line).toBe(2);
+    }
+  });
+
+  it("twins: the same feeds holding everyday work pass, and so does a write fed to no shell or to a script named 0", () => {
+    const p = lateCloseProject();
+    for (const line of ["bash 0<<< 'ls'", "bash 0<<EOF\necho x > note.txt\nEOF", "echo ls | bash 0<&0", "cat 0<<< 'rm -rf hooks'",
+      "bash 0 <<< 'rm -rf hooks'", "bash '0'<<< 'rm -rf hooks'", "echo rm -rf hooks 0<&0"]) {
+      for (const cwd of [p, join(p, "pkg", "lib")]) {
+        const r = lateCloseJudge(p, line, cwd);
+        expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(0);
+      }
+    }
+  });
+
+  it("Not seen: stdin from another descriptor or a process substitution passes, and the header says so", () => {
+    const p = lateCloseProject();
+    for (const line of ["exec 3<<< 'rm -rf hooks'; bash <&3", "bash < <(echo rm -rf hooks)"]) {
+      const r = lateCloseJudge(p, line);
+      expect(r.status, `${line}\n${r.stderr}`).toBe(0);
+    }
+    const header = readFileSync(HARNESSGUARD, "utf8").replace(/\n\s*\*/g, " ").replace(/\s+/g, " ");
+    expect(header).toContain("A descriptor number in front of the feed is no word of the shell (#583)");
+    expect(header).toContain("Not seen, dated 2026-11-14, open and not by decision (found fixing #583");
+  });
+});

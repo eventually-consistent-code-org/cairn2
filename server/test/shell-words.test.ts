@@ -1652,3 +1652,76 @@ describe("seeded lines: a reset bash ran is a command the reader read, or a line
     expect(ran).toBeGreaterThan(COUNT / 10);
   }, 60_000);
 });
+
+/**
+ * #583: the reader kept a bare descriptor number in front of `<<<`, `<<` and `<&`
+ * as a word of the command, where its `>` branch drops one. So `bash 0<<< '...'`
+ * read as bash running a script named `0`, never as a shell reading stdin, and
+ * the text it was fed went unread. Real bash decides here too: each line feeds a
+ * shell `echo TAIL` on stdin, and a shell bash ran the tail in is one the reader
+ * has to call a stdin reader (shellReadsStdin), under every guard's read.
+ */
+describe("a descriptor number before `<` is no word of the command (#583)", () => {
+  type Fed = Seg & { herestrings?: string[]; inputs?: string[] };
+  /** How each guard's read answers "does the shell on this line read stdin?" */
+  const readsStdin = (line: string): boolean[] => Object.values(GUARD_READS).map((read) => {
+    const seg = (shellSegments(line, read) as Fed[]).find((s) => SHELLS.has(commandName(s.words[0] ?? "")));
+    return seg !== undefined && shellReadsStdin(seg.words.slice(1));
+  });
+  const YES = [true, true, true];
+  const NO = [false, false, false];
+  // the issue's forms, then the siblings: two digits, a tab-stripped heredoc, a bare `<&0`, a closed stdin, `-s`
+  const FED = [
+    "bash 0<<< 'echo TAIL'", "bash 0<<EOF\necho TAIL\nEOF", "echo echo TAIL | bash 0<&0", "bash <<< 'echo TAIL' 0<&0",
+    "bash 00<<< 'echo TAIL'", "bash 0<<-EOF\n\techo TAIL\n\tEOF", "echo echo TAIL | bash <&0", "bash -s 0<<< 'echo TAIL'",
+    "bash 0<&0 <<< 'echo TAIL'",
+  ];
+  // read before the fix
+  const CONTROLS = ["bash <<< 'echo TAIL'", "echo echo TAIL | bash", "bash <<EOF\necho TAIL\nEOF"];
+  // the number is a word here, and bash looks for a script named 0: no stdin reader, and no tail
+  const WORDS = ["bash 0 <<< 'echo TAIL'", "bash '0'<<< 'echo TAIL'", "bash \\0<<< 'echo TAIL'"];
+
+  it("the issue's forms and their siblings: bash runs what it is fed, and every guard's read calls the shell a stdin reader", () => {
+    for (const line of FED) {
+      expect(ranTail(line), JSON.stringify(line)).toBe(true);
+      expect(readsStdin(line), JSON.stringify(line)).toEqual(YES);
+    }
+    // a POSIX sh has no here-string everywhere, so this one is held to the reader alone
+    expect(readsStdin("sh 0<<< 'echo TAIL'")).toEqual(YES);
+  });
+
+  it("controls: the bare forms read as before", () => {
+    for (const line of CONTROLS) {
+      expect(ranTail(line), JSON.stringify(line)).toBe(true);
+      expect(readsStdin(line), JSON.stringify(line)).toEqual(YES);
+    }
+  });
+
+  it("twins: a number that is a word of its own, or quoted, is the script bash looks for, and stays a word", () => {
+    for (const line of WORDS) {
+      expect(ranTail(line), JSON.stringify(line)).toBe(false);
+      expect(readsStdin(line), JSON.stringify(line)).toEqual(NO);
+    }
+    expect(words("echo a0<<< x", GUARD_READS.run)).toEqual([["echo", "a0"]]);
+    expect(words("echo 0", GUARD_READS.harness)).toEqual([["echo", "0"]]);
+  });
+
+  it("the words: the number is gone, the feed is kept, and a copied descriptor is neither a word nor a file", () => {
+    for (const read of Object.values(GUARD_READS)) {
+      const [here] = shellSegments("bash 0<<< 'x y'", read) as Fed[];
+      expect(here.words).toEqual(["bash"]);
+      expect(here.herestrings).toEqual(["x y"]);
+      const [doc] = shellSegments("bash 0<<EOF\nx\nEOF", read) as Fed[];
+      expect(doc.words).toEqual(["bash"]);
+      expect(doc.heredocs.map((h) => h.body)).toEqual(["x\n"]);
+      const [copy] = shellSegments("bash 0<&0 3<&- <&4-", read) as Fed[];
+      expect(copy.words).toEqual(["bash"]);
+      expect(copy.inputs).toEqual([]);
+      expect(words("echo x | bash <&0", read)).toEqual([["echo", "x"], ["bash"]]);
+    }
+    // with redirects read, a file after the number is still the input it was
+    const [file] = shellSegments("bash 0<f", GUARD_READS.harness) as Fed[];
+    expect(file.words).toEqual(["bash"]);
+    expect(file.inputs).toEqual(["f"]);
+  });
+});

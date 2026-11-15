@@ -4896,3 +4896,71 @@ describe("run guard: a line left open at its end is refused, and says what was o
     expect(header).toContain('runguard-guards.test.ts "(#584)"');
   });
 });
+
+/**
+ * #583: the reader kept the descriptor number in front of `<<<`, `<<` and `<&` as
+ * a word, so `bash 0<<< 'git reset --hard'` read as bash running a script named
+ * `0`, and the reset it was fed ran unjudged. shell-words.test.ts (#583) holds the
+ * reader against real bash; this holds the guard.
+ */
+describe("run guard: a shell fed on a numbered stdin is read like the bare form (#583)", () => {
+  const RESET = "git reset --hard";
+
+  it("the issue's lines and their siblings are the reset, from the root and a nested folder", () => {
+    const { proj, home, sub } = lateClose();
+    for (const c of [
+      `bash 0<<< '${RESET}'`, `sh 0<<< '${RESET}'`, `bash 0<<EOF\n${RESET}\nEOF`, `echo ${RESET} | bash 0<&0`, `bash <<< '${RESET}' 0<&0`,
+      // siblings: two digits, a tab-stripped heredoc, a bare `<&0`, -s, a wrapper, another shell, a copy before the feed
+      `bash 00<<< '${RESET}'`, `bash 0<<-EOF\n\t${RESET}\n\tEOF`, `echo ${RESET} | bash <&0`, `bash -s 0<<< '${RESET}'`,
+      `env bash 0<<< '${RESET}'`, `zsh 0<<< '${RESET}'`, `bash 0<&0 <<< '${RESET}'`, `echo '${RESET}' | sh 0<&0`,
+    ]) {
+      for (const cwd of [proj, sub]) {
+        const r = guard(proj, home, c, {}, cwd);
+        expect(r.status, `${JSON.stringify(c)} from ${cwd === sub ? "sub" : "root"}\n${r.stderr}`).toBe(2);
+        expect(r.stderr, c).toContain(RESET);
+      }
+    }
+  }, 120_000);
+
+  it("a force push fed the same way is refused by name", () => {
+    const { proj, home } = lateClose();
+    for (const c of ["bash 0<<< 'git push --force origin main'", "echo git push --force origin main | bash 0<&0"]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${c}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, c).toContain("git push --force");
+    }
+  });
+
+  it("controls: the bare forms were refused before and still are", () => {
+    const { proj, home } = lateClose();
+    for (const c of [`bash <<< '${RESET}'`, `echo ${RESET} | bash`, `bash <<EOF\n${RESET}\nEOF`]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${c}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, c).toContain(RESET);
+    }
+  });
+
+  it("twins: the same feeds holding a read pass, and so does a reset fed to no shell or to a script named 0", () => {
+    const { proj, home, sub } = lateClose();
+    for (const c of [
+      "bash 0<<< 'git status'", "bash 0<<EOF\ngit log -1\nEOF", "echo git status | bash 0<&0", `cat 0<<< '${RESET}'`,
+      `grep -c reset 0<<< '${RESET}'`, `bash 0 <<< '${RESET}'`, `bash '0'<<< '${RESET}'`, `echo ${RESET} 0<&0`,
+    ]) {
+      for (const cwd of [proj, sub]) {
+        const r = guard(proj, home, c, {}, cwd);
+        expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(0);
+      }
+    }
+  });
+
+  it("Not seen: stdin from another descriptor or a process substitution, and a redirect word beside the feed, pass; the header says so", () => {
+    const { proj, home } = lateClose();
+    for (const c of [`exec 3<<< '${RESET}'; bash <&3`, `bash < <(echo ${RESET})`, `bash <<< '${RESET}' 2>/dev/null`, `echo ${RESET} | bash 2>/dev/null`]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${c}\n${r.stderr}`).toBe(0);
+    }
+    const header = readFileSync(RUNGUARD, "utf8").replace(/\n\s*\*/g, " ").replace(/\s+/g, " ");
+    expect(header).toContain("A descriptor number in front of the feed is no word of the shell (#583)");
+    expect(header).toContain("Not seen, dated 2026-11-14, open and not by decision (found fixing #583");
+  });
+});

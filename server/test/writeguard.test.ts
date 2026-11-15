@@ -939,3 +939,37 @@ describe("write guard: a write after a `$(` an old bash closes early, or on a li
     expect(header).toContain("a line left open at its end (a quote, a `${` or a substitution it never closes, #584)");
   });
 });
+
+/**
+ * #583: the reader kept the descriptor number in front of `<<<`, `<<` and `<&` as
+ * a word, so a shell fed on `0<<<` read as bash running a script named `0`, and a
+ * read-only type's write in the text it was fed ran unjudged.
+ */
+describe("write guard: a shell fed on a numbered stdin is read like the bare form (#583)", () => {
+  for (const where of ["root", "nested"] as const) {
+    it(`a read-only type's write fed to a shell on \`0<<<\`, \`0<<\` or \`0<&0\` is refused, from the ${where}`, () => {
+      const c = at(fixture(), where);
+      const write = `echo x > ${c.rel}src/x.ts`;
+      for (const line of [`bash 0<<< '${write}'`, `sh 0<<< '${write}'`, `bash 0<<EOF\n${write}\nEOF`, `bash 00<<< '${write}'`,
+        `bash <<< '${write}' 0<&0`, `bash -s 0<<< '${write}'`]) {
+        const r = judge(c, sh(line));
+        expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(2);
+      }
+    });
+
+    it(`twins: the same feeds reading, and the write fed to no shell, pass, from the ${where}`, () => {
+      const c = at(fixture(), where);
+      for (const line of [`bash 0<<< 'cat ${c.rel}seed.txt'`, `bash 0<<EOF\ncat ${c.rel}seed.txt\nEOF`, `cat 0<<< 'echo x > ${c.rel}src/x.ts'`]) {
+        const r = judge(c, sh(line));
+        expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(0);
+      }
+    });
+  }
+
+  it("controls: the bare forms were refused before and still are", () => {
+    const c = at(fixture(), "root");
+    for (const line of ["bash <<< 'echo x > src/x.ts'", "bash <<EOF\necho x > src/x.ts\nEOF"]) {
+      expect(judge(c, sh(line)).status, line).toBe(2);
+    }
+  });
+});
