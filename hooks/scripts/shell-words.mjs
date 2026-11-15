@@ -170,20 +170,85 @@ export function commandName(word) {
 // have read as its own error and failed open on (#522).
 const MAX_QUOTED = 256;
 
+// The characters a word ends at: a `#` right after one opens a comment.
+const WORD_BREAK = " \t\n;&|()<>";
+
 /**
- * Index of the `)` closing a `$(` whose body starts at `i` -- nesting-aware,
- * so parens inside quotes, inner substitutions, a `${...}` (#527) and backticks
- * don't close it early. Unterminated runs to the end of the line.
+ * Where the heredocs opened on one line of a `$(...)` end (#582's root): `docs`
+ * are their delimiters in order, `from` the start of the next line. Each body
+ * runs through its delimiter line. One with no such line is not skipped: a new
+ * bash ends it where the substitution ends, so its text is read like the rest.
+ */
+function skipDocs(line, from, docs) {
+  let k = from;
+  for (const { delim, strip } of docs) {
+    for (;;) {
+      const nl = line.indexOf("\n", k);
+      const text = line.slice(k, nl < 0 ? line.length : nl);
+      if ((strip ? text.replace(/^\t+/, "") : text) === delim) { k = nl < 0 ? line.length : nl + 1; break; }
+      if (nl < 0) return from;
+      k = nl + 1;
+    }
+  }
+  return k;
+}
+
+/**
+ * Index of the `)` closing a `$(` whose body starts at `i`, as a bash that
+ * parses the body as commands closes it (4 and later): nesting-aware, so parens
+ * inside quotes, inner substitutions, a `${...}` (#527) and backticks don't close
+ * it early, and neither does one in a `$'...'` with its escapes (#582), in a
+ * comment, or in a heredoc's body; `$$` is one name, and opens nothing (#581).
+ * Unterminated runs to the end of the line, and shellSegments marks the line
+ * unread for it. bash 3.2 closes a `$(` differently: oldPair, read beside this.
  */
 function closeParen(line, i, quoted = 0) {
   // nested past the reader's own depth anyway: runs to the end, and the reader marks it (#522)
   if (quoted > MAX_QUOTED) return line.length;
   let depth = 1;
+  const start = i;
+  let docs = []; // heredocs opened on this line of the body
   for (; i < line.length; i++) {
     const c = line[i];
     if (c === "\\") { i++; continue; }
     if (c === "'") { const j = line.indexOf("'", i + 1); i = j < 0 ? line.length : j; continue; }
     if (c === "`") { i = closeTick(line, i + 1); continue; }
+    if (c === "$" && line[i + 1] === "$") { i++; continue; }
+    if (c === "$" && line[i + 1] === "'") {
+      for (i += 2; i < line.length && line[i] !== "'"; i++) if (line[i] === "\\") i++;
+      continue;
+    }
+    if (c === "#" && (i === start || WORD_BREAK.includes(line[i - 1]))) {
+      const j = line.indexOf("\n", i);
+      if (j < 0) return line.length;
+      i = j - 1;
+      continue;
+    }
+    if (c === "<" && line[i + 1] === "<") {
+      if (line[i + 2] === "<") { i += 2; continue; }
+      let k = i + 2;
+      const strip = line[k] === "-";
+      if (strip) k++;
+      while (line[k] === " " || line[k] === "\t") k++;
+      let delim = "";
+      for (; k < line.length && !WORD_BREAK.includes(line[k]); k++) {
+        const d = line[k];
+        if (d === "\\") delim += line[++k] ?? "";
+        else if (d === "'" || d === '"') {
+          const j = line.indexOf(d, k + 1);
+          delim += line.slice(k + 1, j < 0 ? line.length : j);
+          k = j < 0 ? line.length : j;
+        } else delim += d;
+      }
+      if (delim) docs.push({ delim, strip });
+      i = k - 1;
+      continue;
+    }
+    if (c === "\n" && docs.length) {
+      i = skipDocs(line, i + 1, docs) - 1;
+      docs = [];
+      continue;
+    }
     if (c === "$" && line[i + 1] === "{") { i = closeBrace(line, i + 2, false, quoted + 1); continue; }
     if (c === '"') {
       for (i++; i < line.length && line[i] !== '"'; i++) {
@@ -205,6 +270,67 @@ function closeTick(line, i) {
   for (; i < line.length; i++) {
     if (line[i] === "\\") i++;
     else if (line[i] === "`") return i;
+  }
+  return line.length;
+}
+
+// What closes each group oldPair is asked to match.
+const OLD_CLOSE = { "(": ")", "{": "}", "[": "]" };
+
+/**
+ * Index of the `close` ending a pair whose body starts at `i`, as bash 3.2
+ * matches one (#584): macOS's /bin/bash, which never parses a `$(...)` or a
+ * `${...}` as it reads the line, only pairs it off. Inside a group it follows
+ * quotes and nothing else, so `$(${a)` closes at its first `)` and the `${` in
+ * it fails alone when the body runs, with the rest of the line still run. Inside
+ * double quotes it follows `$(`, `${`, `$[` and a backtick, after any `$`, so
+ * `"$${a"` holds its brace there. A `$'...'` in a group keeps its escapes; a `#`
+ * at a word start comments out the rest of its line in a `$(...)` outside double
+ * quotes (`o.cmd`), and nowhere else. `o.dq` says the pair stands in double
+ * quotes, `o.first` that a bare `{` opens nothing (a `${` on the line itself),
+ * `o.esc` that a backslash escapes in single quotes (`$'...'`). `o.state.over`
+ * is set when pairs nest past MAX_QUOTED: the line is then marked unread.
+ * A port of parse_matched_pair, bash 3.2.57's parse.y, held to that bash by
+ * shell-words.test.ts "(#584)" and the seeded lines beside it.
+ */
+function oldPair(line, i, open, close, o = {}, hops = 0) {
+  if (hops > MAX_QUOTED) {
+    if (o.state) o.state.over = true;
+    return line.length;
+  }
+  const group = open !== close;
+  const inner = o.dq || open === '"';
+  const start = i;
+  let count = 1;
+  let dollar = false; // the character before this one was a `$`
+  let pass = false; // the character before this one was a backslash
+  let comment = false;
+  for (; i < line.length; i++) {
+    const c = line[i];
+    if (comment) {
+      if (c === "\n") comment = false;
+      continue;
+    }
+    if (o.cmd && !o.dq && c === "#" && (i === start || " \t\n".includes(line[i - 1]))) comment = true;
+    if (pass) { pass = false; continue; }
+    if (c === close) {
+      if (--count === 0) return i;
+    } else if (group && open === "{" && dollar && c === open) count++;
+    else if (!o.first && c === open) count++;
+    if (open === "'") {
+      if (o.esc && c === "\\") pass = true;
+      continue;
+    }
+    if (c === "\\") pass = true;
+    if (group) {
+      if (c === "'" || c === '"' || c === "`") {
+        i = oldPair(line, i + 1, c, c, { esc: dollar && c === "'", dq: inner, state: o.state }, hops + 1);
+      }
+    } else if (open === '"' && c === "`") i = oldPair(line, i + 1, "`", "`", { dq: true, state: o.state }, hops + 1);
+    else if (open !== "`" && dollar && OLD_CLOSE[c]) {
+      i = oldPair(line, i + 1, c, OLD_CLOSE[c], { cmd: c === "(", dq: inner, state: o.state }, hops + 1);
+    }
+    dollar = c === "$";
   }
   return line.length;
 }
@@ -378,6 +504,18 @@ function ansiQuoted(body, stop = "'") {
  *   plainQuote     a `'` in a double-quoted `${...}` is plain text, as a POSIX sh
  *                  and zsh read it. Off: it pairs, as bash reads it. Set only by
  *                  the reader, on a line whose reading depends on it (#527).
+ *   old            a `$(...)` and a `${...}` close where bash 3.2 closes them
+ *                  (oldPair). Off: where a bash that parses the body does
+ *                  (closeParen, closeBrace). Set only by the reader, on a line
+ *                  the two part over, whose segments it adds to the rest (#584).
+ *
+ * A quote, a `${` or a substitution the line never closes marks the line unread
+ * (#581, #582, #584): a `deep` segment whose `open` names what was open stands in
+ * for the tail, and `budget.open` carries the same to unreadWhy, so a guard
+ * refuses the line where it used to read the tail as one long word. A runner's
+ * guess (`guess`) is no line of its own and is not marked, nor is a reading only
+ * another shell makes (`old`, `plainQuote`). Asserted against real bash by
+ * shell-words.test.ts "(#581)", "(#582)" and "(#584)", the last with seeded lines.
  */
 export function shellSegments(command, read = {}, depth = 0) {
   const budget = read.budget ?? null;
@@ -468,10 +606,34 @@ export function shellSegments(command, read = {}, depth = 0) {
     if (!read.continuation) return;
     while (command.startsWith("\\\n", at)) command = command.slice(0, at) + command.slice(at + 2);
   };
+  // #584 -- and a line bash 3.2 pairs off differently (oldPair): read its way too,
+  // so what an old bash runs after an early close reaches the guard as well
+  let aged = false;
+  const pairs = { over: false };
   const braceEnd = (at, dq) => {
+    const old = oldPair(command, at, "{", "}", { dq, first: !dq, state: pairs });
+    if (read.old) return old;
     const end = closeBrace(command, at, dq, 0, read.plainQuote);
     if (!read.plainQuote && closeBrace(command, at, dq, 0, true) !== end) parted = true;
+    if (!read.plainQuote && old !== end) aged = true;
     return end;
+  };
+  // Where a `$(`, `<(` or `>(` closes; `cmd` says an old bash reads comments in it (a `$(`)
+  const parenEnd = (at, dq, cmd = true) => {
+    const old = oldPair(command, at, "(", ")", { cmd, dq, state: pairs });
+    if (read.old) return old;
+    const end = closeParen(command, at);
+    if (!read.plainQuote && old !== end) aged = true;
+    return end;
+  };
+  // What the line leaves open at its end (#581, #582, #584): a quote, brace or
+  // substitution with no close. A new bash runs nothing of such a line, and what
+  // an old one runs is in its own reading, so the line is marked unread and never
+  // has its tail taken for one long harmless word. A runner's guess is no line of
+  // its own (`grep "don't"`), and the other shells' readings only add to this one.
+  let unclosed = null;
+  const noteOpen = (what) => {
+    if (!read.old && !read.plainQuote && !read.guess) unclosed ??= what;
   };
 
   let i = 0;
@@ -502,6 +664,7 @@ export function shellSegments(command, read = {}, depth = 0) {
     if (c === "'") {
       const j = command.indexOf("'", i + 1);
       const end = j < 0 ? command.length : j;
+      if (j < 0) noteOpen("a single quote");
       addQuoted(command.slice(i + 1, end), "'");
       i = end + 1;
       continue;
@@ -509,8 +672,17 @@ export function shellSegments(command, read = {}, depth = 0) {
 
     // $'...' -- the shell decodes the escapes, and the text is literal;
     // $"..." is a plain double-quoted string (#494)
+    // $$ -- the shell's own id, one name: its second `$` opens nothing (#581).
+    // Before, `echo $${a; git reset --hard` read as a brace to the end of the line.
+    if (c === "$" && n === "$") {
+      cur = (cur ?? "") + "$$";
+      i += 2;
+      continue;
+    }
+
     if (c === "$" && n === "'") {
       const { text, end } = ansiQuoted(command.slice(i + 2));
+      if (i + 2 + end >= command.length) noteOpen("a $'...' quote");
       addQuoted(text, "'");
       i += 2 + end + 1;
       continue;
@@ -538,7 +710,7 @@ export function shellSegments(command, read = {}, depth = 0) {
         // "$( ... )" and "` ... `" run a command -- keep the text in the
         // word, and queue the body to be read as a command line itself
         if (read.substitutions && d === "$" && e === "(") {
-          const end = closeParen(command, i + 2);
+          const end = parenEnd(i + 2, true);
           if (command[i + 2] === "(") ariths.add(subs.length); // "$((...))", quoted (#556)
           subs.push(command.slice(i + 2, end));
           s += command.slice(i, end + 1);
@@ -564,6 +736,7 @@ export function shellSegments(command, read = {}, depth = 0) {
         s += d;
         i++;
       }
+      if (i >= command.length) noteOpen("a double quote");
       const from = (cur ?? "").length;
       // an escaped `$` first: the first span covering a character is its kind
       for (const at of escaped) spans.push([from + at, from + at + 1, "'"]);
@@ -577,6 +750,7 @@ export function shellSegments(command, read = {}, depth = 0) {
     // substitution in it runs like any other
     if (c === "$" && n === "{") {
       const end = braceEnd(i + 2, false);
+      if (end >= command.length) noteOpen("a ${");
       const text = command.slice(i, end + 1);
       if (read.substitutions) for (const body of heredocBodies(text)) subs.push(body);
       cur = (cur ?? "") + text;
@@ -591,7 +765,8 @@ export function shellSegments(command, read = {}, depth = 0) {
     // parse the body as arithmetic falls back to a command substitution
     // holding a subshell, so `$((git reset --hard))` may well be the reset.
     if ((c === "$" || c === "<" || c === ">") && n === "(") {
-      const end = closeParen(command, i + 2);
+      const end = parenEnd(i + 2, false, c === "$");
+      if (end >= command.length) noteOpen("a substitution");
       const body = command.slice(i + 2, end);
       const arith = c === "$" && command[i + 2] === "(";
       substitute(end, arith ? body.replace(/^\((.*)\)$/s, "$1") : body, arith);
@@ -601,6 +776,7 @@ export function shellSegments(command, read = {}, depth = 0) {
     // ` ... ` outside quotes -- one word to the closing backtick (#319)
     if (c === "`") {
       const end = closeTick(command, i + 1);
+      if (end >= command.length) noteOpen("a backtick");
       substitute(end, command.slice(i + 1, end).replace(/\\([`\\$])/g, "$1"));
       continue;
     }
@@ -718,14 +894,25 @@ export function shellSegments(command, read = {}, depth = 0) {
     budget.chars += Math.max(0, command.length - data);
     if (overBudget(budget)) { segs.push(deepSegment()); return segs; }
   }
+  // an unread segment stands in for the tail the line never closed, and says what was open
+  if (unclosed) {
+    if (budget) budget.open ??= unclosed;
+    segs.push({ ...deepSegment(), open: unclosed });
+  }
+  if (pairs.over) segs.push(deepSegment());
   if (parted) for (const seg of shellSegments(command, { ...read, plainQuote: true }, depth)) segs.push(seg);
+  if (aged) for (const seg of shellSegments(command, { ...read, old: true }, depth)) segs.push(seg);
   // Each body is read once, as a line of its own, one level deeper. Past
   // SUBSTITUTION_DEPTH levels the rest is not read at all (#321): a deep
   // segment stands in for it, and the guards refuse the line on sight.
   // (#556: only an arithmetic body's own words are `arith`; a substitution inside it runs, and is read plain)
   const plain = read.arith ? { ...read, arith: false } : read;
   for (const [k, body] of subs.entries()) {
-    if (depth >= SUBSTITUTION_DEPTH) { segs.push(deepSegment()); break; }
+    if (depth >= SUBSTITUTION_DEPTH) {
+      if (budget) budget.nest = true;
+      segs.push(deepSegment());
+      break;
+    }
     for (const seg of shellSegments(body, ariths.has(k) ? { ...plain, arith: true } : plain, depth + 1)) segs.push(seg);
   }
   return segs;
@@ -806,8 +993,18 @@ export function overBudget(budget) {
   return budget.over;
 }
 
-/** Why a line went unread, for a guard's refusal: past the budget, or past the depth. */
+/**
+ * True when a call's line went unread for what it left open at its end, and for
+ * nothing else (#581, #582, #584): `budget.open` is what the reader found open.
+ * A line past the budget or the depth as well is refused for that, as before.
+ */
+export function leftOpen(budget) {
+  return Boolean(budget?.open) && !budget.over && !budget.nest;
+}
+
+/** Why a line went unread, for a guard's refusal: left open at its end, past the budget, or past the depth. */
 export function unreadWhy(budget) {
+  if (leftOpen(budget)) return `leaves ${budget.open} unclosed at its end`;
   return budget?.over
     ? `runs longer than the guard reads in a hook's time (${MAX_READ} characters, ${MAX_SEGMENTS} commands)`
     : `nests commands deeper than the guard reads (${MAX_NEST} levels)`;

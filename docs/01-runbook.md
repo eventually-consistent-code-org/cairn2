@@ -2342,7 +2342,11 @@ the hooks file and `$((rm -rf hooks))` removes the hook directory, while
 `diff <(sort a) <(sort b)` and `echo $((1+2))` are the ordinary work
 they look like. Bodies nest eight levels deep; a line nested deeper is
 refused unread by both guards, with a line saying so — flatten it into
-steps of its own and they can judge it. Reading
+steps of its own and they can judge it. A line that leaves a quote, a
+`${` or a `$(…)` open at its end is refused unread the same way, naming
+what it left open (#581, #582, #584; asserted by the guards' "(#584)"
+tests): bash runs nothing of such a line, so close it and they can judge
+it. Reading
 these files is untouched — inspecting a hook is ordinary work — and so
 is a heredoc that is only data: its lines are never commands, but the
 `$(…)` or backtick inside an unquoted body (`cat <<EOF`) runs before

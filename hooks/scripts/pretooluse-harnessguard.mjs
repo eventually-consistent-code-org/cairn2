@@ -141,7 +141,13 @@
  *   Substitutions and the lines a shell is handed nest MAX_NEST levels deep;
  *   a line nested deeper is refused unread (#321, #521; hooks.test.ts), and so is
  *   one past the call's read budget, or one that runs the reader out of stack
- *   (#522; hooks.test.ts: a heredoc's body never counts). A command
+ *   (#522; hooks.test.ts: a heredoc's body never counts). A line that
+ *   leaves a quote, a `${` or a substitution open at its end is refused
+ *   unread too (#581, #582, #584; hooks.test.ts "(#584)"), whatever follows:
+ *   its tail is never taken for one long word, and a `$(` or `${` that bash
+ *   3.2 closes earlier than a newer bash is read both ways. Over-refused, by
+ *   decision, dated 2026-11-14: a line only zsh or a POSIX sh reads as closed
+ *   (`echo "${X:-it's}"`). A command
  *   that plants a whole tree is judged by where it lands, like a mkdir of
  *   it (#317): git clone, worktree add, submodule add and init, gh repo
  *   clone and fork --clone, npx degit, and the create-* initializers npm,
@@ -461,7 +467,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  ARG_SAFE, MAX_NEST, RUNNER_HOPS, SHELLS, UNREADABLE, WRAPPERS, assignVars, braceExpand, evalCommandString, expandAssigned, freshGuess, holdsBraceList, lineVars, literalHead,
+  ARG_SAFE, MAX_NEST, RUNNER_HOPS, SHELLS, UNREADABLE, WRAPPERS, assignVars, braceExpand, evalCommandString, expandAssigned, freshGuess, holdsBraceList, leftOpen, lineVars, literalHead,
   overBudget, pagerCommands, printedText, quoteWord, readBudget, runnerCommands, scriptSource, seedVars, shellCommandString,
   shellSegments, spellWords, stdinLines, suCommandString, toolCommandLines, tooDeep, unreadWhy, unwrap,
 } from "./shell-words.mjs";
@@ -4104,13 +4110,16 @@ try {
 
   if (!hit) process.exit(0);
 
+  const open = leftOpen(READ.budget);
   if (hit.deep) {
     // #321: substitutions nested past what the reader reads -- fail closed; #530: a shell fed what it can't read
     console.error(
       `cairn harness guard: this line ${hit.why ?? unreadWhy(READ.budget)}, so what runs inside it can't be judged.`,
     );
+    // #581, #582, #584: a quote, brace or substitution the line never closes -- its tail is no harmless word
     console.error(hit.why ? "  run the commands on the line itself, or in a heredoc, and the guard can judge them."
-      : "  flatten the line -- run the inner commands as steps of their own -- and the guard can judge it.");
+      : open ? "  close it, and the guard can judge the line."
+        : "  flatten the line -- run the inner commands as steps of their own -- and the guard can judge it.");
   } else if (hit.lost) {
     // #258: a directory change it couldn't follow -- fail closed, and say so
     // (a git -C too, #318; a folder a substitution computes, #319; a
@@ -4147,7 +4156,8 @@ try {
   // whose fail-open exit 0 would turn this refusal into an allow
   // (asserted: hooks.test.ts, "missing, broken or misbehaving").
   const reason = hit.deep ? (hit.why ? "a shell fed text the guard can't read"
-    : READ.budget.over ? "a line past the read budget" : "a line nested past the reader's depth")
+    : READ.budget.over ? "a line past the read budget"
+      : open ? "a line left open at its end" : "a line nested past the reader's depth")
     : hit.lost ? "a write past a folder the guard can't follow" : `a write to ${hit.what}`;
   let more = [];
   try {

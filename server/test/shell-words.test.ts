@@ -151,9 +151,12 @@ describe("shellSegments", () => {
     // unterminated, backticks and quotes nest the same way
     expect(tooDeep(shellSegments(nested(9, ""), sub))).toBe(true);
     expect(tooDeep(shellSegments("echo `a " + "$(b ".repeat(8) + "x`", sub))).toBe(true); // 9 levels
-    expect(tooDeep(shellSegments("echo `a " + "$(b ".repeat(7) + "x`", sub))).toBe(false); // 8
+    expect(tooDeep(shellSegments("echo `a " + "$(b ".repeat(7) + "x" + ")".repeat(7) + "`", sub))).toBe(false); // 8
     expect(tooDeep(shellSegments("echo " + '"$(a '.repeat(9) + "x", sub))).toBe(true);
-    expect(tooDeep(shellSegments(nested(8, ""), sub))).toBe(false);
+    // eight levels left open are within the depth, and marked for what the line never closed (#584)
+    const open = shellSegments(nested(8, ""), sub) as Array<Seg & { deep?: boolean; open?: string }>;
+    expect(open.filter((s) => s.deep).map((s) => s.open)).toContain("a substitution");
+    expect(open.some((s) => s.deep && s.open === undefined)).toBe(false);
     // the marker only comes with substitutions read; without it the word is whole either way
     expect(tooDeep(shellSegments(nested(9), { subshells: true }))).toBe(false);
     // wide is not deep: fifty substitutions on one line are all read
