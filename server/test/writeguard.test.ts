@@ -896,3 +896,46 @@ describe("write guard: a write after a `$'...'` or a heredoc in a quoted substit
     }
   });
 });
+
+describe("write guard: a write after a `$(` an old bash closes early, or on a line left open, is refused (#584)", () => {
+  // bash 3.2 closes each `$(` at its first `)` and runs what follows; a newer bash fails the line
+  const OPEN_FRONTS = ["echo $(${a)x;", "echo $(echo ${a)x;", "echo >(${a)x;", 'echo "$(${a)x";'];
+
+  for (const where of ["root", "nested"] as const) {
+    it(`a read-only type's write after the issue's fronts, and after any open quote, is refused, from the ${where}`, () => {
+      const c = at(fixture(), where);
+      for (const front of [...OPEN_FRONTS, "echo 'a;", 'echo "a;', "echo ${a;", "echo `a;"]) {
+        const line = `${front} echo x > ${c.rel}src/x.ts`;
+        const r = judge(c, sh(line));
+        expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(2);
+      }
+    });
+
+    it(`hostile: nothing left open, the brace closed in a comment -- the write is read and named, from the ${where}`, () => {
+      const c = at(fixture(), where);
+      for (const line of [`echo $(echo \${a:-); echo x > ${c.rel}src/x.ts #})`, `echo $(cat <<EOF\n)\necho x > ${c.rel}src/x.ts\nEOF\n)`]) {
+        const r = judge(c, sh(line));
+        expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(2);
+        expect(r.stderr, line).toContain("src/x.ts");
+      }
+    });
+
+    it(`twins: a closed brace before a read, an apostrophe in double quotes, and a write in quotes pass, from the ${where}`, () => {
+      const c = at(fixture(), where);
+      for (const line of [`echo $(\${a})x; cat ${c.rel}seed.txt`, `echo "it's"; cat ${c.rel}seed.txt`, `grep "don't" ${c.rel}seed.txt`,
+        `echo '$(\${a)x; echo x > ${c.rel}src/x.ts'`, `echo $(echo \${a:-); cat ${c.rel}seed.txt #})`]) {
+        const r = judge(c, sh(line));
+        expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(0);
+      }
+    });
+  }
+
+  it("an open line is refused before a read too, and the header says so", () => {
+    const c = at(fixture(), "root");
+    const r = judge(c, sh("echo 'a; cat seed.txt"));
+    expect(r.status, r.stderr).toBe(2);
+    expect(r.stderr).toContain("a line left open at its end");
+    const header = readFileSync(WRITEGUARD, "utf8").replace(/\n\s*\*/g, " ").replace(/\s+/g, " ");
+    expect(header).toContain("a line left open at its end (a quote, a `${` or a substitution it never closes, #584)");
+  });
+});

@@ -8962,3 +8962,94 @@ describe("harness guard: a write after a `$'...'` or a heredoc in a quoted subst
     }
   });
 });
+
+describe("harness guard: a write after a `$(` an old bash closes early is refused (#584)", () => {
+  // bash 3.2 closes each `$(` at its first `)` and runs what follows; a newer bash fails the line
+  const OPEN_FRONTS = ["echo $(${a)x;", "echo $(echo ${a)x;", "echo $(${*)x;", "echo >(${a)x;", "echo >(${*)esac;", 'echo "$(${a)x";'];
+
+  it("the issue's lines leave a substitution open: refused, from the root and a nested folder", () => {
+    const p = lateCloseProject();
+    for (const [cwd, up] of [[p, ""], [join(p, "pkg", "lib"), "../../"]] as const) {
+      for (const tail of [...LATE_WRITES(up), `cp x ${up}hooks/hooks.json`]) {
+        for (const front of OPEN_FRONTS) {
+          const line = `${front} ${tail}`;
+          const r = lateCloseJudge(p, line, cwd);
+          expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(2);
+        }
+      }
+    }
+  }, 120_000);
+
+  it("hostile: nothing left open, the brace closed in a comment or a heredoc holding the `)` -- the write is read and named", () => {
+    const p = lateCloseProject();
+    for (const line of ["echo $(echo ${a:-); rm -rf hooks #})", "echo $(echo ${a:-); cp evil.sh .git/hooks/pre-commit #})",
+      "echo $(cat <<EOF\n)\nrm -rf hooks\nEOF\n)", "sh -c 'echo $(echo ${a:-); rm -rf hooks #})'"]) {
+      const r = lateCloseJudge(p, line);
+      expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, line).toContain("this would change");
+    }
+  });
+
+  it("controls: a closed brace in the substitution was refused for its write before and still is", () => {
+    const p = lateCloseProject();
+    for (const line of ["echo $(${a})x; rm -rf hooks", "echo $(${a})x; cp evil.sh .git/hooks/pre-commit"]) {
+      const r = lateCloseJudge(p, line);
+      expect(r.status, line).toBe(2);
+      expect(r.stderr, line).toContain("this would change");
+    }
+  });
+
+  it("twins: a closed brace before an everyday tail, a write in quotes, and a brace closed in a comment before one pass", () => {
+    const p = lateCloseProject();
+    for (const line of ["echo $(${a})x; ls; echo x > note.txt", "echo '$(${a)x; rm -rf hooks'", "echo $(echo ${a:-); ls #})"]) {
+      for (const cwd of [p, join(p, "pkg", "lib")]) {
+        const r = lateCloseJudge(p, line, cwd);
+        expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(0);
+      }
+    }
+  });
+});
+
+describe("harness guard: a line left open at its end is refused, and says what was open (#581, #582, #584)", () => {
+  it("each form before a protected write, and before a read: refused unread, naming what the line never closed", () => {
+    const p = lateCloseProject();
+    for (const [front, what] of [["echo 'a;", "a single quote"], ['echo "a;', "a double quote"], ["echo $'a;", "a $'...' quote"],
+      ["echo ${a;", "a ${"], ["echo $(a;", "a substitution"], ["echo `a;", "a backtick"]]) {
+      for (const tail of ["rm -rf hooks", "ls"]) {
+        for (const cwd of [p, join(p, "pkg", "lib")]) {
+          const line = `${front} ${tail}`;
+          const r = lateCloseJudge(p, line, cwd);
+          expect(r.status, `${line}\n${r.stderr}`).toBe(2);
+          expect(r.stderr, line).toContain(`this line leaves ${what} unclosed at its end, so what runs inside it can't be judged.`);
+          expect(r.stderr, line).toContain("close it, and the guard can judge the line.");
+        }
+      }
+    }
+  }, 120_000);
+
+  it("twins: closed quotes, an apostrophe in double quotes or in a searched-for word, and a heredoc that holds one pass", () => {
+    const p = lateCloseProject();
+    for (const line of ["echo 'a'; ls", `echo "it's" > note.txt`, `grep "don't" note.txt`, "cat <<'EOF' > note.txt\nit's (never closed\nEOF",
+      `git commit -m "don't stop"`, "ls # it's a comment"]) {
+      for (const cwd of [p, join(p, "pkg", "lib")]) {
+        const r = lateCloseJudge(p, line, cwd);
+        expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(0);
+      }
+    }
+  });
+
+  it("hostile: the open line inside a shell string, a heredoc fed to a shell, and after a newline", () => {
+    const p = lateCloseProject();
+    for (const line of [`sh -c "echo 'a; rm -rf hooks"`, "bash <<'SH'\necho 'a; rm -rf hooks\nSH", "ls\necho 'a; rm -rf hooks"]) {
+      const r = lateCloseJudge(p, line);
+      expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, line).toContain("unclosed at its end");
+    }
+  });
+
+  it("the header says what an open line gets, and names these tests", () => {
+    const header = readFileSync(HARNESSGUARD, "utf8").replace(/\n\s*\*/g, " ").replace(/\s+/g, " ");
+    expect(header).toContain("A line that leaves a quote, a `${` or a substitution open at its end is refused unread too (#581, #582, #584");
+    expect(header).toContain('hooks.test.ts "(#584)"');
+  });
+});
