@@ -46,6 +46,12 @@ const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=/;
 // What follows `>&` when it is no file (#523): `>&2`, a close `>&-`, a move `>&3-`.
 const DESCRIPTOR = /^(?:\d+-?|-)$/;
 
+// A lone word before `(`: `name () { ...; }` defines a function (#593).
+const FUNC_NAME = /^[A-Za-z_][\w.:-]*$/;
+
+// The key a numbered descriptor is kept under (#593): `3`, `03` and a move `3-` are one descriptor.
+const fdKey = (word) => String(Number.parseInt(word, 10));
+
 // The characters that open an operator or an expansion one more character can
 // change: `<` to `<<` or `<<<`, `&` to `&&`, `$` to `$(` (#529).
 const OPERATOR_START = "<>&|;$";
@@ -540,28 +546,59 @@ export function shellSegments(command, read = {}, depth = 0) {
   let heredocs = [];
   let herestrings = [];
   let inputs = [];
+  let feeds = []; // what feeds this command's stdin besides a heredoc, a here-string or a file (#593)
+  const opens = []; // the descriptors the line opens for reading, other than stdin (#593)
+  const around = []; // what a group's own redirect feeds the commands inside it (#593)
+  const funcs = new Set(); // the functions the line defines, by name (#593)
   let cur = null;
   let spans = []; // the same, for the word being read
   // what the next completed word is: word | redirect | dup | heredoc | herestring | input | copy
   let next = "word";
   let strip = false; // `<<-` strips leading tabs before matching the delimiter
   let quoted = false; // any quote or backslash in the delimiter word keeps the body literal
+  let fd = null; // the descriptor in front of the `<` being read: null for stdin, else its key (#593)
+  let onto0 = false; // the `>` being read has a 0 in front of it: `0>&3` (#593)
+  let whole = null; // a process substitution that is the whole of the word being read, as typed (#593)
 
+  // #593 -- what one redirect read from: onto stdin it feeds the command, onto
+  // any other descriptor it is kept for the `<&N` or /dev/fd/N that reads it later
+  const feed = (source) => {
+    if (fd === null) feeds.push(source);
+    else opens.push({ fd, ...source });
+  };
   const pushWord = () => {
     if (cur === null) return;
     if (next === "redirect") redirects.push(boundNames(cur, spans));
     else if (next === "dup") {
       if (!DESCRIPTOR.test(cur)) redirects.push(boundNames(cur, spans));
+      // `0>&3` puts descriptor 3 on stdin as `0<&3` does: a copy has no direction (#593)
+      else if (onto0 && cur !== "-" && Number.parseInt(cur, 10) !== 0) feeds.push({ from: fdKey(cur) });
     } else if (next === "heredoc") {
       const doc = { delim: cur, body: "", quoted };
       heredocs.push(doc);
       pending.push({ doc, strip });
       quoted = false;
-    } else if (next === "herestring") herestrings.push(cur);
-    else if (next === "input") inputs.push(cur);
-    else if (next === "copy") {
-      // what follows `<&` (#583): a descriptor is dropped, any other word is a file bash reads
-      if (!DESCRIPTOR.test(cur)) inputs.push(cur);
+      if (fd !== null) opens.push({ fd, doc });
+    } else if (next === "herestring") {
+      herestrings.push(cur);
+      if (fd !== null) opens.push({ fd, text: cur });
+    } else if (next === "input") {
+      // `< <(cmd)` reads what cmd prints (#593); any other word is a file. Only a
+      // reader of `<` keeps either as an input, as before.
+      const sub = whole !== null && cur === whole && !spans.length;
+      if (read.redirects) inputs.push(cur);
+      if (sub) feed({ sub: cur.slice(2, -1) });
+      else if (fd !== null) opens.push({ fd, file: cur });
+    } else if (next === "copy") {
+      // what follows `<&` (#583): a descriptor is dropped, any other word is a file bash reads.
+      // #593 -- and the descriptor it copies is where the command reads from: a
+      // number, the name a `{name}<` gave one, or one only the shell can work out
+      if (!DESCRIPTOR.test(cur)) {
+        inputs.push(cur);
+        const named = /^\$\{?([A-Za-z_]\w*)\}?-?$/.exec(cur);
+        if (named) feed({ from: `$${named[1]}` });
+        else if (/[$`]/.test(cur)) feed({ lost: true });
+      } else if (cur !== "-" && (fd !== null || Number.parseInt(cur, 10) !== 0)) feed({ from: fdKey(cur) });
     } else if (next === "word") {
       words.push(cur);
       quotes.push(spans.length ? spans : null);
@@ -569,6 +606,9 @@ export function shellSegments(command, read = {}, depth = 0) {
     next = "word";
     cur = null;
     spans = [];
+    fd = null;
+    onto0 = false;
+    whole = null;
   };
   // `text` joins the word being read, its quoting noted
   const addQuoted = (text, kind) => {
@@ -578,18 +618,33 @@ export function shellSegments(command, read = {}, depth = 0) {
   };
   const endSeg = (op = null) => {
     pushWord();
+    const at = commandStart(words);
     if (words.length || redirects.length) {
-      const at = commandStart(words);
       segs.push({ words: words.slice(at), quotes: quotes.slice(at), reserved: words.slice(0, at), redirects, heredocs,
-        herestrings, inputs, op, ...(read.arith ? { arith: true } : {}) });
+        herestrings, inputs, op, ...(read.arith ? { arith: true } : {}), ...(feeds.length ? { feeds } : {}) });
       if (budget && !read.guess) budget.segments++;
     }
+    // #593 -- a redirect with no command of its own is a group's: `{ bash; } <<< '...'`,
+    // `(bash) < <(...)`, `done <<EOF`. It feeds whatever reads stdin inside the group, and
+    // the reader keeps no track of which commands those are, so it is kept for the line.
+    if (at >= words.length) {
+      for (const doc of heredocs) around.push({ doc });
+      for (const text of herestrings) around.push({ text });
+      around.push(...feeds);
+    }
+    // a coprocess reads a pipe the line writes to later, by a name only the shell holds (#593)
+    if (words.slice(0, at).includes("coproc")) around.push({ lost: true });
+    // and a function's body reads what a call to it is fed: its name, for the calls (#593)
+    const fn = at > 0 ? words.lastIndexOf("function", at - 1) : -1;
+    if (fn >= 0 && words[fn + 1]) funcs.add(words[fn + 1]);
+    else if (op === "(" && words.length - at === 1 && FUNC_NAME.test(words[at])) funcs.add(words[at]);
     words = [];
     quotes = [];
     redirects = [];
     heredocs = [];
     herestrings = [];
     inputs = [];
+    feeds = [];
   };
   const blank = read.anyWhitespace ? (c) => /\s/.test(c) : (c) => c === " " || c === "\t";
   const breaks = read.subshells ? ";&|()" : ";&|";
@@ -774,6 +829,7 @@ export function shellSegments(command, read = {}, depth = 0) {
     if ((c === "$" || c === "<" || c === ">") && n === "(") {
       const end = parenEnd(i + 2, false, c === "$");
       if (end >= command.length) noteOpen("a substitution");
+      if (c === "<" && cur === null) whole = command.slice(i, end + 1);
       const body = command.slice(i + 2, end);
       const arith = c === "$" && command[i + 2] === "(";
       substitute(end, arith ? body.replace(/^\((.*)\)$/s, "$1") : body, arith);
@@ -839,9 +895,21 @@ export function shellSegments(command, read = {}, depth = 0) {
 
     if (blank(c)) { pushWord(); i++; continue; }
 
+    // #593 -- `0>&3` copies descriptor 3 onto stdin, whichever way the arrow points,
+    // so a reader of heredocs alone reads that one copy as it reads `0<&3`
+    if (!read.redirects && read.heredocs && c === ">" && n === "&" && cur !== null && !spans.length && /^0+$/.test(cur)
+      && /^\d/.test(command[i + 2] ?? "")) {
+      cur = null;
+      next = "copy";
+      i += 2;
+      continue;
+    }
+
     if (read.redirects && (c === ">" || (c === "&" && n === ">"))) {
       // a bare number right before `>` is the descriptor, not a word
+      const zero = c === ">" && cur !== null && /^0+$/.test(cur);
       if (cur !== null && /^\d+$/.test(cur)) { cur = null; spans = []; } else pushWord();
+      onto0 = zero;
       let j = i + (c === "&" ? 2 : 1);
       if (command[j] === ">") j++;
       if (command[j] === "|" || command[j] === "!") j++; // >|, and zsh's >! and >>!
@@ -858,12 +926,25 @@ export function shellSegments(command, read = {}, depth = 0) {
     // `<` is read when redirects are; `<<` when heredocs alone are (#322), and
     // `<<<` with it, since a here-string is a shell's script as much as a heredoc (#530);
     // `<&` with either, since a descriptor copied onto another is no word and no file (#583)
-    if (c === "<" && (read.redirects || (read.heredocs && ((n === "<" && command[i - 1] !== "<") || n === "&")))) {
+    // #593 -- and `<` in front of a process substitution with them: what it prints is a script too
+    if (c === "<" && (read.redirects
+      || (read.heredocs && ((n === "<" && command[i - 1] !== "<") || n === "&" || /^[ \t]*<\(/.test(command.slice(i + 1, i + 64)))))) {
       // a bare number right before `<` is the descriptor, not a word (#583), as before `>`:
       // `bash 0<<< x` is fed x on stdin, and runs no script named 0. A quoted or
       // escaped number is a word to bash (`bash '0'<<< x`), and stays one.
-      if (cur !== null && !spans.length && /^\d+$/.test(cur)) cur = null;
-      else pushWord();
+      // #593 -- which descriptor is kept: 0 is stdin, any other is one the line opens.
+      // A `{name}` there names the descriptor a bash from 4.1 opens; to an older
+      // bash it is a word, so it stays one as well.
+      let key = null;
+      if (cur !== null && !spans.length && /^\d+$/.test(cur)) {
+        key = Number.parseInt(cur, 10) === 0 ? null : fdKey(cur);
+        cur = null;
+      } else {
+        const named = cur !== null && !spans.length ? /^\{([A-Za-z_]\w*)\}$/.exec(cur) : null;
+        pushWord();
+        if (named) key = `$${named[1]}`;
+      }
+      fd = key;
       if (n === "&") { next = "copy"; i += 2; continue; } // `<&0`, `<&-`, `<&3-`: the word says which
       if (command.startsWith("<<<", i)) { next = "herestring"; i += 3; continue; }
       if (n === "<") {
@@ -928,6 +1009,17 @@ export function shellSegments(command, read = {}, depth = 0) {
     }
     for (const seg of shellSegments(body, ariths.has(k) ? { ...plain, arith: true } : plain, depth + 1)) segs.push(seg);
   }
+  // #593 -- what the line opened and what its groups are fed reach every command
+  // on it, the bodies of its substitutions too: a `<&3` reads what `exec 3<<<`
+  // opened two commands earlier, and a shell inside `{ ...; } <<< x` reads x
+  for (const seg of funcs.size ? segs : []) {
+    if (!funcs.has(seg.words[0])) continue;
+    for (const doc of seg.heredocs) around.push({ doc });
+    for (const text of seg.herestrings ?? []) around.push({ text });
+    around.push(...(seg.feeds ?? []));
+  }
+  if (opens.length) for (const seg of segs) seg.fds = [...(seg.fds ?? []), ...opens];
+  if (around.length) for (const seg of segs) seg.around = [...(seg.around ?? []), ...around];
   return segs;
 }
 
@@ -2135,6 +2227,12 @@ export function evalCommandString(args) {
 // The paths a shell or `source` opens to read its own stdin (#530).
 const STDIN_PATHS = new Set(["/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"]);
 
+// The paths that name a descriptor by its number (#593): `bash /dev/fd/3`.
+const FD_PATH = /^\/(?:dev|proc\/self)\/fd\/(\d+)$/;
+
+// How many descriptors copied from each other the reader follows before it calls the feed lost (#593).
+const FD_HOPS = 8;
+
 /**
  * The script word of a shell given these args: null when it reads stdin (no
  * -c string and no script path, or an explicit -s), undefined for a -c string.
@@ -2178,6 +2276,9 @@ export function scriptSource(cmd, args) {
     : SHELLS.has(name) ? scriptArg(args) : undefined;
   if (a === null || STDIN_PATHS.has(a)) return "stdin";
   if (typeof a === "string" && a.startsWith("<(") && a.endsWith(")")) return { body: a.slice(2, -1) };
+  // #593 -- a path that names another descriptor reads what the line opened on it
+  const numbered = typeof a === "string" ? FD_PATH.exec(a) : null;
+  if (numbered) return Number.parseInt(numbered[1], 10) === 0 ? "stdin" : { fd: fdKey(numbered[1]) };
   return null;
 }
 
@@ -2262,10 +2363,87 @@ export function printedText(words, seg, wild = new Set()) {
  * it to hold -- the lines printedText gave for the command before it, [] when
  * nothing feeds it, or null when a pipe feeds it text the guard can't read (any
  * other command, a group, a pipe further up the line or around a nested one).
+ *
+ * #593 -- and every other way the line feeds it, read or refused: a process
+ * substitution (`bash < <(echo ...)`), whose text `text(body)` spells or can't
+ * (null); a descriptor copied onto stdin (`<&3`, `0>&3`), which is what the line
+ * opened on it, wherever on the line (`exec 3<<< '...'`, `3<<EOF`, `3< <(...)`,
+ * `{fd}<<<` read back as `<&$fd`, a copy of a copy); and the redirect of a group
+ * around it (`{ bash; } <<< '...'`). Null, a feed the guard can't read, for a
+ * descriptor the line never opened or one only the shell can work out, and for a
+ * coprocess, whose stdin is a pipe. A file a descriptor was opened on is not the
+ * line's text: it adds nothing, as `bash < file` adds nothing. Its own redirect
+ * takes a command's stdin from a group's and from a pipe; which of a group's
+ * redirect and a pipe inside it wins depends on where the pipe stands, so both
+ * are read. Asserted against real bash by shell-words.test.ts "(#593)".
  */
-export function stdinLines(seg, fed = []) {
+export function stdinLines(seg, fed = [], text = null) {
   const own = [...seg.heredocs.map((h) => h.body), ...(seg.herestrings ?? [])];
-  return own.length ? own : fed;
+  const more = feedLines(seg.feeds ?? [], seg.fds, text);
+  if (more === null) return null;
+  own.push(...more);
+  if (own.length || !seg.around?.length) return own.length ? own : fed;
+  const outer = feedLines(seg.around, seg.fds, text);
+  return outer === null || fed === null ? null : [...outer, ...fed];
+}
+
+/**
+ * The lines a list of feeds holds (#593), or null when one can't be read. A feed
+ * is { text }, { doc } (a heredoc), { sub } (a process substitution's body),
+ * { file }, { from } (the key of a descriptor it copies) or { lost }; `fds` are
+ * the descriptors the line opened, each a feed with the `fd` it is open on.
+ */
+function feedLines(feeds, fds, text, hops = 0) {
+  const lines = [];
+  for (const f of feeds) {
+    if (f.lost) return null;
+    if (f.text !== undefined) lines.push(f.text);
+    else if (f.doc) lines.push(f.doc.body);
+    else if (f.sub !== undefined) {
+      const printed = text ? text(f.sub) : null;
+      if (printed === null) return null;
+      lines.push(...printed);
+    } else if (f.from !== undefined) {
+      const opened = (fds ?? []).filter((o) => o.fd === f.from);
+      const held = opened.length && hops < FD_HOPS ? feedLines(opened, fds, text, hops + 1) : null;
+      if (held === null) return null;
+      lines.push(...held);
+    }
+  }
+  return lines;
+}
+
+/**
+ * The lines a shell, `source` or `.` runs from where scriptSource says it reads
+ * them (#530, #593), for a guard to judge each as a line: stdinLines for "stdin",
+ * a process substitution's printed text for { body }, what the line opened on a
+ * descriptor for { fd } (`bash /dev/fd/3 3<<< '...'`), and none for a -c string
+ * or a script file. Null when the guard can't read them: the line is refused.
+ */
+export function scriptLines(from, seg, fed = [], text = null) {
+  if (from === "stdin") return stdinLines(seg, fed, text);
+  if (!from) return [];
+  if (from.body !== undefined) return text ? text(from.body) : null;
+  return feedLines([{ from: from.fd }], seg.fds, text);
+}
+
+/**
+ * True when the line gives this command something to read on stdin (#530, #593):
+ * a heredoc, a here-string, a process substitution or a copied descriptor of its
+ * own, or the redirect of a group on the line. A shell this command starts
+ * reads the same, so a guard hands the answer down to the line it nests.
+ */
+export function fedStdin(seg) {
+  return Boolean(seg.heredocs.length || seg.herestrings?.length || seg.feeds?.length || seg.around?.length);
+}
+
+/**
+ * True when a command re-points the stdin of the shell running the line (#593):
+ * an `exec` with no command to run and a feed of its own, so `exec <<< '...';
+ * bash` hands the text to the bash after it. `words` and `wrappers` are unwrap's.
+ */
+export function movesStdin(seg, words, wrappers) {
+  return !words.length && wrappers.at(-1)?.name === "exec" && Boolean(seg.heredocs.length || seg.herestrings?.length || seg.feeds?.length);
 }
 
 // The fields a tool's input names a shell command in (#310), the ones that

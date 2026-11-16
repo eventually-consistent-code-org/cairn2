@@ -202,6 +202,24 @@
  *   runguard-guards.test.ts (#583), and against real bash by
  *   shell-words.test.ts (#583).
  *
+ *   And every other way the line feeds a shell its script (#593), each read
+ *   when its text is on the line and refused when it is not. Read: a process
+ *   substitution on stdin (`bash < <(echo ...)`, `0< <(...)`), by the same
+ *   printers a pipe is read by; a descriptor copied onto stdin (`<&3`,
+ *   `0<&3`, `<&3-`, `0>&3`) or named as the script (`bash /dev/fd/3`), which
+ *   is whatever the line opened on it, in that command or an earlier one --
+ *   a here-string, a heredoc, a process substitution, another descriptor
+ *   (`exec 3<<< '...'`, `exec 4<&3`), or a `{name}<<<` read back as
+ *   `<&$name`; and the redirect of a group or a function call around the
+ *   shell (`{ bash; } <<< '...'`, `(bash) < <(...)`, `f() { bash; }; f <<<
+ *   '...'`). Refused unread: a descriptor the line never opened or one only
+ *   the shell can work out (`bash <&9`, `<&$X`), a process substitution no
+ *   word spells, a coprocess, a line that re-points its own stdin (`exec <<<
+ *   '...'; bash`, since which later command reads it is the run's to say),
+ *   and any of these read by a shell a nested line starts (`bash -c 'bash
+ *   <&3'`). Asserted by runguard-guards.test.ts "(#593)", and against real
+ *   bash by shell-words.test.ts "(#593)", the last with seeded lines.
+ *
  *   The push action by another route (#483): moves-shared-ref is reachable
  *   with no git on the line -- `gh pr merge`; a `gh api` write (-X PUT,
  *   PATCH, POST or DELETE, or -f / -F fields or --input with no method)
@@ -393,12 +411,16 @@
  *   seen"): a script a shell or `source` reads from a file (`bash x.sh`,
  *   `source x.sh`), whose text is the file's, not the line's.
  *   Not seen, dated 2026-11-14, open and not by decision (found fixing #583,
- *   pinned by runguard-guards.test.ts (#583) "Not seen"): a shell whose stdin
- *   is another descriptor or a process substitution (`exec 3<<< '...'; bash
- *   <&3`, `bash < <(echo ...)`); and a shell fed on stdin with any other
- *   redirect beside it (`bash <<< '...' 2>/dev/null`, `echo ... | bash
- *   2>/dev/null`), since this guard reads no `>` redirect and the redirect
- *   word passes for the script's path.
+ *   pinned by runguard-guards.test.ts (#583) "Not seen"): a shell fed on
+ *   stdin with any other redirect beside it (`bash <<< '...' 2>/dev/null`,
+ *   `echo ... | bash 2>/dev/null`), since this guard reads no `>` redirect
+ *   and the redirect word passes for the script's path.
+ *   Not seen, dated 2026-11-16 (#593, pinned by runguard-guards.test.ts
+ *   "(#593)" "Not seen"): a named pipe the line makes and feeds (`mkfifo p;
+ *   echo ... > p & bash < p`), which is a file written and then read, the
+ *   `bash x.sh` line above, and closes with it (#531). A descriptor opened on
+ *   a plain file (`exec 3< x.sh; bash <&3`) is refused here, since this guard
+ *   reads no `<` in front of a file and so never sees it opened.
  *
  *   Which tools (#310): the Bash tool's command, and the same line from any
  *   other tool -- an MCP server's shell tool -- found by its input's fields:
@@ -434,6 +456,8 @@ import {
   holdsBraceList, leftOpen, lineVars, overBudget, pagerCommands, printedText, readBudget, runnerCommands, scriptSource, seedVars,
   shellCommandString, shellSegments, spellWords, stdinLines, tooDeep, toolCommandLines, unreadWhy, unwrap,
 } from "./shell-words.mjs";
+// #593 -- what a shell reads as its script, by every way the line feeds it
+import { fedStdin, movesStdin, scriptLines } from "./shell-words.mjs";
 import {
   DISCARDS_WORK, EFFECT_TABLE, MOVES_SHARED_REF, PUSH_READ, TOUCHES_OWNER_CHECKOUT, classify, effectLine,
   envConfig, ghAliasSet, longNames, parseInvocation, pushArgs, pushWild, readArgs, resolveAlias, rootSpelling,
@@ -470,7 +494,8 @@ const BREAKER = await import("./breaker.mjs").catch(() => null);
  * own, so a README written through `cat <<'EOF'` can mention a hard
  * reset. Redirects are not modelled: `>` and `< file` are word text. A `<&`
  * copy is read, and a bare number before `<<`, `<<<` or `<&` is its descriptor,
- * never a word (#583).
+ * never a word (#583). So is a `<` in front of a process substitution, and a
+ * `0>&N` copy onto stdin (#593).
  */
 const READ = {
   subshells: true, comments: true, substitutions: true, heredocs: true,
@@ -666,8 +691,11 @@ function readLine(line) {
           wild: new Set([...inherit.wild, ...wild]),
           // #530 -- what this command reads on stdin is a pipe or text, so a shell it
           // runs that reads stdin is fed what this line can't show it (`... | sh -c sh`)
-          fed: Boolean(inherit.fed || piped || pipedBefore || seg.heredocs.length || seg.herestrings.length),
+          fed: Boolean(inherit.fed || out.moved || piped || pipedBefore || fedStdin(seg)),
         };
+        // #593 -- an `exec` with a feed and no command re-points the line's own stdin:
+        // a shell reading stdin anywhere after it reads that, and is refused unread
+        if (movesStdin(seg, words, wrappers)) out.moved = true;
         // #521 -- one depth with every guard, and a line past it is refused unread:
         // before this, a shell string past the depth was never read, and passed
         const nested = pagerCommands(assigns, words);
@@ -683,9 +711,11 @@ function readLine(line) {
           // here-string, or the literal text the command before it prints (`cat <<EOF
           // | sh`, `echo ... | sh`); a process substitution's literal text is its script
           // too. Anything else a pipe feeds it is text the guard can't read, refused.
+          // #593 -- and so is what it reads through a process substitution on stdin, a
+          // descriptor the line opened, or a group's redirect (scriptLines)
           const docs = script ? []
-            : from === "stdin" ? stdinLines(seg, piped ? fedBy(piped, vars, inherit) : pipedBefore || inherit.fed ? null : [])
-            : from ? substitutionText(from.body, vars, inherit) : [];
+            : scriptLines(from, seg, piped ? fedBy(piped, vars, inherit) : pipedBefore || inherit.fed || out.moved ? null : [],
+              (body) => substitutionText(body, vars, inherit));
           if (docs === null) { out.deep = true; out.why = FEED_UNREAD; return; }
           if ((script || docs.length) && depth >= MAX_NEST) { out.deep = true; return; }
           if (script) walk(script, depth + 1, env);
