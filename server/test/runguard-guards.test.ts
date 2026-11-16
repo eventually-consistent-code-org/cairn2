@@ -4953,11 +4953,16 @@ describe("run guard: a shell fed on a numbered stdin is read like the bare form 
     }
   });
 
-  it("Not seen: stdin from another descriptor or a process substitution, and a redirect word beside the feed, pass; the header says so", () => {
+  it("Not seen: stdin from another descriptor passes; the header says so, and that the other two shapes are read now (#591)", () => {
     const { proj, home } = lateClose();
-    for (const c of [`exec 3<<< '${RESET}'; bash <&3`, `bash < <(echo ${RESET})`, `bash <<< '${RESET}' 2>/dev/null`, `echo ${RESET} | bash 2>/dev/null`]) {
+    for (const c of [`exec 3<<< '${RESET}'; bash <&3`]) {
       const r = guard(proj, home, c);
       expect(r.status, `${c}\n${r.stderr}`).toBe(0);
+    }
+    // read since #591: a process substitution on stdin, and a redirect beside the feed
+    for (const c of [`bash < <(echo ${RESET})`, `bash <<< '${RESET}' 2>/dev/null`, `echo ${RESET} | bash 2>/dev/null`]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${c}\n${r.stderr}`).toBe(2);
     }
     const header = readFileSync(RUNGUARD, "utf8").replace(/\n\s*\*/g, " ").replace(/\s+/g, " ");
     expect(header).toContain("A descriptor number in front of the feed is no word of the shell (#583)");
