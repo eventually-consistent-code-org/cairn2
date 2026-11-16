@@ -5313,3 +5313,177 @@ describe("seeded ordinary lines: a destructive git command bash ran is one the r
     expect(overRefused.map((line) => JSON.stringify(line))).toEqual([]);
   }, 60_000);
 });
+
+/**
+ * #592: git runs the value of some options, verbs and config keys as a command
+ * line (#586's tables in git-effects.mjs), and only the harness guard read them:
+ * `git rebase --exec 'git reset --hard' HEAD~1` passed the run guard. Each carried
+ * line is judged as a full line now, by the tables the harness guard reads;
+ * runguard-effects.test.ts "(#592)" walks every row of them, and this holds the
+ * verdicts a line can reach through one.
+ */
+describe("run guard: a command git is handed to run is read and judged (#592)", () => {
+  const RESET = "git reset --hard";
+  /** A word single-quoted for the shell, a quote inside it closed, escaped and reopened. */
+  const sq = (s: string) => `'${s.replace(/'/g, "'\\''")}'`;
+  /** `inner`, carried `levels` deep: each level a rebase handing the last to --exec. */
+  const nested = (inner: string, levels: number): string =>
+    levels === 0 ? inner : `git rebase --exec ${sq(nested(inner, levels - 1))} HEAD~1`;
+
+  it("the issue's lines: a hard reset and a forced push inside rebase --exec are refused by name", () => {
+    const { proj, home, sub } = lateClose();
+    for (const [c, names] of [
+      [`git rebase --exec '${RESET}' HEAD~1`, RESET], ["git rebase --exec 'git push -f origin main' HEAD~1", "git push"],
+    ] as Array<[string, string]>) {
+      for (const cwd of [proj, sub]) {
+        const r = guard(proj, home, c, {}, cwd);
+        expect(r.status, `${c} from ${cwd === sub ? "sub" : "root"}\n${r.stderr}`).toBe(2);
+        expect(r.stderr, c).toContain(names);
+        expect(r.stderr, c).toContain("discards-work");
+      }
+    }
+  });
+
+  it("the spellings git takes the option in, and the ways a line reaches the command", () => {
+    const { proj, home } = lateClose();
+    for (const c of [
+      `git rebase -x '${RESET}' HEAD~1`, `git rebase -ix '${RESET}' HEAD~1`, `git rebase --exec='${RESET}' HEAD~1`, `git rebase --ex '${RESET}' HEAD~1`,
+      `git rebase -i --exec '${RESET}' --exec 'npm test' HEAD~1`, `git rebase --exec 'npm test' --exec '${RESET}' HEAD~1`,
+      `sudo git rebase -x '${RESET}' HEAD~1`, `git -C pkg rebase --exec '${RESET}' HEAD~1`, `bash -c "git rebase --exec '${RESET}' HEAD~1"`,
+      `echo "git rebase --exec '${RESET}' HEAD~1" | bash`, `git rebase --exec 'npm test && ${RESET}' HEAD~1`, `git rebase --exec 'cd pkg; ${RESET}' HEAD~1`,
+      `git bisect run ${RESET}`, `git submodule foreach '${RESET}'`, `git difftool --extcmd '${RESET}' HEAD~1`, `git -c core.editor='${RESET}' commit`,
+      `git -c sequence.editor='${RESET}' rebase -i HEAD~2`, `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.editor GIT_CONFIG_VALUE_0='${RESET}' git commit`,
+      `E='${RESET}' git --config-env=core.editor=E commit`, `git fetch 'ext::${RESET}'`,
+    ]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${c}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, c).toContain(RESET);
+    }
+  }, 60_000);
+
+  it("a carried line is a full line: the other rules reach inside it", () => {
+    const { proj, home } = lateClose();
+    for (const [c, says] of [
+      // the ship gate: no stamp here, and the push lands on the default branch
+      ["git rebase --exec 'git push origin main' HEAD~1", "push"],
+      // the push action by another route (#483)
+      ["git rebase --exec 'gh pr merge 1 --merge' HEAD~1", "gh pr merge"],
+      // a shell alias on the carried line (#430), and an inline alias that is itself a carrier
+      ["git rebase --exec 'git -c alias.x=!echo x' HEAD~1", "alias"],
+      [`git -c alias.r="rebase --exec '${RESET}'" r HEAD~1`, RESET],
+      // a carried line the guard can't read to its end is refused unread (#581)
+      [`git rebase --exec "echo 'open; ${RESET}" HEAD~1`, "can't be judged"],
+    ] as Array<[string, string]>) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${c}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, c).toContain(says);
+    }
+  });
+
+  it("a carried line carrying another: read at every level, and refused unread past the reader's depth", () => {
+    const { proj, home } = lateClose();
+    // the plan's line: two levels, the force push innermost
+    const two = `git rebase --exec "git rebase --exec 'git push -f' HEAD~1" HEAD~2`;
+    const r2 = guard(proj, home, two);
+    expect(r2.status, `${two}\n${r2.stderr}`).toBe(2);
+    expect(r2.stderr).toContain("git push");
+    for (const levels of [1, 2, 3, 6]) {
+      const hit = guard(proj, home, nested(RESET, levels));
+      expect(hit.status, `${levels} levels\n${hit.stderr}`).toBe(2);
+      expect(hit.stderr, `${levels} levels`).toContain(RESET);
+      // the twin: the same nest around a read passes
+      expect(guard(proj, home, nested("git status", levels)).status, `${levels} levels of a read`).toBe(0);
+    }
+    // past the depth nothing inside is read, so the line is refused whatever it holds (#521)
+    for (const inner of [RESET, "git status"]) {
+      const deep = guard(proj, home, nested(inner, 10));
+      expect(deep.status, `10 levels of ${inner}\n${deep.stderr}`).toBe(2);
+      expect(deep.stderr, inner).toContain("can't be judged");
+    }
+  }, 60_000);
+
+  it("a carried line past the call's read budget is refused unread, inside the hook's time (#522)", () => {
+    const { proj, home } = lateClose();
+    // the line alone is under the budget; the read of what it carries takes the call past it
+    const long = `git rebase --exec '${"echo a; ".repeat(75_000)}' HEAD~1`;
+    expect(long.length).toBeLessThan(1_000_000);
+    const started = Date.now();
+    const r = guard(proj, home, long);
+    expect(r.status, r.stderr).toBe(2);
+    expect(r.stderr).toContain("can't be judged");
+    expect(Date.now() - started).toBeLessThan(5000);
+  });
+
+  // The hostile user the issue did not name: the carried line hidden one more way.
+  it("hostile: a redirect glued inside the carried line, a variable holding it, a shell or an eval around it", () => {
+    const { proj, home } = lateClose();
+    for (const c of [
+      `git rebase --exec '${RESET}>/dev/null' HEAD~1`, `git rebase --exec '${RESET} 2>&1 | tee log' HEAD~1`,
+      `C='${RESET}'; git rebase --exec "$C" HEAD~1`, `X=--exec; git rebase $X '${RESET}' HEAD~1`,
+      `git rebase --exec "bash -c '${RESET}'" HEAD~1`, `git rebase --exec "eval '${RESET}'" HEAD~1`,
+      `git rebase --exec "bash <<< '${RESET}' 2>/dev/null" HEAD~1`, `git rebase --exec 'echo ${RESET} | sh' HEAD~1`,
+      `git rebase --exec>/dev/null '${RESET}' HEAD~1`, `git rebase 2>&1 -x '${RESET}' HEAD~1`,
+      `git bisect run sh -c '${RESET}'`, `git submodule foreach --recursive "${RESET} || true"`,
+      `git -c core.pager='${RESET} #' log`, `git -c CORE.EDITOR='${RESET}' commit`, `git -c core.editor='!${RESET}' commit`,
+    ]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${c}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, c).toContain(RESET);
+    }
+  }, 60_000);
+
+  it("hostile: an alias saved in the repository's config that carries the line is read when git is asked for it", () => {
+    const { proj, home } = lateClose();
+    git(proj, "config", "alias.tidy", `rebase --exec '${RESET}'`);
+    git(proj, "config", "alias.check", "rebase --exec 'npm test'");
+    const hit = guard(proj, home, "git tidy HEAD~1");
+    expect(hit.status, hit.stderr).toBe(2);
+    expect(hit.stderr).toContain(RESET);
+    expect(guard(proj, home, "git check HEAD~1").status).toBe(0);
+  });
+
+  it("controls: the commands refused before, bare and in a shell, still are", () => {
+    const { proj, home } = lateClose();
+    for (const c of [RESET, `bash -c '${RESET}'`, "git push -f origin main", `GIT_EDITOR='${RESET}' git commit`]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${c}\n${r.stderr}`).toBe(2);
+    }
+  });
+
+  it("twins: a carried test run or read passes, and so does the option's text where git runs nothing", () => {
+    const { proj, home, sub } = lateClose();
+    for (const c of [
+      "git rebase --exec 'npm test' HEAD~1", "git rebase -x 'npm test' main", "git rebase -i --exec 'npx vitest run' HEAD~3",
+      "git rebase --exec 'npm test >/dev/null 2>&1' HEAD~1", "git rebase --exec 'git status' HEAD~1", "git rebase --exec 'git reset --soft HEAD~1' HEAD~2",
+      "git bisect run npm test", "git bisect run sh -c 'npm test >/dev/null 2>&1'", "git submodule foreach git status",
+      "git submodule foreach 'git log -1 >/dev/null'", "git difftool --extcmd 'diff -u' HEAD~1", "git -c core.editor=true commit -m msg",
+      "git -c core.pager=cat log -1", "git -c core.editor=vim commit", "git -c credential.helper=store fetch",
+      // the same words where git runs nothing: a message, a pattern, another subcommand's option of the same name
+      `git commit -m "--exec '${RESET}'"`, `git log --grep="--exec=${RESET}" -1`, `git grep -e '${RESET}'`, `git log -x '${RESET}' -1`,
+      `git commit -m 'core.editor=${RESET}'`, `git config --get core.editor`, `echo git rebase --exec '${RESET}' HEAD~1`,
+      // a key that names no program is left to git whatever it holds (#467)
+      `git -c user.name='${RESET}' commit -m msg`,
+    ]) {
+      for (const cwd of [proj, sub]) {
+        const r = guard(proj, home, c, {}, cwd);
+        expect(r.status, `${c}\n${r.stderr}`).toBe(0);
+      }
+    }
+  }, 120_000);
+
+  it("the header says what is read, by which tables, and names what is still not seen", () => {
+    const header = readFileSync(RUNGUARD, "utf8").replace(/\n\s*\*/g, " ").replace(/\s+/g, " ");
+    expect(header).toContain("A command git is handed to run is a line of its own (#592)");
+    expect(header).toContain('runguard-effects.test.ts "(#592)"');
+    expect(header).toContain("Not seen, dated 2026-11-16 (#592");
+  });
+
+  it("Not seen: a program-naming key saved in the repository's config is not on the line, and passes; the header says so", () => {
+    const { proj, home } = lateClose();
+    git(proj, "config", "core.editor", RESET);
+    expect(guard(proj, home, "git commit").status).toBe(0);
+    expect(guard(proj, home, `git rebase --exec "$(cat cmd.txt)" HEAD~1`).status).toBe(0);
+    const header = readFileSync(RUNGUARD, "utf8").replace(/\n\s*\*/g, " ").replace(/\s+/g, " ");
+    expect(header).toContain("a program-naming key saved in the repository's or the user's config");
+  });
+});
