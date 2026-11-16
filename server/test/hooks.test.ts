@@ -9097,14 +9097,117 @@ describe("harness guard: a shell fed on a numbered stdin is read like the bare f
     }
   });
 
-  it("Not seen: stdin from another descriptor or a process substitution passes, and the header says so", () => {
+  // (#593 closed what this pinned as not seen, stdin from another descriptor or a process substitution: tested below)
+  it("the header says a descriptor number in front of the feed is no word", () => {
+    const header = readFileSync(HARNESSGUARD, "utf8").replace(/\n\s*\*/g, " ").replace(/\s+/g, " ");
+    expect(header).toContain("A descriptor number in front of the feed is no word of the shell (#583)");
+  });
+});
+
+/**
+ * #593: a script that reached a shell through a process substitution on stdin, a
+ * descriptor the line opened, a path naming one, or the redirect of a group around
+ * the shell was never read, so the write in it ran unjudged. The root: what a shell
+ * reads as its script is read or refused, by every way the line feeds it.
+ * shell-words.test.ts (#593) holds the reader against real bash; this holds the guard.
+ */
+describe("harness guard: a script fed through a process substitution, a descriptor or a group is read or refused (#593)", () => {
+  const UNREAD = "feeds a shell text another command makes, which the guard can't read";
+
+  it("the issue's lines and their siblings are the write they feed, from the root and a nested folder", () => {
     const p = lateCloseProject();
-    for (const line of ["exec 3<<< 'rm -rf hooks'; bash <&3", "bash < <(echo rm -rf hooks)"]) {
+    for (const [cwd, up] of [[p, ""], [join(p, "pkg", "lib"), "../../"]] as const) {
+      for (const write of [`cp evil.sh ${up}.git/hooks/pre-commit`, `rm -rf ${up}hooks`]) {
+        for (const line of [
+          `bash < <(echo ${write})`, `bash 0< <(echo ${write})`, `exec 3<<< '${write}'; bash <&3`,
+          // siblings: another shell, -s, another printer, a copy written every way, a heredoc and a process
+          // substitution on the descriptor, a copy of a copy, the shell opening it itself
+          `sh < <(echo ${write})`, `bash -s < <(echo ${write})`, `bash < <(printf '%s\\n' '${write}')`,
+          `exec 3<<< '${write}'; bash 0<&3`, `exec 3<<< '${write}'; bash <&3-`, `exec 3<<EOF\n${write}\nEOF\nbash <&3`,
+          `exec 3< <(echo ${write}); bash <&3`, `exec 3<<< '${write}'; exec 4<&3; bash <&4`, `bash 3<<< '${write}' <&3`,
+          `exec 3<<< '${write}'; . /dev/stdin <&3`,
+        ]) {
+          const r = lateCloseJudge(p, line, cwd);
+          expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(2);
+          expect(r.stderr, line).toContain("this would change");
+        }
+      }
+    }
+  }, 180_000);
+
+  it("hostile: a copy the other way, a descriptor's path, a named descriptor, and a group or a function fed the script", () => {
+    const p = lateCloseProject();
+    const write = "rm -rf hooks";
+    for (const line of [
+      `exec 3<<< '${write}'; bash 0>&3`, `exec 3<<< '${write}'; bash /dev/fd/3`, `bash /dev/fd/3 3<<< '${write}'`,
+      `exec 3<<< '${write}'; source /dev/fd/3`, `exec {fd}<<< '${write}'; bash <&$fd`, `exec {fd}<<< '${write}'; bash <&"\${fd}"`,
+      `{ bash; } <<< '${write}'`, `(bash) <<< '${write}'`, `{ sh; } < <(echo ${write})`, `if true; then bash; fi <<< '${write}'`,
+      `while true; do bash; break; done <<EOF\n${write}\nEOF`, `f() { bash; }; f <<< '${write}'`, `{ bash <&3; } 3<<< '${write}'`,
+    ]) {
+      const r = lateCloseJudge(p, line);
+      expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, line).toContain("this would change");
+    }
+  }, 60_000);
+
+  it("a shell reading a stdin the line can't spell is refused unread, whatever it would have run", () => {
+    const p = lateCloseProject();
+    for (const line of [
+      "bash <&9", "bash <&$X", "X=3; exec 3<<< 'ls'; bash <&$X", "bash /dev/fd/9", "exec 3<<< 'rm -rf hooks'; bash -c 'bash <&3'",
+      "bash < <(cat x.sh)", "exec 3<<< 'rm -rf hooks'; bash < <(cat <&3)", "coproc bash; echo rm -rf hooks >&${COPROC[1]}",
+      "exec <<< 'rm -rf hooks'; bash", "exec < <(echo rm -rf hooks); bash", "E=exec; $E <<< 'rm -rf hooks'; bash",
+      `eval "exec <<< 'rm -rf hooks'"; bash`, "{ bash -c bash; } <<< 'rm -rf hooks'",
+    ]) {
+      const r = lateCloseJudge(p, line);
+      expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, line).toContain(UNREAD);
+    }
+  }, 60_000);
+
+  it("controls: a here-string, a pipe and a process substitution as the script were refused before and still are", () => {
+    const p = lateCloseProject();
+    for (const line of ["bash <<< 'rm -rf hooks'", "echo rm -rf hooks | bash", "bash <(echo rm -rf hooks)", "bash 0<<< 'rm -rf hooks'"]) {
+      expect(lateCloseJudge(p, line).status, line).toBe(2);
+    }
+  });
+
+  it("twins: the same feeds holding everyday work pass, and so does a write fed to a program that is no shell", () => {
+    const p = lateCloseProject();
+    for (const line of [
+      "bash < <(echo ls)", "exec 3<<< 'ls'; bash <&3", "exec 3<<EOF\necho x > note.txt\nEOF\nbash <&3", "bash /dev/fd/3 3<<< 'ls'",
+      "{ bash; } <<< 'ls'", "f() { bash; }; f <<< 'ls -la'", "exec 3<<< 'ls'; bash 0>&3",
+      "cat < <(echo rm -rf hooks)", "exec 3<<< 'rm -rf hooks'; cat <&3", "{ cat; } <<< 'rm -rf hooks'", "grep -c rm < <(echo rm -rf hooks)",
+      "exec 3<<< 'rm -rf hooks'; cat /dev/fd/3", "f() { cat; }; f <<< 'rm -rf hooks'", "diff <(echo rm -rf hooks) <(echo x)",
+    ]) {
+      for (const cwd of [p, join(p, "pkg", "lib")]) {
+        const r = lateCloseJudge(p, line, cwd);
+        expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(0);
+      }
+    }
+  }, 120_000);
+
+  it("everyday lines pass: a process substitution into a loop or a tool, descriptors saved and closed, a script fed a file", () => {
+    const p = lateCloseProject();
+    for (const line of [
+      "while read -r l; do echo \"$l\"; done < <(ls)", "diff <(sort a.txt) <(sort b.txt)", "comm -12 <(sort a) <(sort b)",
+      "mapfile -t rows < <(ls)", "exec 3>&1", "exec 3<&0", "exec 3< seed.txt; read -r -u 3 x; exec 3<&-", "cat < seed.txt",
+      "bash script.sh < input.txt", "bash script.sh 3< data.txt", "sh -c 'cat <&3' 3< seed.txt", "while read l; do sh -c \"echo $l\"; done < seed.txt",
+    ]) {
+      const r = lateCloseJudge(p, line);
+      expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(0);
+    }
+  }, 60_000);
+
+  it("Not seen: a descriptor opened on a file and a named pipe the line makes pass, and the header says what is read, refused and left", () => {
+    const p = lateCloseProject();
+    for (const line of ["exec 3< x.sh; bash <&3", "mkfifo p; echo rm -rf hooks > p & bash < p", "echo rm -rf hooks > x.sh; bash < x.sh"]) {
       const r = lateCloseJudge(p, line);
       expect(r.status, `${line}\n${r.stderr}`).toBe(0);
     }
     const header = readFileSync(HARNESSGUARD, "utf8").replace(/\n\s*\*/g, " ").replace(/\s+/g, " ");
-    expect(header).toContain("A descriptor number in front of the feed is no word of the shell (#583)");
-    expect(header).toContain("Not seen, dated 2026-11-14, open and not by decision (found fixing #583");
+    expect(header).toContain("every other way the line feeds a shell its script (#593)");
+    expect(header).toContain('hooks.test.ts "(#593)"');
+    expect(header).toContain("a named pipe the line makes and feeds");
+    expect(header).not.toContain("a shell whose stdin is another descriptor or a process substitution");
   });
 });

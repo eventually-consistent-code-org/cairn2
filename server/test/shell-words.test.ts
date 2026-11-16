@@ -8,7 +8,7 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it, expect } from "vitest";
@@ -19,6 +19,9 @@ import {
   overBudget, readBudget, spellWords, expandAssigned, scriptSource, printedText, stdinLines, unreadWhy,
 // @ts-expect-error untyped hook module
 } from "../../hooks/scripts/shell-words.mjs";
+// the whole module too, for what a fix adds: its tests read a missing export as the reader before it (#593)
+// @ts-expect-error untyped hook module
+import * as READER from "../../hooks/scripts/shell-words.mjs";
 
 type Seg = { words: string[]; redirects: string[]; heredocs: Array<{ delim: string; body: string; quoted: boolean }> };
 
@@ -1739,4 +1742,272 @@ describe("a descriptor number before `<` is no word of the command (#583)", () =
     expect(file.words).toEqual(["bash"]);
     expect(file.inputs).toEqual(["f"]);
   });
+});
+
+/**
+ * #593: what a shell reads as its script is read or refused, by every way the
+ * line can feed it. The reader saw a heredoc, a here-string and a pipe; a script
+ * that arrived through a process substitution on stdin (`bash < <(echo ...)`),
+ * through a descriptor the line opened earlier (`exec 3<<< '...'; bash <&3`),
+ * through a path that names one (`bash /dev/fd/3`) or through the redirect of a
+ * group around the shell (`{ bash; } <<< '...'`) was never handed to a guard.
+ * Real bash decides here too: each line feeds a shell `echo TAIL`, and a tail a
+ * bash ran is one `judged` has to hold, or the line has to come back unread.
+ *
+ * `judged` is the least a guard does with the reader: every command of a line,
+ * and every line a shell on it is handed, nested. Null is a line it refuses.
+ * `LINES` falls back to the expression both guards held before #593, so this
+ * table ran red against the reader it was written for.
+ */
+type FedSeg = Seg & { op: string | null; herestrings?: string[]; feeds?: unknown[]; fds?: unknown[]; around?: unknown[] };
+type Text = (body: string) => string[] | null;
+const LINES: (from: unknown, seg: FedSeg, fed: string[] | null, text: Text) => string[] | null = READER.scriptLines
+  ?? ((from: unknown, seg: FedSeg, fed: string[] | null, text: Text) =>
+    from === "stdin" ? stdinLines(seg, fed) : from ? text((from as { body: string }).body) : []);
+const FED: (seg: FedSeg) => boolean = READER.fedStdin ?? ((seg: FedSeg) => Boolean(seg.heredocs.length || seg.herestrings?.length));
+const MOVES: (seg: FedSeg, w: string[], wrappers: unknown[]) => boolean = READER.movesStdin ?? (() => false);
+
+function judged(line: string, read: Record<string, boolean>, fed = false, depth = 0): string[] | null {
+  const segs = shellSegments(line, read) as FedSeg[];
+  if (tooDeep(segs) || depth > MAX_NEST) return null;
+  const text: Text = (body) => {
+    const inner = shellSegments(body, read) as FedSeg[];
+    return inner.length === 1 && !tooDeep(inner) ? printedText(unwrap(inner[0].words).words, inner[0]) : null;
+  };
+  const out: string[] = [];
+  let moved = false;
+  for (const [k, seg] of segs.entries()) {
+    const before = segs[k - 1];
+    const piped = before && (before.op === "|" || before.op === "|&") ? before : null;
+    const { words: w, wrappers } = unwrap(seg.words) as { words: string[]; wrappers: unknown[] };
+    out.push(w.join(" "));
+    const cmd = commandName(w[0] ?? "");
+    const from = scriptSource(cmd, w.slice(1));
+    const below = fed || moved || Boolean(piped) || FED(seg);
+    if (MOVES(seg, w, wrappers)) moved = true;
+    if (!SHELLS.has(cmd) && !((cmd === "source" || cmd === ".") && from)) continue;
+    const script = SHELLS.has(cmd) ? shellCommandString(w.slice(1)) : null;
+    const lines = script ? [script]
+      : LINES(from, seg, piped ? printedText(unwrap(piped.words).words, piped) : fed || moved ? null : [], text);
+    if (lines === null) return null;
+    for (const inner of lines) {
+      const deeper = judged(inner, read, below, depth + 1);
+      if (deeper === null) return null;
+      out.push(...deeper);
+    }
+  }
+  return out;
+}
+
+/** What each guard's read makes of a tail a shell is fed: handed on as a line, the line refused, or missed. */
+const fedTail = (line: string): string[] => Object.values(GUARD_READS).map((read) => {
+  const all = judged(line, read);
+  return all === null ? "unread" : all.includes("echo TAIL") ? "read" : "missed";
+});
+const ALL_UNREAD = ["unread", "unread", "unread"];
+const NEW_BASH = TAIL_BASHES.some((exe) => Number(spawnSync(exe, ["-c", "echo ${BASH_VERSINFO[0]}"], { encoding: "utf8" }).stdout) >= 5);
+
+describe("what a shell reads as its script is the line's, by every way stdin is fed (#593)", () => {
+  // the issue's three lines, then the siblings: a number on the `<`, a copy written
+  // every way, a heredoc and a process substitution on the descriptor, a copy of a
+  // copy, another printer, another shell, and the descriptor opened on the shell itself
+  const TEXT = [
+    "bash < <(echo echo TAIL)", "bash 0< <(echo echo TAIL)", "exec 3<<< 'echo TAIL'; bash <&3",
+    "bash 00< <(echo echo TAIL)", "bash <    <(echo echo TAIL)", "sh -s < <(echo echo TAIL)", "bash < <(printf '%s\\n' 'echo TAIL')",
+    "bash < <(cat <<< 'echo TAIL')", "env bash < <(echo echo TAIL)",
+    "exec 3<<< 'echo TAIL'; bash 0<&3", "exec 3<<< 'echo TAIL'; bash <&3-", "exec 3<<< 'echo TAIL'; bash <&03", "exec 3<<< 'echo TAIL'; bash <& 3",
+    "exec 3<<EOF\necho TAIL\nEOF\nbash <&3", "exec 3< <(echo echo TAIL); bash <&3", "exec 9<<< 'echo TAIL'; true; true && bash <&9",
+    "bash 3<<< 'echo TAIL' <&3", "exec 3<<< 'echo TAIL'; exec 4<&3; bash <&4", "exec 3<<< 'echo TAIL'; exec 4<&3 5<&4; sh <&5",
+    "exec 3<<< 'echo TAIL'; bash -s <&3", "exec 3<<< 'echo TAIL'; . /dev/stdin <&3", "exec 3<<< 'echo TAIL'; echo $(bash <&3)",
+  ];
+  // The hostile user's, which the issue did not name: a copy pointing the other
+  // way, the descriptor named as a path, and a group or a function fed the script.
+  const HOSTILE = [
+    "exec 3<<< 'echo TAIL'; bash 0>&3", "exec 3<<< 'echo TAIL'; bash /dev/fd/3", "bash /dev/fd/3 3<<< 'echo TAIL'",
+    "exec 3<<< 'echo TAIL'; source /dev/fd/3", "exec 3<<< 'echo TAIL'; . /dev/fd/3",
+    "{ bash; } <<< 'echo TAIL'", "(bash) <<< 'echo TAIL'", "{ bash; } < <(echo echo TAIL)", "if true; then bash; fi <<< 'echo TAIL'",
+    "while true; do bash; break; done <<EOF\necho TAIL\nEOF", "f() { bash; }; f <<< 'echo TAIL'", "function f { bash; }; f <<< 'echo TAIL'",
+    "{ bash <&3; } 3<<< 'echo TAIL'",
+  ];
+  // bash runs the tail, and the line can't say where the shell reads from: refused
+  const LOST = [
+    "exec <<< 'echo TAIL'; bash", "exec < <(echo echo TAIL); bash", "exec 3<<< 'echo TAIL'; exec <&3; bash",
+    "exec 3<<< 'echo TAIL'; bash -c 'bash <&3'", "X=3; exec 3<<< 'echo TAIL'; bash <&$X", "{ bash -c bash; } <<< 'echo TAIL'",
+    "exec 3<<< 'echo TAIL'; bash < <(cat <&3)", "exec 3<<< 'echo TAIL'; cat <&3 | bash", "bash 0<<< 'echo TAIL' 3<&0 <&3",
+  ];
+  // only a bash from 4.1 opens `{name}<` or starts a coprocess
+  const NAMED = ["exec {fd}<<< 'echo TAIL'; bash <&$fd", 'exec {fd}<<< \'echo TAIL\'; bash <&"${fd}"', "exec {fd}<<< 'echo TAIL'; bash 0<&${fd}"];
+  const COPROC = "coproc bash; echo 'echo TAIL' >&${COPROC[1]}; exec {COPROC[1]}>&-; cat <&${COPROC[0]}";
+  // read before the fix
+  const CONTROLS = ["bash <<< 'echo TAIL'", "echo echo TAIL | bash", "bash <(echo echo TAIL)", "bash <<EOF\necho TAIL\nEOF", "bash 0<<< 'echo TAIL'"];
+  // the same feeds into a program that is no shell: bash prints the text and runs none of it
+  const DATA = [
+    "cat < <(echo echo TAIL)", "exec 3<<< 'echo TAIL'; cat <&3", "{ cat; } <<< 'echo TAIL'", "cat /dev/fd/3 3<<< 'echo TAIL'",
+    "f() { cat; }; f <<< 'echo TAIL'", "diff <(echo echo TAIL) <(echo echo TAIL)", "exec 3<<< 'echo TAIL'; cat 0>&3",
+  ];
+
+  it("the issue's lines and their siblings: bash runs the tail, and every guard's read hands it on as a line", () => {
+    for (const line of TEXT) {
+      expect(ranTail(line), JSON.stringify(line)).toBe(true);
+      expect(fedTail(line), JSON.stringify(line)).toEqual(ALL_READ);
+    }
+  });
+
+  it("hostile: a copy the other way, a descriptor's path, a group or a function fed the script are read the same", () => {
+    for (const line of HOSTILE) {
+      expect(ranTail(line), JSON.stringify(line)).toBe(true);
+      expect(fedTail(line), JSON.stringify(line)).toEqual(ALL_READ);
+    }
+  });
+
+  it("a feed the line can't spell is refused: bash runs the tail, and no guard's read misses it", () => {
+    for (const line of LOST) {
+      expect(ranTail(line), JSON.stringify(line)).toBe(true);
+      expect(fedTail(line), JSON.stringify(line)).toEqual(ALL_UNREAD);
+    }
+    // a descriptor the line never opened, and one only the shell can work out
+    for (const line of ["bash <&9", "bash <&$X", "bash <&$(echo 3)", "bash /dev/fd/9", "exec 3<&4; exec 4<&3; bash <&3"]) {
+      expect(fedTail(line), JSON.stringify(line)).toEqual(ALL_UNREAD);
+    }
+  });
+
+  it("a named descriptor and a coprocess: a bash that has them runs the tail, and it is read or refused", () => {
+    for (const line of NAMED) {
+      expect(ranTail(line), JSON.stringify(line)).toBe(NEW_BASH);
+      expect(fedTail(line), JSON.stringify(line)).toEqual(ALL_READ);
+    }
+    expect(ranTail(COPROC)).toBe(NEW_BASH);
+    expect(fedTail(COPROC)).toEqual(ALL_UNREAD);
+  });
+
+  it("controls: a here-string, a pipe, a process substitution as the script and a heredoc read as before", () => {
+    for (const line of CONTROLS) {
+      expect(ranTail(line), JSON.stringify(line)).toBe(true);
+      expect(fedTail(line), JSON.stringify(line)).toEqual(ALL_READ);
+    }
+  });
+
+  it("twins: the same feeds into a program that is no shell are data to bash and to the reader, and the line is not refused", () => {
+    for (const line of DATA) {
+      expect(ranTail(line), JSON.stringify(line)).toBe(false);
+      expect(fedTail(line), JSON.stringify(line)).toEqual(ALL_MISSED);
+    }
+    // everyday lines: a process substitution into a loop or a tool, a descriptor saved and restored, a script fed data
+    for (const line of ["while read -r l; do echo \"$l\"; done < <(ls)", "diff <(sort a) <(sort b)", "comm -12 <(sort a) <(sort b)",
+      "exec 3>&1", "exec 3<&0", "bash script.sh < input.txt", "bash script.sh 3< data.txt", "cat < file", "wc -l 0< file",
+      "mapfile -t rows < <(ls)", "exec 3< file; read -r -u 3 x; exec 3<&-"]) {
+      for (const read of Object.values(GUARD_READS)) expect(judged(line, read), JSON.stringify(line)).not.toBeNull();
+    }
+  });
+
+  it("the words: the feed is kept on its command, the descriptor on the line, and neither is a word", () => {
+    for (const read of Object.values(GUARD_READS)) {
+      const [sub] = shellSegments("bash 0< <(echo x y)", read) as FedSeg[];
+      expect(sub.words).toEqual(["bash"]);
+      expect(sub.feeds).toEqual([{ sub: "echo x y" }]);
+      const [open, copy] = shellSegments("exec 03<<< 'x y'; bash <&3", read) as FedSeg[];
+      expect(open.words).toEqual(["exec"]);
+      expect(copy.words).toEqual(["bash"]);
+      expect(copy.feeds).toEqual([{ from: "3" }]);
+      expect(copy.fds).toEqual([{ fd: "3", text: "x y" }]);
+      expect((shellSegments("{ bash; } <<< x", read) as FedSeg[]).find((s) => s.words[0] === "bash")?.around).toEqual([{ text: "x" }]);
+      expect((shellSegments("bash 0>&3", read) as FedSeg[])[0].feeds).toEqual([{ from: "3" }]);
+      // a line with no descriptor, no group and no process substitution on stdin reads exactly as before
+      for (const line of ["bash <<< x", "echo x | bash 0<&0", "cat <(echo a) > out 2>&1", "exec 3>&1", "bash <&0", "cat <&-"]) {
+        for (const seg of shellSegments(line, read) as FedSeg[]) {
+          expect([seg.feeds, seg.fds, seg.around], line).toEqual([undefined, undefined, undefined]);
+        }
+      }
+    }
+    // a quoted process substitution is a file name, and feeds nothing
+    expect((shellSegments("bash < '<(echo x)'", GUARD_READS.harness) as FedSeg[])[0].feeds).toBeUndefined();
+  });
+
+  it("scriptSource: a path that names a descriptor is that descriptor, and descriptor 0 is stdin", () => {
+    expect(scriptSource("bash", ["/dev/fd/3"])).toEqual({ fd: "3" });
+    expect(scriptSource("source", ["/proc/self/fd/07"])).toEqual({ fd: "7" });
+    expect(scriptSource("bash", ["/dev/fd/0"])).toBe("stdin");
+    expect(scriptSource("bash", ["/dev/fd/x"])).toBeNull();
+    expect(scriptSource("cat", ["/dev/fd/3"])).toBeNull();
+  });
+});
+
+/**
+ * The same differential as the seeded lines above, for #593: lines built from the
+ * same quoting characters and from the feeds the issue was made of, with the hard
+ * reset fed to a shell as often as it stands as a command of its own. Each runs in
+ * every installed bash with a stand-in `git` on PATH beside that bash under its
+ * own name, in a temp folder. A reset a bash ran has to be in what `judged` hands
+ * a guard, or the line has to be refused. Fixed seed, fixed count.
+ */
+describe("seeded lines: a reset a shell was fed is a line the reader handed on, or a line it refused (#593)", () => {
+  const SEED = 593;
+  const COUNT = 400;
+  const RESET = "git reset --hard";
+  const NOISE = ["'", '"', "\\", "$", "{", "}", "(", ")", "`", "#", ";", "&&", "||", "a", "E", "$(", "${", ":-", "=", "|", " ", " ", "\n", "x",
+    // the shapes of the issue, so a bounded run reaches them among the noise too
+    "< <(", "<&3", "exec 3<<<", "0<", "<&", "3<", "<(", "<<<"];
+  const OPENS = [`exec 3<<< '${RESET}'`, `exec 3<<EOF\n${RESET}\nEOF\n`, `exec 3< <(echo ${RESET})`, `exec 4<<< '${RESET}'; exec 3<&4`,
+    `exec 3<<< "${RESET}"`, `exec 03<<< '${RESET}'`, "exec 3<<< 'true'", "exec 3>&1"];
+  const READS = ["bash <&3", "bash 0<&3", "sh <&3", "bash <&3-", "bash 0>&3", "bash /dev/fd/3", ". /dev/fd/3", "bash -s <&3", "{ bash; } <&3",
+    "(bash <&3)", "cat <&3 | bash", "bash < <(cat <&3)", "bash -c 'bash <&3'", "cat <&3", "bash <&4", "true"];
+  const ALONE = [`bash < <(echo ${RESET})`, `bash 0< <(echo ${RESET})`, `{ bash; } <<< '${RESET}'`, `(bash) < <(echo ${RESET})`,
+    `f() { bash; }; f <<< '${RESET}'`, `bash 3<<< '${RESET}' <&3`, `exec <<< '${RESET}'; bash`, `bash /dev/fd/3 3<<< '${RESET}'`,
+    `cat < <(echo ${RESET})`, `${RESET}`];
+
+  it(`seed ${SEED}, ${COUNT} lines: none is missed, and bash ran the reset in enough of them to mean it`, () => {
+    // mulberry32: the same lines on every machine
+    let state = SEED;
+    const rand = () => {
+      state = (state + 0x6d2b79f5) | 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const pick = (from: string[]) => from[Math.floor(rand() * from.length)];
+    const noise = (most: number) => {
+      let s = "";
+      for (let k = Math.floor(rand() * (most + 1)); k > 0; k--) s += pick(NOISE);
+      return s;
+    };
+    const SEPS = ["; ", "\n", " && ", "; true; "];
+    const FORMS = [
+      () => `${pick(OPENS)}${pick(SEPS)}${pick(READS)}`,
+      () => `echo ${noise(3)}; ${pick(OPENS)}${pick(SEPS)}${pick(READS)}`,
+      () => `${pick(OPENS)}${pick(SEPS)}echo ${noise(3)}${pick(SEPS)}${pick(READS)}`,
+      () => `${pick(ALONE)}`,
+      () => `echo ${noise(4)}; ${pick(ALONE)}`,
+      () => `${pick(ALONE)} ${noise(2)}`,
+    ];
+    const cwd = mkdtempSync(join(tmpdir(), "cairn-593-seeded-"));
+    const bins = TAIL_BASHES.map((exe) => {
+      const bin = mkdtempSync(join(tmpdir(), "cairn-593-seeded-bin-"));
+      writeFileSync(join(bin, "git"), '#!/bin/sh\necho "git $*" >> "$MARK"\n');
+      chmodSync(join(bin, "git"), 0o755);
+      // the shell a line starts is the bash under test, by both names, and `cat` is the real one
+      for (const name of ["bash", "sh"]) symlinkSync(exe, join(bin, name));
+      symlinkSync("/bin/cat", join(bin, "cat"));
+      return bin;
+    });
+    const missed: string[] = [];
+    let ran = 0;
+    for (let n = 0; n < COUNT; n++) {
+      const line = FORMS[Math.floor(rand() * FORMS.length)]();
+      for (const [k, exe] of TAIL_BASHES.entries()) {
+        const mark = join(bins[k], `ran.${n}`);
+        spawnSync(exe, ["--norc", "--noprofile", "-c", line], {
+          cwd, input: "", timeout: 2000, stdio: ["pipe", "ignore", "ignore"], env: { PATH: bins[k], HOME: cwd, MARK: mark },
+        });
+        if (!existsSync(mark) || !readFileSync(mark, "utf8").split("\n").includes(RESET)) continue;
+        ran++;
+        for (const [name, read] of Object.entries(GUARD_READS)) {
+          const all = judged(line, read);
+          if (all !== null && !all.includes(RESET)) missed.push(`${name} (${exe}): ${JSON.stringify(line)}`);
+        }
+      }
+    }
+    expect(missed).toEqual([]);
+    // a run that stopped reaching bash, or whose stand-in never ran, would pass above forever
+    expect(ran).toBeGreaterThan(COUNT / 10);
+  }, 120_000);
 });

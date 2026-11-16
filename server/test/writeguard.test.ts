@@ -973,3 +973,62 @@ describe("write guard: a shell fed on a numbered stdin is read like the bare for
     }
   });
 });
+
+/**
+ * #593: a script a shell read through a descriptor the line opened, a process
+ * substitution on its stdin or the redirect of a group around it was never read,
+ * so a read-only type's write in it ran unjudged. shell-words.test.ts (#593)
+ * holds the reader against real bash; this holds the write guard.
+ */
+describe("write guard: a script fed through a descriptor, a group or a process substitution is read or refused (#593)", () => {
+  for (const where of ["root", "nested"] as const) {
+    it(`a read-only type's write fed to a shell through a descriptor or a group is refused, naming the file, from the ${where}`, () => {
+      const c = at(fixture(), where);
+      const write = `echo x > ${c.rel}src/x.ts`;
+      for (const line of [
+        `exec 3<<< '${write}'; bash <&3`, `exec 3<<< '${write}'; sh 0<&3`, `exec 3<<EOF\n${write}\nEOF\nbash <&3`, `bash 3<<< '${write}' <&3`,
+        `exec 3<<< '${write}'; exec 4<&3; bash <&4`,
+        // hostile: a copy the other way, a named descriptor, a group and a function fed the script
+        `exec 3<<< '${write}'; bash 0>&3`, `exec {fd}<<< '${write}'; bash <&$fd`, `{ bash; } <<< '${write}'`, `(sh) <<< '${write}'`,
+        `f() { bash; }; f <<< '${write}'`,
+      ]) {
+        const r = judge(c, sh(line));
+        expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(2);
+        expect(r.stderr, line).toContain("src/x.ts");
+      }
+    });
+
+    it(`a shell fed what the line can't spell is refused unread, from the ${where}`, () => {
+      const c = at(fixture(), where);
+      const write = `echo x > ${c.rel}src/x.ts`;
+      for (const line of [
+        `bash < <(echo "${write}")`, `bash 0< <(cat x.sh)`, "bash <&9", "bash <&$X", `exec 3<<< '${write}'; bash < <(cat <&3)`,
+        `exec <<< '${write}'; bash`, `coproc bash; echo "${write}" >&\${COPROC[1]}`,
+      ]) {
+        const r = judge(c, sh(line));
+        expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(2);
+        expect(r.stderr, line).toContain("can't read");
+      }
+    });
+
+    it(`twins: the same feeds reading, and the write fed to a program that is no shell, pass, from the ${where}`, () => {
+      const c = at(fixture(), where);
+      const write = `echo x > ${c.rel}src/x.ts`;
+      for (const line of [
+        `exec 3<<< 'cat ${c.rel}seed.txt'; bash <&3`, `{ bash; } <<< 'cat ${c.rel}seed.txt'`, `exec 3<<< '${write}'; cat <&3`,
+        `{ cat; } <<< '${write}'`, `cat < <(echo "${write}")`, `while read -r l; do echo "$l"; done < <(ls)`, "exec 3>&1",
+        `diff <(sort ${c.rel}seed.txt) <(sort ${c.rel}seed.txt)`, `exec 3< ${c.rel}seed.txt; read -r -u 3 x; exec 3<&-`,
+      ]) {
+        const r = judge(c, sh(line));
+        expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(0);
+      }
+    });
+  }
+
+  it("controls: a here-string and a pipe into a shell were refused before and still are", () => {
+    const c = at(fixture(), "root");
+    for (const line of ["bash <<< 'echo x > src/x.ts'", "echo 'echo x > src/x.ts' | bash"]) {
+      expect(judge(c, sh(line)).status, line).toBe(2);
+    }
+  });
+});
