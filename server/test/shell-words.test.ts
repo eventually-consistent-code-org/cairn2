@@ -19,6 +19,8 @@ import {
   overBudget, readBudget, spellWords, expandAssigned, scriptSource, printedText, stdinLines, unreadWhy,
 // @ts-expect-error untyped hook module
 } from "../../hooks/scripts/shell-words.mjs";
+// @ts-expect-error untyped hook module
+import { writtenPaths, isWrittenVar, carriesCommand } from "../../hooks/scripts/shell-words.mjs";
 
 type Seg = { words: string[]; redirects: string[]; heredocs: Array<{ delim: string; body: string; quoted: boolean }> };
 
@@ -777,6 +779,67 @@ describe("argCommands and pagerCommands (#315)", () => {
     expect(pagerCommands(["EDITOR=vim"], ["git", "commit"])).toEqual(["vim"]);
     expect(pagerCommands(["LESSOPEN=|"], ["less", "x"])).toEqual([]);
     expect(pagerCommands(["GIT_EDITORS=x", "MY_EDITOR=x"], ["git", "commit"])).toEqual([]);
+  });
+});
+
+// #595: the table one over from PAGER_VARS. Some variables carry the path of
+// a file a program writes (git's trace targets, a shell's history file), and
+// a guard that reads only a command's words never sees that write.
+describe("writtenPaths: the variables whose value is a file a program writes (#595)", () => {
+  const at = (name: string, value: string | null) => ({ name, value });
+
+  it("a tabled variable's value is handed back, set on a command, alone, declared, or through env's own words", () => {
+    for (const name of ["GIT_TRACE", "GIT_TRACE_SETUP", "GIT_TRACE_PACKET", "GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE2_PERF",
+      "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_CONFIG_GLOBAL", "HISTFILE", "LESSHISTFILE", "SSLKEYLOGFILE", "TMPDIR",
+      "XDG_CACHE_HOME", "XDG_STATE_HOME"]) {
+      expect(writtenPaths([`${name}=/x/t.log`], ["git", "status"]), name).toEqual([at(name, "/x/t.log")]);
+      expect(writtenPaths([`${name}=/x/t.log`], []), name).toEqual([at(name, "/x/t.log")]);
+      for (const word of ["export", "declare", "typeset", "readonly", "local"]) {
+        expect(writtenPaths([], [word, `${name}=/x/t.log`]), `${word} ${name}`).toEqual([at(name, "/x/t.log")]);
+      }
+      expect(isWrittenVar(name), name).toBe(true);
+    }
+    // unwrap hands env's NAME=value words back as assignments, so `env VAR=... cmd` is the first row
+    const { assigns, words } = unwrap(["env", "GIT_TRACE=/x/t.log", "git", "status"]);
+    expect(writtenPaths(assigns, words)).toEqual([at("GIT_TRACE", "/x/t.log")]);
+  });
+
+  it("git's trace variables are one family: the next GIT_TRACE_* is covered before git ships it", () => {
+    expect(writtenPaths(["GIT_TRACE_SOMETHING_NEW=/x/t.log"], ["git", "status"])).toEqual([at("GIT_TRACE_SOMETHING_NEW", "/x/t.log")]);
+    expect(writtenPaths(["GIT_TRACE2_SOMETHING=/x/t.log"], ["git", "status"])).toEqual([at("GIT_TRACE2_SOMETHING", "/x/t.log")]);
+    // a name that only starts the same way is another variable
+    expect(writtenPaths(["GIT_TRACEX=/x/t.log", "MY_GIT_TRACE=/x/t.log"], ["git", "status"])).toEqual([]);
+  });
+
+  it("a switch or a descriptor is no path: 0, 1, 2, true, a number, a socket, and less's `-`", () => {
+    for (const v of ["0", "1", "2", "5", "true", "false", "TRUE", "yes", "off", "af_unix:/tmp/sock", "af_unix:stream:/tmp/s", ""]) {
+      expect(writtenPaths([`GIT_TRACE=${v}`], ["git", "fetch"]), v).toEqual([]);
+      expect(writtenPaths([`GIT_TRACE2_EVENT=${v}`], ["git", "fetch"]), v).toEqual([]);
+    }
+    expect(writtenPaths(["LESSHISTFILE=-"], ["less", "x"])).toEqual([]);
+    // a shell has no such switch: HISTFILE=1 is a file named 1
+    expect(writtenPaths(["HISTFILE=1"], ["bash", "-i"])).toEqual([at("HISTFILE", "1")]);
+    expect(writtenPaths(["HISTFILE="], ["bash", "-i"])).toEqual([]);
+  });
+
+  it("a tabled name declared with no value is handed back with none, for the caller to look up", () => {
+    expect(writtenPaths([], ["export", "GIT_TRACE"])).toEqual([at("GIT_TRACE", null)]);
+    expect(writtenPaths([], ["declare", "-x", "HISTFILE"])).toEqual([at("HISTFILE", null)]);
+    expect(writtenPaths([], ["export", "-n", "FOO"])).toEqual([]);
+  });
+
+  it("any other variable is not on the table, and a command's own words are never read as assignments", () => {
+    expect(writtenPaths(["FOO=/x/t.log", "NODE_ENV=test", "GIT_PAGER=cat", "GIT_DIR=/x"], ["git", "status"])).toEqual([]);
+    expect(writtenPaths([], ["echo", "GIT_TRACE=/x/t.log"])).toEqual([]);
+    expect(writtenPaths(undefined, undefined)).toEqual([]);
+    for (const name of ["FOO", "PATH", "GIT_PAGER", "GIT_CURL_VERBOSE", "BASH_XTRACEFD", "PS4", "PYTHONSTARTUP"]) {
+      expect(isWrittenVar(name), name).toBe(false);
+    }
+  });
+
+  it("carriesCommand says which names the table beside this one reads as a command line", () => {
+    for (const name of ["PAGER", "GIT_EDITOR", "GIT_SSH", "LESSOPEN"]) expect(carriesCommand(name), name).toBe(true);
+    for (const name of ["GIT_TRACE", "HISTFILE", "FOO"]) expect(carriesCommand(name), name).toBe(false);
   });
 });
 
