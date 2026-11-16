@@ -2011,3 +2011,185 @@ describe("seeded lines: a reset a shell was fed is a line the reader handed on, 
     expect(ran).toBeGreaterThan(COUNT / 10);
   }, 120_000);
 });
+
+/**
+ * #594: bash 5.3 runs the commands in `${ cmd; }` and `${| cmd; }` in the shell
+ * itself, and the reader read every `${...}` as a parameter expansion and never
+ * looked inside. The root: the reader knows every form of command substitution
+ * the bashes run. Real bash decides, where a 5.3 is installed: a tail it ran is a
+ * command in every guard's read, or the line is marked unread. Without one the
+ * tables still hold the reader, and say they reached no bash (FUNSUB_BASH).
+ */
+const FUNSUB_BASH = TAIL_BASHES.some((exe) => {
+  const v = spawnSync(exe, ["-c", "echo $((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1]))"], { encoding: "utf8" }).stdout;
+  return Number(v) >= 503;
+});
+
+describe("braces that hold commands are a command substitution: `${ cmd; }` and `${| cmd; }` (#594)", () => {
+  // the issue's two forms, then the siblings: a tab, a newline, no space after the `|`, in
+  // double quotes, as an assignment, inside a default, a `$(...)` and a heredoc, and the
+  // closers bash takes: `;}`, a newline, a keyword or a `)` or a group's `}` before it
+  const INSIDE = [
+    'echo "${ echo TAIL; }"', 'echo "${| echo TAIL; }"', 'echo "${|echo TAIL; }"', 'echo "${\techo TAIL; }"', 'echo "${\necho TAIL\n}"',
+    "echo ${ echo TAIL; }", 'x=${ echo TAIL; }; echo "$x"', 'echo "${X:-${ echo TAIL; }}"', "echo ${X:-${ echo TAIL; }}",
+    'echo "$(echo "${ echo TAIL; }")"', "cat <<EOF\n${ echo TAIL; }\nEOF", 'echo "${ echo TAIL;}"', 'echo "${ { echo TAIL; } }"',
+    'echo "${ if true; then echo TAIL; fi }"', 'echo "${ (echo TAIL) }"', 'echo "${ for i in 1; do echo TAIL; done }"',
+    'echo "${ case x in x) echo TAIL;; esac }"', 'echo "${ f() { echo TAIL; }; f; }"',
+    // hostile: a `}` that is a word and closes nothing, so the tail after it is still inside
+    'echo "${ echo }; echo TAIL; }"', 'echo "${ echo }x; echo TAIL; }"', 'echo "${ echo a }; echo TAIL; }"', 'echo "${ echo \\}; echo TAIL; }"',
+    'echo "${ [[ a == } ]]; echo TAIL; }"', 'echo "${ echo \'}\'; echo TAIL; }"', 'echo "${ echo "}"; echo TAIL; }"',
+    'echo "${ echo a # }\necho TAIL; }"', 'echo "${ cat <<E\n}\nE\necho TAIL; }"', 'echo "${ echo ${ echo TAIL; }; }"',
+  ];
+  // the tail stands after the braces: read wherever bash closes them
+  const AFTER = [
+    "echo ${ echo a; }; echo TAIL", "echo ${| echo a; }; echo TAIL", "echo ${ echo a; }}; echo TAIL", "echo ${ echo a;}; echo TAIL",
+    "echo ${ echo '}'; }; echo TAIL", "echo ${ echo }; }; echo TAIL", "echo ${ }; echo TAIL", 'echo "${ echo a; }"; echo TAIL',
+    "echo ${ echo a; } ${ echo b; }; echo TAIL", "echo ${ { echo a; }; }; echo TAIL", "echo ${ echo a\n}; echo TAIL",
+  ];
+  // text to bash and to the reader: single quotes around the whole, and a tail inside the body's own quotes
+  const HELD = ["echo '${ echo a; }; echo TAIL'", 'echo "${ echo \'a; echo TAIL\'; }"', 'echo "${ echo "a; echo TAIL"; }"', "echo \\${ echo TAIL\\; }"];
+  // never closed: a `}` that is only a word, or none at all
+  const OPEN = ["echo ${ echo TAIL", "echo ${ echo TAIL }", "echo ${| echo TAIL }", 'echo "${ echo TAIL }"', "echo ${ echo a; echo TAIL }"];
+
+  it("the issue's forms and their siblings: a bash 5.3 runs the tail inside the braces, and every guard's read holds it as a command", () => {
+    let ran = 0;
+    for (const line of INSIDE) {
+      if (ranTail(line)) ran++;
+      expect(tailRead(line), JSON.stringify(line)).toEqual(ALL_READ);
+    }
+    // only a bash from 5.3 runs these; where one is installed, it has to have run them all
+    expect(ran).toBe(FUNSUB_BASH ? INSIDE.length : 0);
+  });
+
+  it("the braces close where bash closes them: a tail after them is a command, and the line is not refused", () => {
+    let ran = 0;
+    for (const line of AFTER) {
+      if (ranTail(line)) ran++;
+      expect(tailRead(line), JSON.stringify(line)).toEqual(ALL_READ);
+    }
+    expect(ran).toBe(FUNSUB_BASH ? AFTER.length : 0);
+  });
+
+  it("twins: a tail inside quotes is text to bash and to the reader", () => {
+    for (const line of HELD) {
+      expect(ranTail(line), JSON.stringify(line)).toBe(false);
+      expect(tailRead(line), JSON.stringify(line)).toEqual(ALL_MISSED);
+    }
+  });
+
+  it("left open: no bash runs the tail, and every guard's read marks the line unread", () => {
+    for (const line of OPEN) {
+      expect(ranTail(line), JSON.stringify(line)).toBe(false);
+      expect(tailRead(line), JSON.stringify(line)).toEqual(ALL_UNREAD);
+    }
+    const budget = readBudget();
+    shellSegments("echo ${ echo TAIL }", { ...GUARD_READS.run, budget });
+    expect(unreadWhy(budget)).toBe("leaves a ${ unclosed at its end");
+  });
+
+  it("controls: a parameter expansion of every kind reads exactly as before, and nothing in it is a command", () => {
+    const PARAMS = ["${VAR}", "${VAR:-x}", "${VAR:=x}", "${VAR:+x}", "${VAR:?x}", "${#VAR}", "${!VAR}", "${VAR/a/b}", "${VAR//a/b}", "${VAR: -1}",
+      "${VAR:1:2}", "${VAR: 1 : 2}", "${VAR%.*}", "${VAR##*/}", "${VAR^^}", "${VAR@Q}", "${ARR[0]}", "${ARR[@]}", "${#ARR[@]}", "${!ARR[@]}",
+      "${VAR:- x}", "${VAR:-|}", "${VAR:+ y }", "${VAR:-echo TAIL; }", "${VAR-}", "${1}", "${@}", "${#}", "${?}", "${VAR:-${OTHER:- z}}"];
+    for (const read of Object.values(GUARD_READS)) {
+      for (const p of PARAMS) {
+        expect(words(`echo ${p}; x`, read), p).toEqual([["echo", p], ["x"]]);
+        expect(words(`echo "${p}"; x`, read), p).toEqual([["echo", p], ["x"]]);
+      }
+    }
+    // and a `$(...)` in a default was a command before, and still is
+    expect(tailRead("echo ${VAR:-$(echo TAIL)}")).toEqual(ALL_READ);
+  });
+
+  it("the words: the braces stay one word of their command, and the body is read as a line of its own", () => {
+    const read = GUARD_READS.run;
+    expect(words("echo ${ a b; } c; x", read)).toEqual([["echo", "${ a b; }", "c"], ["x"], ["a", "b"]]);
+    expect(words("echo ${|a b; }", read)).toEqual([["echo", "${|a b; }"], ["a", "b"]]);
+    expect(words('echo "${ a; b; }"', read)).toEqual([["echo", "${ a; b; }"], ["a"], ["b"]]);
+    expect(words("echo ${ echo }; b; }", read)).toContainEqual(["b"]);
+    // spelled like a `$(...)`: a word holding one is one the line can't spell
+    const [seg] = shellSegments("git reset ${ echo --hard; }", read) as Seg[];
+    const [reading] = spellWords(seg, new Map()) as Array<{ words: string[]; wild: string[] }>;
+    expect([...reading.wild]).toContain("${ echo --hard; }");
+  });
+
+  it("an old bash and zsh call the form a bad substitution, and run nothing of the line", () => {
+    for (const exe of ["/bin/bash", "/bin/zsh"].filter((x) => existsSync(x))) {
+      const version = spawnSync(exe, ["-c", "echo ${BASH_VERSINFO[0]:-$ZSH_VERSION}"], { encoding: "utf8" }).stdout.trim();
+      // only where this is the shell the claim is about: bash 3.2, zsh 5.9
+      if (version !== "3" && !version.startsWith("5.9")) continue;
+      const r = spawnSync(exe, ["-c", "echo ${ echo TAIL; }; echo TAIL"], { encoding: "utf8", input: "" });
+      expect(r.stdout, exe).not.toContain("TAIL");
+      expect(r.stderr, exe).toContain("bad substitution");
+    }
+  });
+});
+
+/**
+ * The seeded differential for #594: lines built from the braces' openers and
+ * closers and the same quoting characters, with a hard reset inside the braces or
+ * after them, run in every installed bash with a stand-in `git` alone on PATH. A
+ * reset a bash ran has to be a command in every guard's read, or the line has to
+ * be marked unread. Only a bash from 5.3 runs what is inside, so on a machine
+ * without one this reaches nothing and says so (FUNSUB_BASH).
+ */
+describe("seeded lines: a reset bash ran from braces that hold commands is one the reader read (#594)", () => {
+  const SEED = 594;
+  const COUNT = 400;
+  const RESET = "git reset --hard";
+  const NOISE = ["'", '"', "\\", "$", "{", "}", "(", ")", "`", "#", ";", "&&", "||", "a", "E", "$(", "${", ":-", "=", "|", " ", " ", "\n", "x",
+    // the shapes of the issue
+    "${ ", "${|", "${\t", "${\n", "; }", " }", ";}", "\n}", "{ ", "fi", "then", "<<<", "$((", "))"];
+  const OPENERS = ["${ ", "${|", "${| ", "${\t", "${\n", '"${ ', "${X:-${ ", "$(echo ${ ", "${ { ", "${ if true; then ", "${ echo }; "];
+  const CLOSERS = ["; }", ";}", "\n}", " & }", '; }"', "; }}", "; })", "; }; }", "; fi }", "; }x", " }", ""];
+
+  it(`seed ${SEED}, ${COUNT} lines: none is missed, and a bash 5.3 ran the reset in enough of them to mean it`, () => {
+    // mulberry32: the same lines on every machine
+    let state = SEED;
+    const rand = () => {
+      state = (state + 0x6d2b79f5) | 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const pick = (from: string[]) => from[Math.floor(rand() * from.length)];
+    const noise = (most: number) => {
+      let s = "";
+      for (let k = Math.floor(rand() * (most + 1)); k > 0; k--) s += pick(NOISE);
+      return s;
+    };
+    const FORMS = [
+      () => `echo ${pick(OPENERS)}${RESET}${pick(CLOSERS)}`,
+      () => `echo ${pick(OPENERS)}echo ${noise(2)}; ${RESET}${pick(CLOSERS)}`,
+      () => `echo ${pick(OPENERS)}${RESET}${pick(CLOSERS)} ${noise(3)}`,
+      () => `echo ${pick(OPENERS)}echo ${noise(3)}${pick(CLOSERS)}; ${RESET}`,
+      () => `echo ${noise(5)}; ${RESET}; echo ${noise(4)}`,
+      () => `x=${pick(OPENERS)}${RESET}${pick(CLOSERS)}\necho ${noise(2)}`,
+    ];
+    const cwd = mkdtempSync(join(tmpdir(), "cairn-594-seeded-"));
+    const bin = mkdtempSync(join(tmpdir(), "cairn-594-seeded-bin-"));
+    writeFileSync(join(bin, "git"), '#!/bin/sh\necho "git $*" >> "$MARK"\n');
+    chmodSync(join(bin, "git"), 0o755);
+    const missed: string[] = [];
+    let ran = 0;
+    for (let n = 0; n < COUNT; n++) {
+      const line = FORMS[Math.floor(rand() * FORMS.length)]();
+      for (const [k, exe] of TAIL_BASHES.entries()) {
+        const mark = join(bin, `ran.${n}.${k}`);
+        spawnSync(exe, ["--norc", "--noprofile", "-c", line], {
+          cwd, input: "", timeout: 2000, stdio: ["pipe", "ignore", "ignore"], env: { PATH: bin, HOME: cwd, MARK: mark },
+        });
+        if (!existsSync(mark) || !readFileSync(mark, "utf8").split("\n").includes(RESET)) continue;
+        ran++;
+        for (const [name, read] of Object.entries(GUARD_READS)) {
+          const segs = shellSegments(line, read) as Marked[];
+          if (!tooDeep(segs) && !segs.some((s) => s.words.join(" ") === RESET)) missed.push(`${name} (${exe}): ${JSON.stringify(line)}`);
+        }
+      }
+    }
+    expect(missed).toEqual([]);
+    // a run that stopped reaching bash, or whose stand-in never ran, would pass above forever
+    // (without a 5.3, only the resets standing outside the braces run)
+    expect(ran).toBeGreaterThan(FUNSUB_BASH ? COUNT / 10 : 0);
+  }, 120_000);
+});

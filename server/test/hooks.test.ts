@@ -9211,3 +9211,74 @@ describe("harness guard: a script fed through a process substitution, a descript
     expect(header).not.toContain("a shell whose stdin is another descriptor or a process substitution");
   });
 });
+
+/**
+ * #594: bash 5.3 runs the commands in `${ cmd; }` and `${| cmd; }`, and the guard
+ * read the braces as a variable and never looked inside. shell-words.test.ts
+ * (#594) holds the reader against a real bash 5.3; this holds the harness guard.
+ */
+describe("harness guard: braces that hold commands are judged like a `$(...)` (#594)", () => {
+  it("the issue's lines and their siblings are the write inside them, from the root and a nested folder", () => {
+    const p = lateCloseProject();
+    for (const [cwd, up] of [[p, ""], [join(p, "pkg", "lib"), "../../"]] as const) {
+      for (const write of [`cp evil.sh ${up}.git/hooks/pre-commit`, `rm -rf ${up}hooks`]) {
+        for (const line of [
+          `echo \${ ${write}; }`, `echo \${| ${write}; }`,
+          `echo \${\t${write}; }`, `echo \${\n${write}\n}`, `echo \${|${write}; }`, `echo "\${ ${write}; }"`, `x=\${ ${write}; }`,
+          `echo \${X:-\${ ${write}; }}`, `echo $(echo \${ ${write}; })`, `cat <<EOF\n\${ ${write}; }\nEOF`, `bash -c 'echo \${ ${write}; }'`,
+          `: \${ ${write};}`, `echo \${ if true; then ${write}; fi }`, `echo \${ { ${write}; } }`,
+        ]) {
+          const r = lateCloseJudge(p, line, cwd);
+          expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(2);
+          expect(r.stderr, line).toContain("this would change");
+        }
+      }
+    }
+  }, 180_000);
+
+  it("hostile: a `}` that is only a word closes nothing, a second pair of braces, and a redirect inside them", () => {
+    const p = lateCloseProject();
+    for (const line of [
+      "echo ${ echo }; rm -rf hooks; }", 'echo ${ echo "}"; rm -rf hooks; }', "echo ${ echo }x; rm -rf hooks; }", "echo ${ true; } ${ rm -rf hooks; }",
+      "echo ${ echo ${ rm -rf hooks; }; }", "echo ${ echo x > hooks/hooks.json; }", "echo ${| echo x >> hooks/hooks.json; }", "X=${ rm -rf hooks; } ls",
+    ]) {
+      const r = lateCloseJudge(p, line);
+      expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, line).toContain("this would change");
+    }
+  }, 60_000);
+
+  it("braces left open at the end of the line are refused unread", () => {
+    const p = lateCloseProject();
+    for (const line of ["echo ${ rm -rf hooks", "echo ${ rm -rf hooks }", 'echo "${ rm -rf hooks }"']) {
+      const r = lateCloseJudge(p, line);
+      expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, line).toContain("unclosed at its end");
+    }
+  });
+
+  it("controls: a `$(...)` holding the write was refused before and still is", () => {
+    const p = lateCloseProject();
+    for (const line of ["echo $(rm -rf hooks)", 'echo "$(rm -rf hooks)"']) expect(lateCloseJudge(p, line).status, line).toBe(2);
+  });
+
+  it("twins: braces holding everyday work, the write as text, and every kind of parameter expansion pass", () => {
+    const p = lateCloseProject();
+    for (const line of [
+      "echo ${ ls; }", "echo ${| echo x > note.txt; }", "echo '${ rm -rf hooks; }'", "echo \\${ rm -rf hooks\\; }",
+      "echo ${VAR} ${VAR:-x} ${#VAR} ${!VAR} ${VAR/a/b} ${VAR: -1}", "echo ${VAR:1:2} ${VAR: 1 : 2} ${VAR%.*} ${VAR##*/} ${ARR[@]} ${#ARR[@]}",
+      'echo "${VAR:- rm -rf hooks }"', 'echo "see ${ISSUE: -3}"', "echo ${ echo a; }}; ls",
+    ]) {
+      for (const cwd of [p, join(p, "pkg", "lib")]) {
+        const r = lateCloseJudge(p, line, cwd);
+        expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(0);
+      }
+    }
+  }, 60_000);
+
+  it("the header says which `${` runs commands and where that is asserted", () => {
+    const header = readFileSync(HARNESSGUARD, "utf8").replace(/\n\s*\*/g, " ").replace(/\s+/g, " ");
+    expect(header).toContain("a `${` followed by a space, a tab, a newline or a `|`, #594");
+    expect(header).toContain('hooks.test.ts "(#594)"');
+  });
+});

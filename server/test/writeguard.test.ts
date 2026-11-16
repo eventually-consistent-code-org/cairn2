@@ -1033,3 +1033,49 @@ describe("write guard: a script fed through a descriptor, a group or a process s
     }
   });
 });
+
+/**
+ * #594: bash 5.3 runs the commands in `${ cmd; }` and `${| cmd; }`, and the guard
+ * read the braces as a variable, so a read-only type's write inside them ran
+ * unjudged. shell-words.test.ts (#594) holds the reader against a real bash 5.3.
+ */
+describe("write guard: braces that hold commands are read like a `$(...)` (#594)", () => {
+  for (const where of ["root", "nested"] as const) {
+    it(`a read-only type's write inside the braces is refused, naming the file, from the ${where}`, () => {
+      const c = at(fixture(), where);
+      const write = `echo x > ${c.rel}src/x.ts`;
+      for (const line of [
+        `echo \${ ${write}; }`, `echo \${| ${write}; }`, `echo "\${ ${write}; }"`, `x=\${ ${write}; }`, `echo \${X:-\${ ${write}; }}`,
+        `echo \${\n${write}\n}`, `bash -c 'echo \${ ${write}; }'`,
+        // hostile: a `}` that is only a word closes nothing
+        `echo \${ echo }; ${write}; }`, `echo \${ echo "}"; ${write}; }`,
+      ]) {
+        const r = judge(c, sh(line));
+        expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(2);
+        expect(r.stderr, line).toContain("src/x.ts");
+      }
+    });
+
+    it(`twins: braces that read, the write as text, and a parameter expansion pass, from the ${where}`, () => {
+      const c = at(fixture(), where);
+      for (const line of [`echo \${ cat ${c.rel}seed.txt; }`, `echo '\${ echo x > ${c.rel}src/x.ts; }'`, "echo ${VAR} ${VAR:-x} ${#VAR} ${VAR: -1}",
+        `echo "\${VAR:- echo x }"`]) {
+        const r = judge(c, sh(line));
+        expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(0);
+      }
+    });
+  }
+
+  it("braces left open at the end of the line are refused unread", () => {
+    const c = at(fixture(), "root");
+    for (const line of ["echo ${ echo x > src/x.ts", "echo ${ cat seed.txt }"]) {
+      const r = judge(c, sh(line));
+      expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(2);
+    }
+  });
+
+  it("control: a `$(...)` holding the write was refused before and still is", () => {
+    const c = at(fixture(), "root");
+    expect(judge(c, sh("echo $(echo x > src/x.ts)")).status).toBe(2);
+  });
+});

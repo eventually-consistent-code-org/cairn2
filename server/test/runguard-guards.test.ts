@@ -5085,3 +5085,89 @@ describe("run guard: a script fed through a process substitution, a descriptor o
     expect(header).not.toContain("a shell whose stdin is another descriptor or a process substitution");
   });
 });
+
+/**
+ * #594: bash 5.3 runs the commands in `${ cmd; }` and `${| cmd; }`, and the guard
+ * read the braces as a variable and never looked inside. shell-words.test.ts
+ * (#594) holds the reader against a real bash 5.3; this holds the guard.
+ */
+describe("run guard: braces that hold commands are judged like a `$(...)` (#594)", () => {
+  const RESET = "git reset --hard";
+
+  it("the issue's lines and their siblings are the reset, from the root and a nested folder", () => {
+    const { proj, home, sub } = lateClose();
+    for (const c of [
+      `echo \${ ${RESET}; }`, `echo \${| ${RESET}; }`,
+      // siblings: a tab, a newline, no space after the `|`, quoted, an assignment, a default, a
+      // `$(...)`, a heredoc, a nested shell, and the closers bash takes
+      `echo \${\t${RESET}; }`, `echo \${\n${RESET}\n}`, `echo \${|${RESET}; }`, `echo "\${ ${RESET}; }"`, `x=\${ ${RESET}; }`,
+      `echo \${X:-\${ ${RESET}; }}`, `echo $(echo \${ ${RESET}; })`, `cat <<EOF\n\${ ${RESET}; }\nEOF`, `bash -c 'echo \${ ${RESET}; }'`,
+      `: \${ ${RESET};}`, `echo \${ if true; then ${RESET}; fi }`, `echo \${ { ${RESET}; } }`, `echo \${ (${RESET}) }`,
+    ]) {
+      for (const cwd of [proj, sub]) {
+        const r = guard(proj, home, c, {}, cwd);
+        expect(r.status, `${JSON.stringify(c)} from ${cwd === sub ? "sub" : "root"}\n${r.stderr}`).toBe(2);
+        expect(r.stderr, c).toContain(RESET);
+      }
+    }
+  }, 120_000);
+
+  it("hostile: a `}` that is only a word closes nothing, a second pair of braces, and a flag the braces build", () => {
+    const { proj, home } = lateClose();
+    for (const c of [
+      `echo \${ echo }; ${RESET}; }`, `echo \${ echo "}"; ${RESET}; }`, `echo \${ echo }x; ${RESET}; }`, `echo \${ true; } \${ ${RESET}; }`,
+      `echo \${ echo \${ ${RESET}; }; }`, `echo \${ f() { ${RESET}; }; f; }`, `X=\${ ${RESET}; } ls`,
+    ]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, c).toContain(RESET);
+    }
+    // the flag comes out of the braces: unspelled, as `git reset $(echo --hard)` is
+    for (const c of ["git reset ${ echo --hard; }", "git reset $(echo --hard)"]) {
+      expect(guard(proj, home, c).status, c).toBe(2);
+    }
+    // and a force push inside them is refused by name
+    const push = guard(proj, home, "echo ${ git push --force origin main; }");
+    expect(push.status, push.stderr).toBe(2);
+    expect(push.stderr).toContain("git push --force");
+  }, 60_000);
+
+  it("braces left open at the end of the line are refused unread", () => {
+    const { proj, home } = lateClose();
+    for (const c of [`echo \${ ${RESET}`, `echo \${ ${RESET} }`, `echo "\${ ${RESET} }"`, `echo \${| ${RESET} }`]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, c).toContain("unclosed at its end");
+    }
+  });
+
+  it("controls: a `$(...)` and a backtick holding the reset were refused before and still are", () => {
+    const { proj, home } = lateClose();
+    for (const c of [`echo $(${RESET})`, `echo "$(${RESET})"`, `echo \`${RESET}\``]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${c}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, c).toContain(RESET);
+    }
+  });
+
+  it("twins: braces holding a read, the reset as text, and every kind of parameter expansion pass", () => {
+    const { proj, home, sub } = lateClose();
+    for (const c of [
+      "echo ${ git status; }", "echo ${| git log -1; }", `echo '\${ ${RESET}; }'`, `echo \\\${ ${RESET}\\; }`,
+      "echo ${VAR} ${VAR:-x} ${#VAR} ${!VAR} ${VAR/a/b} ${VAR: -1}", "echo ${VAR:1:2} ${VAR: 1 : 2} ${VAR%.*} ${VAR##*/} ${ARR[@]} ${#ARR[@]}",
+      `echo "\${VAR:- ${RESET} }"`, `echo \${VAR:-${RESET}; }`, 'echo "see ${ISSUE: -3}"',"echo ${ echo a; }}; git status",
+    ]) {
+      for (const cwd of [proj, sub]) {
+        const r = guard(proj, home, c, {}, cwd);
+        expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(0);
+      }
+    }
+  }, 60_000);
+
+  it("the header says which `${` runs commands, where that is asserted, and what the older shells do", () => {
+    const header = readFileSync(RUNGUARD, "utf8").replace(/\n\s*\*/g, " ").replace(/\s+/g, " ");
+    expect(header).toContain("So do braces that hold commands (#594)");
+    expect(header).toContain('runguard-guards.test.ts "(#594)"');
+    expect(header).toContain("A claim, dated 2026-11-16, checked on this machine: bash 3.2 and zsh 5.9");
+  });
+});
