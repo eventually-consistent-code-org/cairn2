@@ -20,7 +20,7 @@ import {
 // @ts-expect-error untyped hook module
 } from "../../hooks/scripts/shell-words.mjs";
 // @ts-expect-error untyped hook module
-import { writtenPaths, isWrittenVar, carriesCommand } from "../../hooks/scripts/shell-words.mjs";
+import { writtenPaths, isWrittenVar, carriesCommand, setHere } from "../../hooks/scripts/shell-words.mjs";
 
 type Seg = { words: string[]; redirects: string[]; heredocs: Array<{ delim: string; body: string; quoted: boolean }> };
 
@@ -835,6 +835,18 @@ describe("writtenPaths: the variables whose value is a file a program writes (#5
     for (const name of ["FOO", "PATH", "GIT_PAGER", "GIT_CURL_VERBOSE", "BASH_XTRACEFD", "PS4", "PYTHONSTARTUP"]) {
       expect(isWrittenVar(name), name).toBe(false);
     }
+  });
+
+  it("setHere hands back every value a command sets for the names asked for, a switch and an empty one too (#596)", () => {
+    const exec = (n: string) => n === "GIT_EXEC_PATH";
+    expect(setHere(["GIT_EXEC_PATH=/x", "FOO=1"], ["git", "status"], exec)).toEqual([at("GIT_EXEC_PATH", "/x")]);
+    expect(setHere(["GIT_EXEC_PATH="], ["git", "status"], exec)).toEqual([at("GIT_EXEC_PATH", "")]);
+    expect(setHere([], ["export", "GIT_EXEC_PATH=/x"], exec)).toEqual([at("GIT_EXEC_PATH", "/x")]);
+    expect(setHere([], ["export", "GIT_EXEC_PATH"], exec)).toEqual([at("GIT_EXEC_PATH", null)]);
+    // a bare name among a command's own words is a word, never a declaration
+    expect(setHere([], ["echo", "GIT_EXEC_PATH", "GIT_EXEC_PATH=/x"], exec)).toEqual([]);
+    expect(setHere(["GIT_EXEC_PATH+=/x", "GIT_EXEC_PATH[0]=/x"], [], exec)).toEqual([]);
+    expect(setHere(undefined, undefined, exec)).toEqual([]);
   });
 
   it("carriesCommand says which names the table beside this one reads as a command line", () => {

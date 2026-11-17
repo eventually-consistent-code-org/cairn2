@@ -938,6 +938,10 @@ describe("a variable that names a file a program writes is judged as that write 
       ["FOO=hooks/hooks.json; export FOO; sometool", "FOO=hooks/hooks.json; sometool"],
       // a prefix on a shell is in the environment of what the shell runs
       ["FOO=hooks/hooks.json sh -c sometool", "FOO=hooks/hooks.json sh -c 'cat notes.txt'"],
+      // and a program the command starts for itself, a pager here, finds it there too
+      ["FOO=hooks/hooks.json GIT_PAGER=sometool git log", "FOO=hooks/hooks.json GIT_PAGER=cat git log"],
+      // the shell expands no pattern in a value: a star is a star
+      ["DEBUG=hooks/* node app.js", "DEBUG=* node app.js"],
     ]) {
       expect(guard(P, write), write).toBe(2);
       expect(guard(P, twin), twin).toBe(0);

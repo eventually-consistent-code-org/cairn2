@@ -2328,7 +2328,11 @@ a word: handed to a program that is not a known reader
 (`LOG_FILE=hooks/hooks.json node server.js`) it is refused, and handed
 to a reader or kept by the shell (`F=hooks/hooks.json; cat "$F"`) it
 passes. A variable a program reads code or config from (`BASH_ENV`,
-`NODE_OPTIONS=--require`) is not judged. A move of
+`NODE_OPTIONS=--require`) is not judged. A line that points git at a
+folder for its own programs (`GIT_EXEC_PATH=DIR`, `git --exec-path=DIR`,
+#596) would run whatever that folder holds under git's name, so it is
+refused unless the folder is the one the installed git reports; asking
+for that folder (`git --exec-path`) passes. A move of
 the whole tree to another commit (a branch switch, a merge, a pull) is
 judged by no word on the line and is not seen, which is why the ship
 gate lives outside the working tree. So does Claude Code writing that configuration itself:

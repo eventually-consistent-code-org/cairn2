@@ -730,7 +730,7 @@ export const pushWild = (inv) => pushArgs(inv).own.find((w) => inv.wild?.has(w) 
 /**
  * A git command's words (from `git` on, wrappers already peeled) as an
  * invocation: the -C directories in order, the -c and --config-env values,
- * --git-dir / --work-tree / --bare as `opts`, the subcommand, its args (cut
+ * --git-dir / --work-tree / --bare / --exec-path=DIR as `opts`, the subcommand, its args (cut
  * at a bare `--`), and the paths past that `--`, which are paths, not flags
  * -- `git checkout -- .` (#264). An inline `-c alias.<name>=<value>` naming
  * the subcommand is expanded in place (#430, resolveAlias), so `sub` is
@@ -770,6 +770,8 @@ export function parseInvocation(words, { aliases = true, env } = {}) {
     const where = /^--(git-dir|work-tree)(?:=(.*))?$/.exec(w);
     if (where) opts[where[1] === "git-dir" ? "GIT_DIR" : "GIT_WORK_TREE"] = where[2] ?? words[i + 1] ?? "";
     if (w === "--bare") opts.bare = true;
+    // --exec-path=DIR names the folder git runs its own programs from (#596); bare, it only prints that folder
+    if (w.startsWith("--exec-path=")) opts.execPath = w.slice(12);
     i += GIT_VALUE_OPTS.has(w) ? 2 : 1;
   }
   const rest = words.slice(i + 1);

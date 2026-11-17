@@ -371,6 +371,43 @@
  *   PYTHONSTARTUP, PERL5OPT, RUBYOPT, LD_PRELOAD) runs code the guards did
  *   not read; every one of those passes today.
  *
+ *   Git's exec path (#596): git looks in its exec path for the programs
+ *   behind its subcommands, so a line that names a folder as the exec path
+ *   (`GIT_EXEC_PATH=DIR`, `--exec-path=DIR`) runs whatever DIR holds under
+ *   a name every guard reads as an ordinary git command. Such a line is
+ *   refused unless DIR is the one folder the guard can vouch for: what the
+ *   installed git answers to `git --exec-path` with the variable emptied,
+ *   in any spelling; an empty value, which git reads as its own; or
+ *   `$(git --exec-path)` itself, on a line that changes no name. A folder
+ *   the guard can't spell is one it can't vouch for. The variable is judged
+ *   wherever the line sets it and on any command, the way a WRITTEN_VARS
+ *   name is, since npm, make and a script run git too. The bare option
+ *   passes: it prints the folder. So does `--exec-path DIR` in two words,
+ *   which git reads as the bare option, printing and running nothing after.
+ *   What the refusal stands on,
+ *   measured 2026-11-16 with git 2.56.1
+ *   and again by the test each run, with stand-ins that only print: a
+ *   git-foo in DIR runs for `git foo` by variable and by option, a
+ *   subcommand git ships as a script (submodule) comes from DIR too, one
+ *   built into git (status) does not, and DIR leads PATH for the aliases
+ *   git starts. The ruling is the coordinator's for wave 8 of phase 31.5,
+ *   the owner's to overrule (a dated claim, 2026-11-16). The cost, measured
+ *   the same day: no line in this repository or its tests names an exec
+ *   path as a folder to use, and of the 9,373 distinct Bash lines this
+ *   project's sessions ran, replayed before and after, none is newly
+ *   refused (one machine's transcripts, not a test). Asserted:
+ *   harnessguard-wrappers.test.ts "(#596)".
+ *
+ *   Not seen, dated 2026-11-16 (#596; pinned by harnessguard-wrappers.test.ts
+ *   "(#596)"): a GIT_EXEC_PATH the session's own environment holds, which
+ *   is no word of the line (git sets it for every hook and alias it runs);
+ *   a folder put first on PATH with a git-foo in it (`PATH=DIR:$PATH git
+ *   foo`) -- the guard reads the PATH assignment, and judges every word on
+ *   that line as an unknown program's (#556), but a line with no protected
+ *   word passes; a program a config key or variable names in the open (`-c
+ *   core.fsmonitor=/tmp/x`, `GIT_SSH=/tmp/x`), read as a command line that
+ *   spells no write (#586); `-c core.hooksPath=DIR`, by the decision of #465.
+ *
  *   The ship gate's own folders (#492): the hook git runs is a thin caller,
  *   so protecting the caller and not what it calls left the body an ordinary
  *   Edit away from running under the owner's identity at the next push.
@@ -614,7 +651,7 @@ import {
   ARG_SAFE, MAX_NEST, RUNNER_HOPS, SHELLS, UNREADABLE, WRAPPERS, assignVars, braceExpand, evalCommandString, expandAssigned, freshGuess, holdsBraceList, leftOpen, lineVars, literalHead,
   overBudget, pagerCommands, printedText, quoteWord, readBudget, runnerCommands, scriptSource, seedVars, shellCommandString,
   shellSegments, spellWords, stdinLines, suCommandString, toolCommandLines, tooDeep, unreadWhy, unwrap,
-  carriesCommand, isWrittenVar, writtenPaths,
+  carriesCommand, isWrittenVar, setHere, writtenPaths,
 } from "./shell-words.mjs";
 import { SHELL_ALIAS, aliasWords, carriedCommands, envConfig, parseInvocation, resolveAlias, runsCommand } from "./git-effects.mjs";
 import { projectRoots } from "./lib.mjs";
@@ -746,6 +783,13 @@ const HOOKS_POINTER_WORDS = /hookspath|include/;
 const WORK_TREE_KEY = "core.worktree";
 const WORK_TREE_WHAT = "the folder git writes its working tree into (core.worktree)";
 const WORK_TREE_WORDS = /core\.worktree|worktree\s*=/;
+// #596 -- the variable that names the folder git finds its own programs in
+// (`--exec-path=DIR` is the option), what a refusal calls it, and the one
+// value the shell computes that the guard can still vouch for: the installed
+// git's own answer.
+const EXEC_PATH_VAR = "GIT_EXEC_PATH";
+const EXEC_PATH_WHAT = "the folder git runs its own programs from (GIT_EXEC_PATH, --exec-path)";
+const EXEC_PATH_ASKED = /^(?:\$\(\s*git\s+--exec-path\s*\)|`\s*git\s+--exec-path\s*`)$/;
 // The variables that name the repository git reads a saved core.worktree from (#585).
 const GIT_REPO_VARS = ["GIT_DIR", "GIT_COMMON_DIR"];
 
@@ -1194,6 +1238,8 @@ const GIT_TOPS = new Map();
 const LINKS = [];
 let GIT_CONFIGS = [];
 let GIT_CONFIG_WHAT = HOOKS_PATH_WHAT;
+// Where the installed git says its own programs are (#596), asked once a run; "" when there is no git to ask.
+let GIT_EXEC = null;
 
 // Paths
 
@@ -3125,6 +3171,33 @@ function heldEnv(name, ctx) {
   return held === null || held === UNREADABLE ? [UNREADABLE] : [...held];
 }
 
+/**
+ * True when a value names the folder the installed git runs its own programs
+ * from, the only one the guard can vouch for (#596): empty (git then uses
+ * its own), `$(git --exec-path)` on a line that changed no name, or a path
+ * that resolves, in any spelling, to what `git --exec-path` answers with the
+ * variable emptied. Anything the guard can't spell, and any other folder,
+ * is one it can't vouch for; so is every folder when there is no git to ask.
+ */
+function vouchedExecPath(value, dir, ctx) {
+  if (value === "") return true;
+  if (EXEC_PATH_ASKED.test(value)) return !ctx.shadow?.all && !ctx.shadow?.names.has("git");
+  GIT_EXEC ??= askGit(["--exec-path"], ROOTS[0], { [EXEC_PATH_VAR]: "" });
+  const { raws, lost } = expandAssigned(value, ctx.vars, MAX_PLACES);
+  if (lost || !GIT_EXEC || !raws.length) return false;
+  return raws.every((one) => {
+    const r = expandVars(spellKnown(one, ctx.vars, ctx.shellDir ?? ctx.dir));
+    // a relative folder is never the installed one from a place the guard lost track of
+    if (/[$`]/.test(r) || (!isAbsolute(r) && isLost(dir))) return false;
+    return spellings(resolveIn(dir, r)).some((a) => spellings(resolve(GIT_EXEC)).some((b) => same(a, b)));
+  });
+}
+
+/** The hit for an exec path the guard can't vouch for (#596), named as the line spelled it. */
+function execPathHit(shown) {
+  return { raw: `${shown} (a folder git would run its own programs from)`, what: EXEC_PATH_WHAT };
+}
+
 /** True when `dir` is `tree` or a folder in it, in any spelling of either. */
 function inTree(tree, dir) {
   return spellings(tree).some((t) => spellings(dir).some((d) => holds(t, d)));
@@ -3299,6 +3372,10 @@ function gitTargets(args, seg, ctx, add, out) {
   const words = ctx.positional ? args.map((a) => a.replace(POSITIONAL, ctx.positional)) : args;
   const { inv, dir } = gitInvocation(words, ctx);
   const { sub } = inv;
+  // #596 -- `--exec-path=DIR` runs whatever DIR holds under git's name
+  if (inv.opts.execPath !== undefined && !vouchedExecPath(inv.opts.execPath, ctx.dir, ctx)) {
+    out.push(execPathHit(`--exec-path=${inv.opts.execPath}`));
+  }
   const rest = inv.paths.length ? [...inv.args, "--", ...inv.paths] : inv.args;
   // #585 -- the tree git writes into, however the line names it: asked once,
   // and only by a command that places a write
@@ -3890,6 +3967,10 @@ function writeTargets(seg, ctx) {
     }
     for (const x of writes) add(x);
   }
+  // #595 -- what this command's program finds in its environment, and so does
+  // any program it starts (a pager, an alias): the line's exports, a prefix
+  // out on the shell that runs it, and its own prefix
+  ctx = { ...ctx, handed: [...(ctx.handed ?? []), ...assigns] };
   // #315 -- a pager variable set here (PAGER=, MANPAGER=, GIT_PAGER= ...)
   // names a program man, git or gh runs: its value is a command line too
   for (const inner of pagerCommands(assigns, w0)) out.push(...deeper(inner, ctx));
@@ -3905,9 +3986,15 @@ function writeTargets(seg, ctx) {
       : held.flatMap((v) => writtenPaths([`${name}=${v}`], []).map((x) => x.value));
     for (const v of values) if (!DEVICE.test(v)) add(v);
   }
-  // #595 -- what this command's program finds in its environment: the line's
-  // exports, a prefix out on the shell that runs it, and its own prefix
-  ctx = { ...ctx, handed: [...(ctx.handed ?? []), ...assigns] };
+  // #596 -- GIT_EXEC_PATH set here points git, and whatever runs git under
+  // this command, at a folder for its own programs: refused unless it is the
+  // installed git's, wherever it is set, as a tabled variable is judged
+  for (const { name, value } of setHere(assigns, w0, (n) => n === EXEC_PATH_VAR)) {
+    const held = value === null ? ctx.vars?.get(name) : [value];
+    if (held === undefined) continue; // the session's own, which this line never set
+    const values = held === null || held === UNREADABLE ? [`$${name}`] : held;
+    for (const v of values) if (!vouchedExecPath(v, ctx.dir, ctx)) out.push(execPathHit(`${name}=${v}`));
+  }
   const w = xargs && w0.length ? withStdin(w0, xargs.args) : w0;
   if (!w.length) return out;
   const cmd = cmdName(w[0]); // `TEE` and `/BIN/RM` run tee and rm on a Mac (#295)

@@ -2082,17 +2082,27 @@ export function isWrittenVar(name) {
  * the caller's to look up. `assigns` and `words` are unwrap's.
  */
 export function writtenPaths(assigns, words) {
+  return setHere(assigns, words, isWrittenVar)
+    .filter(({ name, value }) => value === null || (value !== "" && !writtenRow(name)[1]?.test(value)));
+}
+
+/**
+ * Every { name, value } one command sets for the names `wanted` picks
+ * (#595, #596), wherever a command sets one: its prefix (env's own
+ * NAME=value words among them), alone on the line, or by export, declare,
+ * typeset, readonly or local. A name declared with no value (`export NAME`)
+ * comes back with `value: null`. `assigns` and `words` are unwrap's.
+ */
+export function setHere(assigns, words, wanted) {
   const declared = /^(export|declare|typeset|readonly|local)$/.test(words?.[0] ?? "") ? words.slice(1) : [];
   const out = [];
   for (const list of [assigns ?? [], declared]) {
     for (const a of list) {
       const eq = a.indexOf("=");
       const name = eq < 0 ? a : a.slice(0, eq);
-      const row = /^[A-Za-z_]\w*$/.test(name) ? writtenRow(name) : undefined;
-      if (!row) continue;
-      if (eq < 0) { if (list === declared) out.push({ name, value: null }); continue; }
-      const value = a.slice(eq + 1);
-      if (value !== "" && !row[1]?.test(value)) out.push({ name, value });
+      if (!/^[A-Za-z_]\w*$/.test(name) || !wanted(name)) continue;
+      if (eq >= 0) out.push({ name, value: a.slice(eq + 1) });
+      else if (list === declared) out.push({ name, value: null });
     }
   }
   return out;

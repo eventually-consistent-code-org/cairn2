@@ -599,6 +599,8 @@ describe("harness guard refuses a line that points git at a folder for its own p
       ["GIT_EXEC_PATH=/tmp/x make release", "GIT_AUTHOR_NAME=x make release"],
       ["git -C sub -c user.name=x --exec-path=/tmp/x foo", "git -C sub -c user.name=x status"],
       ["sudo -u root git --exec-path=/tmp/x foo", "sudo -u root git status"],
+      // after a cd the guard can't follow, the installed folder by its full path is still the installed folder
+      ['cd "$SOMEWHERE" && GIT_EXEC_PATH=src git foo', `cd "$SOMEWHERE" && GIT_EXEC_PATH=${INSTALLED} git status`],
     ]) {
       expect(guard(p, evil), evil).toBe(2);
       expect(guard(p, twin), twin).toBe(0);
