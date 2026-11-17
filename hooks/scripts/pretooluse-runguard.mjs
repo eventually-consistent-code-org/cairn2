@@ -211,8 +211,15 @@
  *   2>/dev/null` and `echo ... | bash 2>/dev/null` run what they are fed, and
  *   `bash < <(echo ...)` is fed like the pipe it is. Two spellings shells part
  *   over are read both ways: a `!` right after `>` (zsh's operator, and to bash
- *   a file named `!` with the next word still the command's), and a bare
- *   `{name}` (a redirect's own to bash 4.1 and later, a word to bash 3.2). A
+ *   a file named `!` with the next word still the command's), and a `{name}`
+ *   or `{name[n]}` right before a redirect (the redirect's own to bash 4.1 and
+ *   later, a word to bash 3.2): the reader hands on both readings of the line
+ *   (#597), to this guard and the other two alike, and the guard keeps no
+ *   reading of its own, as it did from #591. So `git stash {fd}>/dev/null
+ *   clear` is the `stash clear` a new bash runs, `bash -s {fd}< <(echo ...)`
+ *   the shell bash 3.2 feeds, and a `{fd}` with no redirect after it a word
+ *   to every bash, read once. Asserted by runguard-guards.test.ts "(#597)",
+ *   and against bash 3.2 and 5.3 by shell-words.test.ts "(#597)". A
  *   quoted redirect is text, and a digit glued to a word is that word's
  *   (`--hard2>x` hands git `--hard2`). Asserted by runguard-guards.test.ts
  *   "(#591)", line by line against /bin/bash with a stand-in git, and by the
@@ -470,6 +477,19 @@
  *   line above, and close with it (#531). What #583 left open here is read
  *   since #591 and #593: a redirect beside the feed, a process substitution
  *   on stdin, and a descriptor opened earlier on the line.
+ *   Not seen, dated 2026-11-17 (#599, by decision, the owner's ruling;
+ *   pinned by hooks.test.ts "(#599)"): a variable that makes a program load
+ *   code from a file -- BASH_ENV, ENV, NODE_OPTIONS=--require=<file> (and
+ *   --import, --loader), PYTHONSTARTUP, PERL5OPT, RUBYOPT, LD_PRELOAD,
+ *   DYLD_INSERT_LIBRARIES, GIT_CONFIG_GLOBAL and GIT_CONFIG_SYSTEM naming a
+ *   config file (which can carry aliases and program-naming keys), and a
+ *   folder put first on PATH (`PATH=/tmp/x:$PATH git foo` runs a git-foo
+ *   from it). The guard judges what a line spells and cannot judge code it
+ *   never read: this is the `bash x.sh` line above, reached another way,
+ *   and each such line passes. The opt-in sandbox recipe (docs/sandbox.md,
+ *   #567) is the answer for a write to a protected place by such code; a
+ *   reset or a push it runs is work the recipe does not cover either, as
+ *   that page says.
  *
  *   Which tools (#310): the Bash tool's command, and the same line from any
  *   other tool -- an MCP server's shell tool -- found by its input's fields:
@@ -592,25 +612,6 @@ function substitutionText(body, vars, inherit) {
  */
 function carriedLines(inv) {
   return carriedCommands(inv).map((c) => c.line ?? (c.words.length === 1 ? c.words[0] : c.words.map(quoteWord).join(" ")));
-}
-
-// A bare `{name}` word: right before a redirect, bash 4.1 and later take it for
-// the redirect's own (`{fd}>file`), and bash 3.2 for a word of the command (#591).
-const REDIRECT_NAME = /^\{[A-Za-z_]\w*\}$/;
-
-/**
- * The ways a segment's words read (#591): as typed, and with every bare,
- * unquoted `{name}` gone, since which it is depends on the bash that runs the
- * line. So `git stash {fd}>/dev/null clear` is read as the `stash clear` a new
- * bash runs, and `echo ... | bash {fd}>/dev/null` as a shell reading stdin. The
- * reader hands over no word's place beside its redirect, so a `{name}` with no
- * redirect after it is read both ways too: the cheaper side.
- */
-function namedReadings(seg) {
-  const named = seg.words.map((w, k) => REDIRECT_NAME.test(w) && !seg.quotes?.[k]);
-  if (!named.some(Boolean)) return [seg];
-  const keep = (list) => list.filter((_, k) => !named[k]);
-  return [seg, { ...seg, words: keep(seg.words), quotes: keep(seg.quotes ?? []) }];
 }
 
 // The session-wide escape for the always-on destructive refusals. Same shape
@@ -746,9 +747,8 @@ function readLine(line) {
       const firstStep = out.steps.length;
       const stepsRead = [];
       const foldSteps = () => out.steps.splice(firstStep).forEach((moves, k) => { stepsRead[k] ||= moves; });
-      // #591 -- and one more set of readings where a `{name}` may be a redirect's own, never a word
-      const spellings = namedReadings(seg).flatMap((s) => spellWords(s, vars, { wild: inherit.wild }));
-      for (const { words: spelled, wild, open } of spellings) {
+      // (#597: a `{name}` before a redirect is read both ways by the reader, which hands on a line of segments for each)
+      for (const { words: spelled, wild, open } of spellWords(seg, vars, { wild: inherit.wild })) {
         foldSteps();
         // Assignments and wrappers come off the front, flag values and all, so
         // `/usr/bin/sudo -u root git reset --hard` is still git (#270) -- and

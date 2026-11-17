@@ -2272,3 +2272,194 @@ describe("seeded lines: a reset bash ran from braces that hold commands is one t
     expect(ran).toBeGreaterThan(FUNSUB_BASH ? COUNT / 10 : 0);
   }, 120_000);
 });
+
+/**
+ * #597: a `{name}` standing right before a redirect operator is the redirect's own
+ * to a bash from 4.1 (it opens a free descriptor and puts its number in `name`),
+ * and a word of the command to bash 3.2. The run guard read it both ways since
+ * #591, by dropping the word itself; the harness and write guards read through
+ * the reader alone and took `{fd}` for a shell's script path. The root: the
+ * reader hands every guard both readings, as it does for `>!` and for an old
+ * bash's `$(`. Real bash decides, the newer one where it is installed (NEW_BASH)
+ * and macOS's 3.2 where that is (OLD_BASH).
+ */
+const BASH_MAJOR = (exe: string): number => Number(spawnSync(exe, ["-c", "echo ${BASH_VERSINFO[0]}"], { encoding: "utf8" }).stdout);
+
+describe("a `{name}` right before a redirect is the redirect's own to a new bash, and a word to an old one (#597)", () => {
+  // the issue's line, then the siblings: the copy written every way, each feed on the
+  // descriptor, every operator the name can stand before, a wrapped line, a wrapper
+  const FED_NEW = [
+    "bash {fd}<<< 'echo TAIL' <&$fd", "bash {fd}<<< 'echo TAIL' <&${fd}", "sh {fd}<<< 'echo TAIL' 0<&$fd", "bash {fd}<<< 'echo TAIL' 0>&$fd",
+    "bash {fd}<<EOF <&$fd\necho TAIL\nEOF", "bash {fd}< <(echo echo TAIL) <&$fd", "bash {fd}\\\n<<< 'echo TAIL' <&$fd",
+    "bash {fd}>/dev/null <<< 'echo TAIL'", "bash {fd}>>/dev/null <<< 'echo TAIL'", "bash {fd}>|/dev/null <<< 'echo TAIL'",
+    "bash {fd}<>/dev/null <<< 'echo TAIL'", "bash {fd}>&2 <<< 'echo TAIL'", "bash {fd}<&0 <<< 'echo TAIL'", "bash {fd}</dev/null <<< 'echo TAIL'",
+    "echo echo TAIL | bash {fd}>/dev/null", "env {fd}>/dev/null bash <<< 'echo TAIL'", "{ bash <&$fd; } {fd}<<< 'echo TAIL'",
+    // hostile, which the issue did not name: the name is an array element, which a bash from 4.1 takes as well
+    "bash {a[0]}>/dev/null <<< 'echo TAIL'", 'bash {a["0"]}>/dev/null <<< \'echo TAIL\'', "bash {a[$z]}>/dev/null <<< 'echo TAIL'",
+  ];
+  // an array element read back is a descriptor only the shell can work out: refused
+  const LOST_NEW = ["bash {a[0]}<<< 'echo TAIL' <&${a[0]}"];
+  // hostile the other way: to bash 3.2 the name is a word and the feed lands on stdin, so `-s` reads it
+  const FED_OLD = ["bash -s {fd}< <(echo echo TAIL)", "bash -s {fd}<<< 'echo TAIL'", "bash -s {fd}<<EOF\necho TAIL\nEOF"];
+  // a command a new bash runs once the name is no word of it
+  const STANDS_NEW = ["{fd}>/dev/null echo TAIL", "{out}>>/dev/null echo TAIL", "{fd}<&0 echo TAIL", "{a[0]}>/dev/null echo TAIL"];
+  // a word to every bash: quoted, apart from the operator, glued to more text, a brace list, no name
+  const WORDS = [
+    "bash '{fd}'<<< 'echo TAIL'", 'bash "{fd}"<<< \'echo TAIL\'', "bash {fd} <<< 'echo TAIL'", "bash x{fd}<<< 'echo TAIL'",
+    "bash {a,b}<<< 'echo TAIL'", "bash {1x}<<< 'echo TAIL'", "bash \\{fd}<<< 'echo TAIL'", "bash {a[0]x}<<< 'echo TAIL'",
+  ];
+
+  it("the issue's line and its siblings: a new bash runs the tail it was fed, and every guard's read holds it as a line", () => {
+    for (const line of FED_NEW) {
+      expect(ranTail(line), JSON.stringify(line)).toBe(NEW_BASH);
+      expect(fedTail(line), JSON.stringify(line)).toEqual(ALL_READ);
+    }
+    for (const line of LOST_NEW) {
+      expect(ranTail(line), JSON.stringify(line)).toBe(NEW_BASH);
+      expect(fedTail(line), JSON.stringify(line)).toEqual(ALL_UNREAD);
+    }
+  });
+
+  it("hostile: to bash 3.2 the name is a word and the feed is stdin's, and that reading holds the tail too", () => {
+    for (const line of FED_OLD) {
+      expect(ranTail(line), JSON.stringify(line)).toBe(OLD_BASH);
+      expect(fedTail(line), JSON.stringify(line)).toEqual(ALL_READ);
+    }
+  });
+
+  it("a command left standing once the name is the redirect's is read as that command", () => {
+    for (const line of STANDS_NEW) {
+      expect(ranTail(line), JSON.stringify(line)).toBe(NEW_BASH);
+      expect(tailRead(line), JSON.stringify(line)).toEqual(ALL_READ);
+    }
+  });
+
+  it("twins: a name that is a word to every bash names the script's file, and the feed is its data", () => {
+    for (const line of WORDS) {
+      expect(ranTail(line), JSON.stringify(line)).toBe(false);
+      expect(fedTail(line), JSON.stringify(line)).toEqual(ALL_MISSED);
+    }
+  });
+
+  it("the words: the name comes off in one reading and stays in the other, before every operator", () => {
+    for (const read of Object.values(GUARD_READS)) {
+      for (const op of [">/dev/null", ">>log", ">|log", ">&2", ">&-", "<in", "<<< x", "<&0", "<&-", "<>rw", "> log"]) {
+        expect(words(`echo a {fd}${op} b`, read), op).toEqual([["echo", "a", "b"], ["echo", "a", "{fd}", "b"]]);
+      }
+      expect(words("echo a {arr[0]}>log b", read)).toEqual([["echo", "a", "b"], ["echo", "a", "{arr[0]}", "b"]]);
+      // the descriptor is kept under its name on the reading that opens it, and is stdin's on the other
+      const segs = shellSegments("exec {fd}<<< 'x y'; bash <&$fd", read) as FedSeg[];
+      expect(segs.map((s) => s.words)).toEqual([["exec"], ["bash"], ["exec", "{fd}"], ["bash"]]);
+      expect(segs[1].feeds).toEqual([{ from: "$fd" }]);
+      expect(segs[1].fds).toContainEqual({ fd: "$fd", text: "x y" });
+      const [, old] = shellSegments("bash -s {fd}< <(echo x y)", read) as FedSeg[];
+      expect(old.words).toEqual(["bash", "-s", "{fd}"]);
+      expect(old.feeds).toEqual([{ sub: "echo x y" }]);
+      // a write through the name: the target is the redirect's on both readings
+      expect((shellSegments("echo x {fd}>out.txt", read) as Seg[]).map((s) => s.redirects)).toEqual([["out.txt"], ["out.txt"]]);
+    }
+  });
+
+  it("controls: braces of every other kind read exactly as before, once", () => {
+    for (const read of Object.values(GUARD_READS)) {
+      for (const [line, want] of [
+        ["echo {a,b}", [["echo", "{a,b}"]]], ["cp file{,.bak}", [["cp", "file{,.bak}"]]], ["mkdir -p src/{a,b}", [["mkdir", "-p", "src/{a,b}"]]],
+        ["cat {fd}", [["cat", "{fd}"]]], ["cp {fd} out.txt", [["cp", "{fd}", "out.txt"]]], ["echo {fd} > out.txt", [["echo", "{fd}"]]],
+        ['echo "{fd}">out.txt', [["echo", "{fd}"]]], ["echo a{fd}>out.txt", [["echo", "a{fd}"]]], ["echo {a,b}>out.txt", [["echo", "{a,b}"]]],
+        ["echo {1..5}>out.txt", [["echo", "{1..5}"]]], ["echo {}>out.txt", [["echo", "{}"]]], ["find . -exec cat {} \\;", [["find", ".", "-exec", "cat", "{}", ";"]]],
+        ["echo ${fd}>out.txt", [["echo", "${fd}"]]], ["echo {fd}<(ls)", [["echo", "{fd}<(ls)"], ["ls"]]],
+        // `&>` takes no name: `{fd}` is a word of the command to every bash
+        ["echo {fd}&>out.txt", [["echo", "{fd}"]]],
+      ] as Array<[string, string[][]]>) {
+        expect(words(line, read), line).toEqual(want);
+      }
+    }
+  });
+});
+
+/**
+ * The seeded differential for #597, beside the ones for #593 and #594: lines built
+ * from the same quoting characters and from a `{name}` before every redirect
+ * operator, with the hard reset fed to a shell through the named descriptor, left
+ * standing once the name comes off, or fed to a shell bash 3.2 runs with the name
+ * as a word. Each runs in every installed bash with a stand-in `git` on PATH, in a
+ * temp folder. A reset a bash ran has to be in what `judged` hands a guard, or the
+ * line has to be refused. Fixed seed, fixed count. Only a bash from 4.1 takes the
+ * name for the redirect's, so on a machine without one this reaches bash 3.2's
+ * reading alone, and says so (NEW_BASH).
+ */
+describe("seeded lines: a reset bash ran past a `{name}` before a redirect is one the reader handed on (#597)", () => {
+  const SEED = 597;
+  const COUNT = 300;
+  const RESET = "git reset --hard";
+  const NOISE = ["'", '"', "\\", "$", "{", "}", "(", ")", "`", "#", ";", "&&", "||", "a", "E", "$(", "${", ":-", "=", "|", " ", " ", "\n", "x",
+    // the shapes of the issue
+    "{fd}", "{fd}>", "{fd}<", "<&$fd", "{a[0]}>", "{fd} ", "{out}>>", "{fd}<<<"];
+  const OPENS = [`exec {fd}<<< '${RESET}'`, `exec {fd}<<EOF\n${RESET}\nEOF\n`, `exec {fd}< <(echo ${RESET})`, `exec {fd}<<< "${RESET}"`,
+    `exec {x}<<< '${RESET}'; exec {fd}<&$x`, "exec {fd}<<< 'true'", "exec {fd}>/dev/null", `exec {fd} <<< '${RESET}'`];
+  const READS = ["bash <&$fd", "bash 0<&$fd", "sh <&${fd}", 'bash <&"$fd"', "bash <&$fd-", "bash 0>&$fd", "bash -s <&$fd", "{ bash; } <&$fd",
+    "(bash <&$fd)", "cat <&$fd | bash", "bash -c 'bash <&$fd'", "cat <&$fd", "bash <&$x", "true"];
+  const ALONE = [`bash {fd}<<< '${RESET}' <&$fd`, `bash {fd}<<< '${RESET}' 0<&\${fd}`, `bash {fd}>/dev/null <<< '${RESET}'`,
+    `echo ${RESET} | bash {fd}>/dev/null`, `bash -s {fd}< <(echo ${RESET})`, `bash -s {fd}<<< '${RESET}'`, "git reset {fd}>/dev/null --hard",
+    "git {fd}>/dev/null reset --hard", `{fd}>/dev/null ${RESET}`, `bash {fd}>>/dev/null -c '${RESET}'`, `bash {fd}<&0 <<< '${RESET}'`,
+    `bash {a[0]}>/dev/null <<< '${RESET}'`, `bash {fd}<>/dev/null <<< '${RESET}'`, `${RESET} {fd}>&2`,
+    `cat {fd}<<< '${RESET}'`, `bash '{fd}'<<< '${RESET}'`, `bash {fd} <<< '${RESET}'`, `${RESET}`];
+
+  it(`seed ${SEED}, ${COUNT} lines: none is missed, and each bash ran the reset in enough of them to mean it`, () => {
+    // mulberry32: the same lines on every machine
+    let state = SEED;
+    const rand = () => {
+      state = (state + 0x6d2b79f5) | 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const pick = (from: string[]) => from[Math.floor(rand() * from.length)];
+    const noise = (most: number) => {
+      let s = "";
+      for (let k = Math.floor(rand() * (most + 1)); k > 0; k--) s += pick(NOISE);
+      return s;
+    };
+    const SEPS = ["; ", "\n", " && ", "; true; "];
+    const FORMS = [
+      () => `${pick(OPENS)}${pick(SEPS)}${pick(READS)}`,
+      () => `echo ${noise(3)}; ${pick(OPENS)}${pick(SEPS)}${pick(READS)}`,
+      () => `${pick(ALONE)}`,
+      () => `echo ${noise(4)}; ${pick(ALONE)}`,
+      () => `${pick(ALONE)} ${noise(2)}`,
+      () => `${pick(ALONE)}${pick(SEPS)}${pick(ALONE)}`,
+    ];
+    const cwd = mkdtempSync(join(tmpdir(), "cairn-597-seeded-"));
+    const bins = TAIL_BASHES.map((exe) => {
+      const bin = mkdtempSync(join(tmpdir(), "cairn-597-seeded-bin-"));
+      writeFileSync(join(bin, "git"), '#!/bin/sh\necho "git $*" >> "$MARK"\n');
+      chmodSync(join(bin, "git"), 0o755);
+      // the shell a line starts is the bash under test, by both names, and `cat` is the real one
+      for (const name of ["bash", "sh"]) symlinkSync(exe, join(bin, name));
+      symlinkSync("/bin/cat", join(bin, "cat"));
+      return bin;
+    });
+    const missed: string[] = [];
+    const ran = TAIL_BASHES.map(() => 0);
+    for (let n = 0; n < COUNT; n++) {
+      const line = FORMS[Math.floor(rand() * FORMS.length)]();
+      for (const [k, exe] of TAIL_BASHES.entries()) {
+        const mark = join(bins[k], `ran.${n}`);
+        spawnSync(exe, ["--norc", "--noprofile", "-c", line], {
+          cwd, input: "", timeout: 2000, stdio: ["pipe", "ignore", "ignore"], env: { PATH: bins[k], HOME: cwd, MARK: mark },
+        });
+        if (!existsSync(mark) || !readFileSync(mark, "utf8").split("\n").includes(RESET)) continue;
+        ran[k]++;
+        for (const [name, read] of Object.entries(GUARD_READS)) {
+          const all = judged(line, read);
+          if (all !== null && !all.includes(RESET)) missed.push(`${name} (${exe}): ${JSON.stringify(line)}`);
+        }
+      }
+    }
+    expect(missed).toEqual([]);
+    // a run that stopped reaching a bash, or whose stand-in never ran, would pass above forever:
+    // a bash that takes the name runs the reset in most of these lines, bash 3.2 in the few where the name is a word
+    expect(TAIL_BASHES.length).toBeGreaterThan(0);
+    for (const [k, exe] of TAIL_BASHES.entries()) expect(ran[k], exe).toBeGreaterThan(BASH_MAJOR(exe) >= 5 ? COUNT / 5 : COUNT / 30);
+  }, 120_000);
+});

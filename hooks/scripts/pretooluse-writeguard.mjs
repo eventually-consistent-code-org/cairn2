@@ -82,7 +82,13 @@
  *   opened, a coprocess, and a shell after an `exec` that re-points the
  *   line's stdin. Asserted: writeguard.test.ts "(#593)". The body of bash
  *   5.3's `${ cmd; }` and `${| cmd; }` is read as a `$(...)`'s is (#594;
- *   asserted: writeguard.test.ts "(#594)"). TEXT_ARGS names the programs whose words are code or text,
+ *   asserted: writeguard.test.ts "(#594)"). A `{name}` right before a
+ *   redirect operator is read both ways (#597): the redirect's own to a bash
+ *   from 4.1, so `sh {fd}<<< '...' <&$fd` is a shell fed the here-string, and
+ *   a word to bash 3.2, where the feed is stdin's -- the reader's two
+ *   readings of the line (shell-words.mjs, `plainName`), with no reading kept
+ *   here. Asserted: writeguard.test.ts "(#597)", and against both bashes by
+ *   shell-words.test.ts "(#597)". TEXT_ARGS names the programs whose words are code or text,
  *   never a line (`awk '$1 > 5'` passes); a quoted argument of a program off
  *   that list reads as a line, so `npx x --grep 'a > b'` is refused, visibly,
  *   by decision (asserted: "an unknown program's quoted argument").
@@ -112,6 +118,15 @@
  *     (`eval "$CMD"`, the #291 decision); a command word the shell computes
  *     (`$(which tee) x`); a git alias that runs a shell (`git -c alias.x=!...`),
  *     since git's words are text here. Pinned: "the Not seen shapes stay passing".
+ *   - dated 2026-11-17 (#599, by decision, the owner's ruling; pinned by
+ *     hooks.test.ts "(#599)"): a variable that makes a program load code
+ *     from a file -- BASH_ENV, ENV, NODE_OPTIONS=--require=<file> (and
+ *     --import, --loader), PYTHONSTARTUP, PERL5OPT, RUBYOPT, LD_PRELOAD,
+ *     DYLD_INSERT_LIBRARIES, GIT_CONFIG_GLOBAL and GIT_CONFIG_SYSTEM naming a
+ *     config file, and a folder put first on PATH. It is the script-by-name
+ *     line above, reached another way: the guard judges what a line spells,
+ *     never code it did not read. The answer for the class is the opt-in
+ *     sandbox recipe (docs/sandbox.md, #567).
  *   - an MCP file tool (a desktop-commander write_file): the matcher is the
  *     issue's four core tools; the harness guard's path-field reading can
  *     be added under `mcp__.*` by a later issue.

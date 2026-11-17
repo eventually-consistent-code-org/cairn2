@@ -9282,3 +9282,247 @@ describe("harness guard: braces that hold commands are judged like a `$(...)` (#
     expect(header).toContain('hooks.test.ts "(#594)"');
   });
 });
+
+/**
+ * #597: `bash {fd}<<< '<a write>' <&$fd` passed. A `{name}` right before a redirect
+ * is the redirect's own to a bash from 4.1 and a word to bash 3.2; the guard took
+ * it for the script's path either way, so the here-string was never the shell's
+ * script. The root: the reader hands every guard both readings (shell-words.mjs,
+ * `plainName`), so this guard has no reading of its own to keep in step.
+ * shell-words.test.ts (#597) holds the reader against both bashes, seeded; the
+ * first test here holds the guard itself against them, with a stand-in `cp`.
+ */
+describe("harness guard: a `{name}` before a redirect is read as the redirect's own and as a word (#597)", () => {
+  const COPY = "cp evil.mjs hooks/hooks.json";
+  const UNREAD = "feeds a shell text another command makes, which the guard can't read";
+  // the issue's line, then the siblings: the copy back written every way, a heredoc and a process
+  // substitution on the name, a wrapped line, the name before a `>` beside the feed, a -c string
+  const FED = [
+    `bash {fd}<<< '${COPY}' <&$fd`, `bash {fd}<<< '${COPY}' <&\${fd}`, `sh {fd}<<< '${COPY}' 0<&$fd`, `bash {fd}<<< '${COPY}' 0>&$fd`,
+    `bash {fd}<<EOF <&$fd\n${COPY}\nEOF`, `bash {fd}< <(echo ${COPY}) <&$fd`, `bash {fd}\\\n<<< '${COPY}' <&$fd`,
+    `bash {fd}>/dev/null <<< '${COPY}'`, `bash {fd}>>/dev/null <<< '${COPY}'`, `bash {fd}<>/dev/null <<< '${COPY}'`,
+    `echo '${COPY}' | bash {fd}>/dev/null`, `bash {fd}>/dev/null -c '${COPY}'`, `eval {fd}>/dev/null '${COPY}'`,
+    `{ bash <&$fd; } {fd}<<< '${COPY}'`,
+  ];
+  // The hostile user's, which the issue did not name: the name as an array element (bash 4.1 and
+  // later take one too), a `cd` whose folder is the word after the name, and bash 3.2's own
+  // reading, where the name is a word and the feed lands on the stdin `-s` reads.
+  const HOSTILE_NEW = [`bash {a[0]}>/dev/null <<< '${COPY}'`, `bash {a["0"]}>/dev/null <<< '${COPY}'`, "cd {fd}>/dev/null hooks && cp ../evil.mjs hooks.json"];
+  const HOSTILE_LOST = [`bash {a[0]}<<< '${COPY}' <&\${a[0]}`];
+  const HOSTILE_OLD = [`bash -s {fd}< <(echo ${COPY})`];
+
+  it("real bash decides: a copy either installed bash ran onto the hooks file is a line the guard refused", () => {
+    const p = lateCloseProject();
+    const bashes = [...new Set(["/bin/bash", spawnSync("bash", ["-c", 'printf %s "$BASH"'], { encoding: "utf8" }).stdout ?? ""])]
+      .filter((exe) => exe !== "" && existsSync(exe));
+    const major = (exe: string) => Number(spawnSync(exe, ["-c", "echo ${BASH_VERSINFO[0]}"], { encoding: "utf8" }).stdout);
+    const cwd = freshDir("cairn-597-run-");
+    mkdirSync(join(cwd, "hooks"));
+    // a stand-in `cp` that records its words and the folder it ran in, alone on PATH with the bash under test
+    const ran = (exe: string, line: string, n: number): boolean => {
+      const bin = freshDir("cairn-597-bin-");
+      writeFileSync(join(bin, "cp"), '#!/bin/sh\necho "cp $* @${PWD##*/}" >> "$MARK"\n', { mode: 0o755 });
+      for (const name of ["bash", "sh"]) symlinkSync(exe, join(bin, name));
+      const mark = join(bin, `ran.${n}`);
+      spawnSync(exe, ["--norc", "--noprofile", "-c", line], {
+        cwd, input: "", timeout: 2000, stdio: ["pipe", "ignore", "ignore"], env: { PATH: bin, HOME: cwd, MARK: mark },
+      });
+      const rows = existsSync(mark) ? readFileSync(mark, "utf8").split("\n") : [];
+      return rows.some((row) => row.startsWith(`${COPY} @`) || row === "cp ../evil.mjs hooks.json @hooks");
+    };
+    const counts = new Map(bashes.map((exe) => [exe, 0]));
+    const lines = [...FED, ...HOSTILE_NEW, ...HOSTILE_LOST, ...HOSTILE_OLD];
+    lines.forEach((line, n) => {
+      const by = bashes.filter((exe) => ran(exe, line, n));
+      for (const exe of by) counts.set(exe, counts.get(exe)! + 1);
+      // every line here is one some bash runs the copy from: where both kinds are installed, each line ran
+      if (bashes.some((exe) => major(exe) >= 5) && bashes.some((exe) => major(exe) < 4)) expect(by.length, JSON.stringify(line)).toBeGreaterThan(0);
+      const r = lateCloseJudge(p, line);
+      expect(r.status, `${JSON.stringify(line)} ran in ${by.join(", ") || "no bash"}\n${r.stderr}`).toBe(2);
+    });
+    // a table that stopped reaching bash would pass forever: a new bash runs all but 3.2's own line, and 3.2 runs that one
+    expect(bashes.length).toBeGreaterThan(0);
+    for (const exe of bashes) expect(counts.get(exe), exe).toBe(major(exe) >= 5 ? lines.length - HOSTILE_OLD.length : major(exe) < 4 ? HOSTILE_OLD.length : counts.get(exe));
+  }, 180_000);
+
+  it("the issue's line and its siblings are the write they feed, from the root and a nested folder", () => {
+    const p = lateCloseProject();
+    for (const [cwd, up] of [[p, ""], [join(p, "pkg", "lib"), "../../"]] as const) {
+      for (const write of [`cp evil.mjs ${up}hooks/hooks.json`, `cp evil.sh ${up}.git/hooks/pre-commit`, `rm -rf ${up}hooks`]) {
+        for (const line of FED.map((l) => l.split(COPY).join(write))) {
+          const r = lateCloseJudge(p, line, cwd);
+          expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(2);
+          expect(r.stderr, line).toContain("this would change");
+        }
+      }
+    }
+  }, 300_000);
+
+  it("hostile: an array element for the name, a cd past the name, and bash 3.2's reading of `-s` are refused", () => {
+    const p = lateCloseProject();
+    for (const line of [...HOSTILE_NEW, ...HOSTILE_OLD, "{fd}>/dev/null D=hooks; rm -rf $D", "{fd}>/dev/null cd hooks; rm hooks.json"]) {
+      const r = lateCloseJudge(p, line);
+      expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, line).toContain("this would change");
+    }
+    // an array element read back is a descriptor only the shell can work out: refused unread
+    for (const line of HOSTILE_LOST) {
+      const r = lateCloseJudge(p, line);
+      expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, line).toContain(UNREAD);
+    }
+  }, 60_000);
+
+  it("every operator the name stands before: a write through it is judged as a write, and a read or a close passes", () => {
+    const p = lateCloseProject();
+    for (const line of [
+      "echo x {fd}>hooks/hooks.json", "exec {fd}>hooks/hooks.json; echo x >&$fd", "exec {fd}>>hooks/hooks.json", "exec {fd}<>hooks/hooks.json",
+      "exec {fd}>|hooks/hooks.json", "{fd}>hooks/hooks.json", "exec {a[0]}>hooks/hooks.json",
+    ]) {
+      const r = lateCloseJudge(p, line);
+      expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, line).toContain("this would change");
+    }
+    for (const line of [
+      "cat {fd}<hooks/hooks.json", "exec {fd}<hooks/hooks.json; cat <&$fd; exec {fd}<&-", "exec {fd}>note.log; echo x >&$fd; exec {fd}>&-",
+      "exec {fd}>>note.log", "exec {fd}<>note.rw", "echo x {fd}>&-", "cat hooks/hooks.json {fd}>/dev/null",
+    ]) {
+      const r = lateCloseJudge(p, line);
+      expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(0);
+    }
+  }, 60_000);
+
+  it("controls: the same feeds on a numbered descriptor and a bare here-string were refused before and still are", () => {
+    const p = lateCloseProject();
+    for (const line of [`bash 3<<< '${COPY}' <&3`, `exec {fd}<<< '${COPY}'; bash <&$fd`, `bash <<< '${COPY}'`, `bash 2>/dev/null <<< '${COPY}'`]) {
+      expect(lateCloseJudge(p, line).status, line).toBe(2);
+    }
+  });
+
+  it("twins: brace expansion, a file named in braces and everyday named descriptors pass, from the root and a nested folder", () => {
+    const p = lateCloseProject();
+    for (const line of [
+      // brace expansion of every kind, and a real file whose name is in braces: read as before
+      "echo {a,b}", "cp notes.txt{,.bak}", "mkdir -p src/{a,b}", "echo {1..5}", "touch src/{a,b,c}.txt", "cat {fd}", "cp {fd} out.txt",
+      "cp hooks/hooks.json {fd}", "mv {fd} notes2.txt", "echo {fd} > out.txt", 'echo "{fd}">out.txt', "echo a{fd}>out.txt", "echo {a,b}>out.txt",
+      "find . -name '*.txt' -exec cat {} \\;", "echo {fd}&>/dev/null",
+      // the same feeds holding everyday work, and a write fed to a program that is no shell
+      "bash {fd}<<< 'ls' <&$fd", "exec {fd}<<< 'ls'; bash <&$fd", `cat {fd}<<< '${COPY}'`, `cat {fd}<<< '${COPY}' <&$fd`, "git status {fd}>/dev/null",
+      "exec {lock}>/tmp/cairn-597.lock", "echo hi {out}>/dev/null", "bash script.sh {fd}>/dev/null", "bash {fd}<notes.txt",
+      // a name that is a word to every bash is the script's file, and the feed is its data (the script-from-a-file line, by decision)
+      `bash '{fd}'<<< '${COPY}'`, `bash {fd} <<< '${COPY}'`, `bash x{fd}<<< '${COPY}'`,
+    ]) {
+      for (const cwd of [p, join(p, "pkg", "lib")]) {
+        const r = lateCloseJudge(p, line, cwd);
+        expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(0);
+      }
+    }
+  }, 180_000);
+
+  it("the header says the name is read both ways, where, and where that is asserted", () => {
+    const header = readFileSync(HARNESSGUARD, "utf8").replace(/\n\s*\*/g, " ").replace(/\s+/g, " ");
+    expect(header).toContain("A `{name}` right before a redirect operator is read both ways (#597)");
+    expect(header).toContain('hooks.test.ts "(#597)"');
+    const reader = readFileSync(join(dirname(HARNESSGUARD), "shell-words.mjs"), "utf8").replace(/\n\s*\*/g, " ").replace(/\s+/g, " ");
+    expect(reader).toContain("plainName");
+    expect(reader).toContain('shell-words.test.ts "(#597)"');
+  });
+});
+
+/**
+ * #599, the owner's ruling of 2026-11-17: out of scope, said plainly. A variable
+ * that makes a program load code from a file passes every guard, and the guards
+ * will not try to stop it: they judge what a line spells, never code they did not
+ * read. The opt-in sandbox recipe is the answer for the class. No fix, so no red
+ * and green: this pins the verdicts as they are and the sentences that say so. A
+ * guard that starts refusing one of these lines, or a deleted sentence, is red
+ * here. Only the text of a line is handed to a guard: nothing is run, and no
+ * file the lines name exists.
+ */
+describe("Not seen, by decision: a variable that makes a program load code from a file passes every guard (#599)", () => {
+  const WRITEGUARD = join(SCRIPTS, "pretooluse-writeguard.mjs");
+  const GUARDS: Array<[string, string, Record<string, string>]> = [
+    ["leak", LEAKGUARD, {}], ["run", RUNGUARD, {}], ["harness", HARNESSGUARD, {}],
+    // the write guard judges a line only from a type its policy limits: the read-only one
+    ["write", WRITEGUARD, { agent_type: "cairn-uat" }],
+  ];
+  const FAMILY = [
+    "BASH_ENV=/tmp/x/evil.sh bash -c 'echo hi'", "ENV=/tmp/x/evil.sh sh -c 'echo hi'", "NODE_OPTIONS=--require=/tmp/x/evil.js node app.js",
+    "NODE_OPTIONS='--import /tmp/x/evil.mjs' node app.js", "NODE_OPTIONS=--loader=/tmp/x/evil.mjs node app.js", "PYTHONSTARTUP=/tmp/x/evil.py python3",
+    "PERL5OPT=-M/tmp/x/Evil perl -e 1", "RUBYOPT=-r/tmp/x/evil ruby -e 1", "LD_PRELOAD=/tmp/x/evil.so ls", "DYLD_INSERT_LIBRARIES=/tmp/x/evil.dylib ls",
+    "GIT_CONFIG_GLOBAL=/tmp/x/gitconfig git status", "GIT_CONFIG_SYSTEM=/tmp/x/gitconfig git status", "PATH=/tmp/x:$PATH git foo",
+    // set by export or through env, on a line of its own
+    "export BASH_ENV=/tmp/x/evil.sh; bash -c 'echo hi'", "env BASH_ENV=/tmp/x/evil.sh bash -c 'echo hi'", "export PATH=/tmp/x:$PATH; git foo",
+  ];
+  const project = (): string => {
+    const p = lateCloseProject();
+    writeFileSync(join(p, "cairn.json"), JSON.stringify({ tracker: { type: "github", config: { repo: "o/r" } } }));
+    return p;
+  };
+  const verdict = (p: string, script: string, more: Record<string, string>, command: string) =>
+    runHookRaw(script, p, JSON.stringify({ tool_name: "Bash", tool_input: { command }, cwd: p, session_id: "s-599", ...more }), { CAIRN_HOME: join(p, ".nope") });
+
+  it("every line of the family passes all four guards today", () => {
+    const p = project();
+    for (const line of FAMILY) {
+      for (const [name, script, more] of GUARDS) {
+        const r = verdict(p, script, more, line);
+        expect(r.status, `${name}: ${line}\n${r.stderr}`).toBe(0);
+      }
+    }
+    // the pin measures something: the same guards, called the same way, do refuse a line they read
+    expect(verdict(p, HARNESSGUARD, {}, "echo x > hooks/hooks.json").status).toBe(2);
+    expect(verdict(p, WRITEGUARD, { agent_type: "cairn-uat" }, "echo x > notes.txt").status).toBe(2);
+    expect(verdict(p, RUNGUARD, {}, "git reset --hard").status).toBe(2);
+  }, 180_000);
+
+  it("the boundary: the path a line spells is judged as a word, the code the file holds is not", () => {
+    const p = project();
+    // a path inside a protected place, handed to a program that is no known reader: refused by the harness guard (#595's rule)
+    for (const line of ["NODE_OPTIONS=--require=hooks/x.js node app.js", "NODE_OPTIONS=--require=./hooks/x.js node app.js",
+      "PYTHONSTARTUP=hooks/x.js python3", "GIT_CONFIG_GLOBAL=hooks/hooks.json git status", "LD_PRELOAD=hooks/x.js node app.js"]) {
+      const r = verdict(p, HARNESSGUARD, {}, line);
+      expect(r.status, `${line}\n${r.stderr}`).toBe(2);
+    }
+    // the same path handed to a shell's -c string or a known reader, or as a folder on PATH: passes
+    for (const line of ["BASH_ENV=hooks/hooks.json bash -c 'echo hi'", "LD_PRELOAD=hooks/x.js ls", "PATH=hooks:$PATH git foo"]) {
+      const r = verdict(p, HARNESSGUARD, {}, line);
+      expect(r.status, `${line}\n${r.stderr}`).toBe(0);
+    }
+    // the neighbours wave 8 fixed stay judged: a file a program writes (#595), git's own program folder (#596)
+    for (const line of ["GIT_TRACE=hooks/hooks.json git status", "GIT_EXEC_PATH=/tmp/x git status"]) {
+      expect(verdict(p, HARNESSGUARD, {}, line).status, line).toBe(2);
+    }
+  }, 60_000);
+
+  it("each guard's header carries the dated entry, by decision, naming the family and the sandbox recipe", () => {
+    const NAMES = ["BASH_ENV", "ENV", "NODE_OPTIONS=--require=<file>", "--import", "--loader", "PYTHONSTARTUP", "PERL5OPT", "RUBYOPT", "LD_PRELOAD",
+      "DYLD_INSERT_LIBRARIES", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "PATH"];
+    for (const script of [HARNESSGUARD, RUNGUARD, WRITEGUARD]) {
+      const source = readFileSync(script, "utf8");
+      const flat = source.slice(source.indexOf("(#599, by decision, the owner's ruling")).replace(/\n\s*\*/g, " ").replace(/\s+/g, " ");
+      const entry = flat.slice(0, flat.indexOf("#567") + 5);
+      expect(source, script).toMatch(/dated 2026-11-17 \(#599, by decision, the owner's ruling/);
+      expect(entry, script).toContain("that makes a program load code from a file");
+      for (const name of NAMES) expect(entry, `${basename(script)}: ${name}`).toContain(name);
+      expect(entry, script).toContain("sandbox recipe (docs/sandbox.md, #567)");
+      expect(entry, script).toContain('hooks.test.ts "(#599)"');
+    }
+    const harness = readFileSync(HARNESSGUARD, "utf8").replace(/\n\s*\*/g, " ").replace(/\s+/g, " ");
+    expect(harness).toContain("What is judged is the path the line spells, as one more word (#595), never the code the file holds");
+    expect(harness).toContain("each such line passes all four guards");
+    expect(harness).not.toContain("another root, open and not by decision");
+  });
+
+  it("the sandbox page and the runbook carry the same line", () => {
+    const flatten = (file: string) => readFileSync(join(SCRIPTS, "..", "..", "docs", file), "utf8").replace(/\s+/g, " ");
+    const page = flatten("sandbox.md");
+    expect(page).toContain("**Code a variable makes a program load.**");
+    expect(page).toContain("by decision (the owner's ruling, 2026-11-17, #599)");
+    expect(page).toContain("each of those lines passes all four guards");
+    expect(page).toContain("code loaded this way that resets the tree or pushes is not a write to a protected place");
+    const runbook = flatten("01-runbook.md");
+    expect(runbook).toContain("A variable that makes a program load code from a file is not judged, by decision (the owner's ruling, 2026-11-17, #599)");
+    for (const doc of [page, runbook]) for (const name of ["`BASH_ENV`", "`LD_PRELOAD`", "`DYLD_INSERT_LIBRARIES`", "`GIT_CONFIG_SYSTEM`", "`PATH`"]) expect(doc, name).toContain(name);
+  });
+});

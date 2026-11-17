@@ -49,6 +49,10 @@ const DESCRIPTOR = /^(?:\d+-?|-)$/;
 // A lone word before `(`: `name () { ...; }` defines a function (#593).
 const FUNC_NAME = /^[A-Za-z_][\w.:-]*$/;
 
+// A whole word that names a descriptor for the redirect right after it (#597):
+// `{fd}`, and `{arr[0]}`, which a bash from 4.1 takes as well (measured, bash 5.3.20).
+const REDIRECT_NAME = /^\{([A-Za-z_]\w*)(\[.+\])?\}$/;
+
 // The key a numbered descriptor is kept under (#593): `3`, `03` and a move `3-` are one descriptor.
 const fdKey = (word) => String(Number.parseInt(word, 10));
 
@@ -652,6 +656,18 @@ function ansiQuoted(body, stop = "'") {
  *                  the reader, on a line the two part over, whose segments it adds
  *                  to the rest (#591; held to bash by runguard-guards.test.ts
  *                  "(#591)", "hostile: zsh's").
+ *   plainName      a `{name}` or `{name[n]}` right before a redirect operator is a
+ *                  word of the command, as bash 3.2 reads it, and what the redirect
+ *                  reads lands on stdin (`bash -s {fd}< <(...)`). Off: it is the
+ *                  redirect's own and no word, as a bash from 4.1 reads it, and
+ *                  the descriptor is kept under `$name` for the `<&$name` that
+ *                  reads it back. Set only by the reader, on a line the two part
+ *                  over, whose segments it adds to the rest (#597): one reading for
+ *                  every guard, where the run guard used to drop the word itself
+ *                  (#591). Only `<` and `>` operators take a name; `&>` takes none,
+ *                  and a quoted name, one apart from its operator and one glued to
+ *                  more text are words to every bash. Asserted against bash 3.2 and
+ *                  5.3 by shell-words.test.ts "(#597)", the last with seeded lines.
  *
  * A quote, a `${` or a substitution the line never closes marks the line unread
  * (#581, #582, #584): a `deep` segment whose `open` names what was open stands in
@@ -806,6 +822,16 @@ export function shellSegments(command, read = {}, depth = 0) {
   let aged = false;
   // #591 -- and a line with a `!` right after a redirect, which zsh and bash part over
   let banged = false;
+  // #597 -- and a line with a `{name}` right before a redirect, which a bash from 4.1 and bash 3.2 part over
+  let named = false;
+  // The `{name}` the word being read is, standing right before the redirect operator
+  // at hand, or null. Quoting makes it a word to every bash, but for a subscript's own.
+  const nameHere = () => {
+    const m = cur !== null && next === "word" ? REDIRECT_NAME.exec(cur) : null;
+    if (!m) return null;
+    const subscript = m[1].length + 1; // where a `[` stands, when there is one
+    return spans.some(([from]) => !m[2] || from <= subscript) ? null : m;
+  };
   const pairs = { over: false };
   const braceEnd = (at, dq) => {
     const old = oldPair(command, at, "{", "}", { dq, first: !dq, state: pairs });
@@ -1034,7 +1060,11 @@ export function shellSegments(command, read = {}, depth = 0) {
       // a bare number right before `>` is the descriptor, not a word
       // (a number that is the word of the redirect before it is that redirect's: `<&3>&2`, #593)
       const zero = c === ">" && next === "word" && cur !== null && /^0+$/.test(cur);
-      if (cur !== null && next === "word" && /^\d+$/.test(cur)) { cur = null; spans = []; } else pushWord();
+      // #597 -- a `{name}` right before `>` is the redirect's own to a bash from 4.1, and
+      // comes off the words like the number; bash 3.2's reading keeps it (`plainName`)
+      const name = c === ">" && !read.plainName ? nameHere() : null;
+      if (name) named = true;
+      if (name || (cur !== null && next === "word" && /^\d+$/.test(cur))) { cur = null; spans = []; } else pushWord();
       onto0 = zero;
       let j = i + (c === "&" ? 2 : 1);
       // #591 -- zsh's `!` is the operator's; to bash it opens the target, a file named
@@ -1065,16 +1095,21 @@ export function shellSegments(command, read = {}, depth = 0) {
       // `bash 0<<< x` is fed x on stdin, and runs no script named 0. A quoted or
       // escaped number is a word to bash (`bash '0'<<< x`), and stays one.
       // #593 -- which descriptor is kept: 0 is stdin, any other is one the line opens.
-      // A `{name}` there names the descriptor a bash from 4.1 opens; to an older
-      // bash it is a word, so it stays one as well.
+      // #597 -- a `{name}` there names the descriptor a bash from 4.1 opens, and is no
+      // word of the command. To bash 3.2 it is a word and the redirect is stdin's:
+      // that reading is made too (`plainName`), and its segments added to the rest.
       let key = null;
       if (cur !== null && next === "word" && !spans.length && /^\d+$/.test(cur)) {
         key = Number.parseInt(cur, 10) === 0 ? null : fdKey(cur);
         cur = null;
       } else {
-        const named = cur !== null && next === "word" && !spans.length ? /^\{([A-Za-z_]\w*)\}$/.exec(cur) : null;
-        pushWord();
-        if (named) key = `$${named[1]}`;
+        const name = read.plainName ? null : nameHere();
+        if (name) {
+          key = `$${name[1]}${name[2] ?? ""}`;
+          cur = null;
+          spans = [];
+          named = true;
+        } else pushWord();
       }
       fd = key;
       if (n === "&") { next = "copy"; i += 2; continue; } // `<&0`, `<&-`, `<&3-`: the word says which
@@ -1129,6 +1164,7 @@ export function shellSegments(command, read = {}, depth = 0) {
   if (parted) for (const seg of shellSegments(command, { ...read, plainQuote: true }, depth)) segs.push(seg);
   if (aged) for (const seg of shellSegments(command, { ...read, old: true }, depth)) segs.push(seg);
   if (banged) for (const seg of shellSegments(command, { ...read, plainBang: true }, depth)) segs.push(seg);
+  if (named) for (const seg of shellSegments(command, { ...read, plainName: true }, depth)) segs.push(seg);
   // Each body is read once, as a line of its own, one level deeper. Past
   // SUBSTITUTION_DEPTH levels the rest is not read at all (#321): a deep
   // segment stands in for it, and the guards refuse the line on sight.
