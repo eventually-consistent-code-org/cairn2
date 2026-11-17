@@ -2060,7 +2060,16 @@ it — a commit message saying "never `git reset --hard`" passes. A
 heredoc body is data too, so a README written through `cat <<'EOF'`
 can say the same; only the `$(…)` or backtick an unquoted body
 (`<<EOF`) runs is read as a command, and a heredoc fed to a shell
-reading stdin (`sh <<EOF`, `cat <<EOF | sh`) is that shell's script. A guard
+reading stdin (`sh <<EOF`, `cat <<EOF | sh`) is that shell's script. So
+is a script that reaches a shell any other way the line spells (#593): a
+process substitution on stdin (`bash < <(echo …)`), a descriptor the
+line opened (`exec 3<<< '…'; bash <&3`, `bash /dev/fd/3`), or the
+redirect of a group around it (`{ bash; } <<< '…'`). Where the line
+can't say what the shell reads (a descriptor it never opened, a
+coprocess, `exec <<< '…'; bash`), the line is refused unread
+(`runguard-guards.test.ts` and `hooks.test.ts`, "(#593)"). The commands
+inside bash 5.3's `${ cmd; }` and `${| cmd; }` are read like a `$(…)`
+(#594, same suites). A guard
 that breaks lets the command through rather than blocking work.
 
 It judges git by **effect**, not by a list of spellings. Every git
@@ -2496,7 +2505,7 @@ reading of the command text, not the shell itself. The harness guard
 doesn't see a write inside an interpreter (`python -c`, or an MCP tool
 running code), a write that only exists in a substitution's output
 (`$(cat script)` run as a command — the body of a `$(…)`, a `<(…)`,
-`>(…)` or `$((…))`, and the literal target after any of them are read),
+`>(…)`, `$((…))` or `${ …; }`, and the literal target after any of them are read),
 an archive's members, paths an
 upstream command finds for itself (`git ls-files | xargs rm`), or an MCP
 tool outside the shapes above.
