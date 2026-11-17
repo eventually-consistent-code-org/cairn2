@@ -5692,3 +5692,61 @@ describe("run guard: braces that hold commands are judged like a `$(...)` (#594)
     expect(header).toContain("A claim, dated 2026-11-16, checked on this machine: bash 3.2 and zsh 5.9");
   });
 });
+
+/**
+ * #597: the two readings of a `{name}` before a redirect are the reader's now
+ * (shell-words.mjs, `plainName`), where this guard used to drop the word itself
+ * (#591). One reading for all three guards; what the reader's own reading adds
+ * here is below. shell-words.test.ts (#597) holds the reader against both bashes.
+ */
+describe("run guard: a `{name}` before a redirect is read through the reader, both ways (#597)", () => {
+  const RESET = "git reset --hard";
+
+  it("what #591 refused is still refused: the name gone, the reset or the fed shell is left", () => {
+    const { proj, home } = lateClose();
+    for (const c of [
+      "git reset --hard {fd}>/dev/null", "git reset {fd}>/dev/null --hard", "git reset --hard {fd}<&0", "git stash {fd}>/dev/null clear",
+      `echo ${RESET} | bash {fd}>/dev/null`, `bash {fd}>/dev/null <<< '${RESET}'`, `bash {fd}<<< '${RESET}' <&$fd`,
+    ]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${c}\n${r.stderr}`).toBe(2);
+    }
+  });
+
+  it("hostile: an array element for the name, an assignment past the name, and bash 3.2's reading of `-s` are refused", () => {
+    const { proj, home } = lateClose();
+    for (const c of [
+      // a bash from 4.1 takes `{a[0]}` for the redirect's own too
+      "git stash {a[0]}>/dev/null clear", `bash {a[0]}>/dev/null <<< '${RESET}'`, `bash {a[0]}<<< '${RESET}' <&\${a[0]}`,
+      // past the name, the first word is an assignment the line reads back
+      "{fd}>/dev/null A=reset; git $A --hard",
+      // to bash 3.2 the name is a word, and the feed lands on the stdin `-s` reads
+      `bash -s {fd}< <(echo ${RESET})`,
+    ]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${c}\n${r.stderr}`).toBe(2);
+    }
+  });
+
+  it("twins: the same names on a read, and a name that is a word to every bash, pass", () => {
+    const { proj, home, sub } = lateClose();
+    for (const c of [
+      "git status {fd}>/dev/null", "git status {a[0]}>/dev/null", "git stash {fd}>/dev/null list", "{fd}>/dev/null A=status; git $A",
+      "bash {fd}<<< 'git status' <&$fd", "echo {a,b}", "cat {fd}", "cp file{,.bak}", `cat {fd}<<< '${RESET}'`, "echo {fd}>/dev/null git reset --hard",
+      // no redirect after it: `{fd}` is a word to every bash, and git is handed it as one
+      "git stash {fd} list", "git log {fd} -1",
+    ]) {
+      for (const cwd of [proj, sub]) {
+        const r = guard(proj, home, c, {}, cwd);
+        expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(0);
+      }
+    }
+  });
+
+  it("the header says the reader holds both readings, and the guard keeps none of its own", () => {
+    const source = readFileSync(RUNGUARD, "utf8");
+    const header = source.replace(/\n\s*\*/g, " ").replace(/\s+/g, " ");
+    expect(header).toContain("the reader hands on both readings of the line (#597)");
+    expect(source).not.toContain("function namedReadings");
+  });
+});

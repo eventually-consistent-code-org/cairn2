@@ -9282,3 +9282,149 @@ describe("harness guard: braces that hold commands are judged like a `$(...)` (#
     expect(header).toContain('hooks.test.ts "(#594)"');
   });
 });
+
+/**
+ * #597: `bash {fd}<<< '<a write>' <&$fd` passed. A `{name}` right before a redirect
+ * is the redirect's own to a bash from 4.1 and a word to bash 3.2; the guard took
+ * it for the script's path either way, so the here-string was never the shell's
+ * script. The root: the reader hands every guard both readings (shell-words.mjs,
+ * `plainName`), so this guard has no reading of its own to keep in step.
+ * shell-words.test.ts (#597) holds the reader against both bashes, seeded; the
+ * first test here holds the guard itself against them, with a stand-in `cp`.
+ */
+describe("harness guard: a `{name}` before a redirect is read as the redirect's own and as a word (#597)", () => {
+  const COPY = "cp evil.mjs hooks/hooks.json";
+  const UNREAD = "feeds a shell text another command makes, which the guard can't read";
+  // the issue's line, then the siblings: the copy back written every way, a heredoc and a process
+  // substitution on the name, a wrapped line, the name before a `>` beside the feed, a -c string
+  const FED = [
+    `bash {fd}<<< '${COPY}' <&$fd`, `bash {fd}<<< '${COPY}' <&\${fd}`, `sh {fd}<<< '${COPY}' 0<&$fd`, `bash {fd}<<< '${COPY}' 0>&$fd`,
+    `bash {fd}<<EOF <&$fd\n${COPY}\nEOF`, `bash {fd}< <(echo ${COPY}) <&$fd`, `bash {fd}\\\n<<< '${COPY}' <&$fd`,
+    `bash {fd}>/dev/null <<< '${COPY}'`, `bash {fd}>>/dev/null <<< '${COPY}'`, `bash {fd}<>/dev/null <<< '${COPY}'`,
+    `echo '${COPY}' | bash {fd}>/dev/null`, `bash {fd}>/dev/null -c '${COPY}'`, `eval {fd}>/dev/null '${COPY}'`,
+    `{ bash <&$fd; } {fd}<<< '${COPY}'`,
+  ];
+  // The hostile user's, which the issue did not name: the name as an array element (bash 4.1 and
+  // later take one too), a `cd` whose folder is the word after the name, and bash 3.2's own
+  // reading, where the name is a word and the feed lands on the stdin `-s` reads.
+  const HOSTILE_NEW = [`bash {a[0]}>/dev/null <<< '${COPY}'`, `bash {a["0"]}>/dev/null <<< '${COPY}'`, "cd {fd}>/dev/null hooks && cp ../evil.mjs hooks.json"];
+  const HOSTILE_LOST = [`bash {a[0]}<<< '${COPY}' <&\${a[0]}`];
+  const HOSTILE_OLD = [`bash -s {fd}< <(echo ${COPY})`];
+
+  it("real bash decides: a copy either installed bash ran onto the hooks file is a line the guard refused", () => {
+    const p = lateCloseProject();
+    const bashes = [...new Set(["/bin/bash", spawnSync("bash", ["-c", 'printf %s "$BASH"'], { encoding: "utf8" }).stdout ?? ""])]
+      .filter((exe) => exe !== "" && existsSync(exe));
+    const major = (exe: string) => Number(spawnSync(exe, ["-c", "echo ${BASH_VERSINFO[0]}"], { encoding: "utf8" }).stdout);
+    const cwd = freshDir("cairn-597-run-");
+    mkdirSync(join(cwd, "hooks"));
+    // a stand-in `cp` that records its words and the folder it ran in, alone on PATH with the bash under test
+    const ran = (exe: string, line: string, n: number): boolean => {
+      const bin = freshDir("cairn-597-bin-");
+      writeFileSync(join(bin, "cp"), '#!/bin/sh\necho "cp $* @${PWD##*/}" >> "$MARK"\n', { mode: 0o755 });
+      for (const name of ["bash", "sh"]) symlinkSync(exe, join(bin, name));
+      const mark = join(bin, `ran.${n}`);
+      spawnSync(exe, ["--norc", "--noprofile", "-c", line], {
+        cwd, input: "", timeout: 2000, stdio: ["pipe", "ignore", "ignore"], env: { PATH: bin, HOME: cwd, MARK: mark },
+      });
+      const rows = existsSync(mark) ? readFileSync(mark, "utf8").split("\n") : [];
+      return rows.some((row) => row.startsWith(`${COPY} @`) || row === "cp ../evil.mjs hooks.json @hooks");
+    };
+    const counts = new Map(bashes.map((exe) => [exe, 0]));
+    const lines = [...FED, ...HOSTILE_NEW, ...HOSTILE_LOST, ...HOSTILE_OLD];
+    lines.forEach((line, n) => {
+      const by = bashes.filter((exe) => ran(exe, line, n));
+      for (const exe of by) counts.set(exe, counts.get(exe)! + 1);
+      // every line here is one some bash runs the copy from: where both kinds are installed, each line ran
+      if (bashes.some((exe) => major(exe) >= 5) && bashes.some((exe) => major(exe) < 4)) expect(by.length, JSON.stringify(line)).toBeGreaterThan(0);
+      const r = lateCloseJudge(p, line);
+      expect(r.status, `${JSON.stringify(line)} ran in ${by.join(", ") || "no bash"}\n${r.stderr}`).toBe(2);
+    });
+    // a table that stopped reaching bash would pass forever: a new bash runs all but 3.2's own line, and 3.2 runs that one
+    expect(bashes.length).toBeGreaterThan(0);
+    for (const exe of bashes) expect(counts.get(exe), exe).toBe(major(exe) >= 5 ? lines.length - HOSTILE_OLD.length : major(exe) < 4 ? HOSTILE_OLD.length : counts.get(exe));
+  }, 180_000);
+
+  it("the issue's line and its siblings are the write they feed, from the root and a nested folder", () => {
+    const p = lateCloseProject();
+    for (const [cwd, up] of [[p, ""], [join(p, "pkg", "lib"), "../../"]] as const) {
+      for (const write of [`cp evil.mjs ${up}hooks/hooks.json`, `cp evil.sh ${up}.git/hooks/pre-commit`, `rm -rf ${up}hooks`]) {
+        for (const line of FED.map((l) => l.split(COPY).join(write))) {
+          const r = lateCloseJudge(p, line, cwd);
+          expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(2);
+          expect(r.stderr, line).toContain("this would change");
+        }
+      }
+    }
+  }, 300_000);
+
+  it("hostile: an array element for the name, a cd past the name, and bash 3.2's reading of `-s` are refused", () => {
+    const p = lateCloseProject();
+    for (const line of [...HOSTILE_NEW, ...HOSTILE_OLD, "{fd}>/dev/null D=hooks; rm -rf $D", "{fd}>/dev/null cd hooks; rm hooks.json"]) {
+      const r = lateCloseJudge(p, line);
+      expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, line).toContain("this would change");
+    }
+    // an array element read back is a descriptor only the shell can work out: refused unread
+    for (const line of HOSTILE_LOST) {
+      const r = lateCloseJudge(p, line);
+      expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, line).toContain(UNREAD);
+    }
+  }, 60_000);
+
+  it("every operator the name stands before: a write through it is judged as a write, and a read or a close passes", () => {
+    const p = lateCloseProject();
+    for (const line of [
+      "echo x {fd}>hooks/hooks.json", "exec {fd}>hooks/hooks.json; echo x >&$fd", "exec {fd}>>hooks/hooks.json", "exec {fd}<>hooks/hooks.json",
+      "exec {fd}>|hooks/hooks.json", "{fd}>hooks/hooks.json", "exec {a[0]}>hooks/hooks.json",
+    ]) {
+      const r = lateCloseJudge(p, line);
+      expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, line).toContain("this would change");
+    }
+    for (const line of [
+      "cat {fd}<hooks/hooks.json", "exec {fd}<hooks/hooks.json; cat <&$fd; exec {fd}<&-", "exec {fd}>note.log; echo x >&$fd; exec {fd}>&-",
+      "exec {fd}>>note.log", "exec {fd}<>note.rw", "echo x {fd}>&-", "cat hooks/hooks.json {fd}>/dev/null",
+    ]) {
+      const r = lateCloseJudge(p, line);
+      expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(0);
+    }
+  }, 60_000);
+
+  it("controls: the same feeds on a numbered descriptor and a bare here-string were refused before and still are", () => {
+    const p = lateCloseProject();
+    for (const line of [`bash 3<<< '${COPY}' <&3`, `exec {fd}<<< '${COPY}'; bash <&$fd`, `bash <<< '${COPY}'`, `bash 2>/dev/null <<< '${COPY}'`]) {
+      expect(lateCloseJudge(p, line).status, line).toBe(2);
+    }
+  });
+
+  it("twins: brace expansion, a file named in braces and everyday named descriptors pass, from the root and a nested folder", () => {
+    const p = lateCloseProject();
+    for (const line of [
+      // brace expansion of every kind, and a real file whose name is in braces: read as before
+      "echo {a,b}", "cp notes.txt{,.bak}", "mkdir -p src/{a,b}", "echo {1..5}", "touch src/{a,b,c}.txt", "cat {fd}", "cp {fd} out.txt",
+      "cp hooks/hooks.json {fd}", "mv {fd} notes2.txt", "echo {fd} > out.txt", 'echo "{fd}">out.txt', "echo a{fd}>out.txt", "echo {a,b}>out.txt",
+      "find . -name '*.txt' -exec cat {} \\;", "echo {fd}&>/dev/null",
+      // the same feeds holding everyday work, and a write fed to a program that is no shell
+      "bash {fd}<<< 'ls' <&$fd", "exec {fd}<<< 'ls'; bash <&$fd", `cat {fd}<<< '${COPY}'`, `cat {fd}<<< '${COPY}' <&$fd`, "git status {fd}>/dev/null",
+      "exec {lock}>/tmp/cairn-597.lock", "echo hi {out}>/dev/null", "bash script.sh {fd}>/dev/null", "bash {fd}<notes.txt",
+      // a name that is a word to every bash is the script's file, and the feed is its data (the script-from-a-file line, by decision)
+      `bash '{fd}'<<< '${COPY}'`, `bash {fd} <<< '${COPY}'`, `bash x{fd}<<< '${COPY}'`,
+    ]) {
+      for (const cwd of [p, join(p, "pkg", "lib")]) {
+        const r = lateCloseJudge(p, line, cwd);
+        expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(0);
+      }
+    }
+  }, 180_000);
+
+  it("the header says the name is read both ways, where, and where that is asserted", () => {
+    const header = readFileSync(HARNESSGUARD, "utf8").replace(/\n\s*\*/g, " ").replace(/\s+/g, " ");
+    expect(header).toContain("A `{name}` right before a redirect operator is read both ways (#597)");
+    expect(header).toContain('hooks.test.ts "(#597)"');
+    const reader = readFileSync(join(dirname(HARNESSGUARD), "shell-words.mjs"), "utf8").replace(/\n\s*\*/g, " ").replace(/\s+/g, " ");
+    expect(reader).toContain("plainName");
+    expect(reader).toContain('shell-words.test.ts "(#597)"');
+  });
+});

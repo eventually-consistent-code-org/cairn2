@@ -1079,3 +1079,82 @@ describe("write guard: braces that hold commands are read like a `$(...)` (#594)
     expect(judge(c, sh("echo $(echo x > src/x.ts)")).status).toBe(2);
   });
 });
+
+/**
+ * #597: `sh {fd}<<< '<a write>' <&$fd` passed. A `{name}` right before a redirect is
+ * the redirect's own to a bash from 4.1 and a word to bash 3.2; the guard took it
+ * for the script's path, so a read-only type's write in the here-string ran
+ * unjudged. The reader hands on both readings now (shell-words.mjs, `plainName`);
+ * shell-words.test.ts (#597) holds it against both bashes, and this holds the guard.
+ */
+describe("write guard: a `{name}` before a redirect is read as the redirect's own and as a word (#597)", () => {
+  for (const where of ["root", "nested"] as const) {
+    it(`a read-only type's write fed to a shell past the name is refused, naming the file, from the ${where}`, () => {
+      const c = at(fixture(), where);
+      const write = `echo x > ${c.rel}src/x.ts`;
+      for (const line of [
+        `bash {fd}<<< '${write}' <&$fd`, `bash {fd}<<< '${write}' <&\${fd}`, `sh {fd}<<< '${write}' 0<&$fd`, `bash {fd}<<EOF <&$fd\n${write}\nEOF`,
+        `bash {fd}\\\n<<< '${write}' <&$fd`, `bash {fd}>/dev/null <<< '${write}'`, `bash {fd}>>/dev/null <<< '${write}'`,
+        `bash {fd}>/dev/null -c '${write}'`, `eval {fd}>/dev/null '${write}'`, `env {fd}>/dev/null bash <<< '${write}'`,
+        // hostile: the name as an array element, which a bash from 4.1 takes too
+        `bash {a[0]}>/dev/null <<< '${write}'`, `bash {a["0"]}>/dev/null <<< '${write}'`,
+      ]) {
+        const r = judge(c, sh(line));
+        expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(2);
+        expect(r.stderr, line).toContain("src/x.ts");
+      }
+    });
+
+    it(`a shell fed past the name what the line can't spell is refused unread, from the ${where}`, () => {
+      const c = at(fixture(), where);
+      const write = `echo x > ${c.rel}src/x.ts`;
+      for (const line of [
+        `bash {a[0]}<<< '${write}' <&\${a[0]}`, `echo '${write}' | bash {fd}>/dev/null`, `bash {fd}< <(echo ${write}) <&$fd`,
+        // hostile: bash 3.2's own reading, where the name is a word and the feed lands on the stdin `-s` reads
+        `bash -s {fd}< <(echo "${write}")`,
+      ]) {
+        const r = judge(c, sh(line));
+        expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(2);
+        expect(r.stderr, line).toContain("can't read");
+      }
+    });
+
+    it(`a write through the name is the redirect's target, from the ${where}`, () => {
+      const c = at(fixture(), where);
+      for (const line of [`echo x {fd}>${c.rel}src/x.ts`, `exec {fd}>>${c.rel}src/x.ts; echo x >&$fd`, `exec {fd}<>${c.rel}src/x.ts`, `{fd}>|${c.rel}src/x.ts`]) {
+        const r = judge(c, sh(line));
+        expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(2);
+        expect(r.stderr, line).toContain("src/x.ts");
+      }
+    });
+
+    it(`twins: brace expansion, a file named in braces, the same feeds reading, and a name that is a word pass, from the ${where}`, () => {
+      const c = at(fixture(), where);
+      const write = `echo x > ${c.rel}src/x.ts`;
+      for (const line of [
+        "echo {a,b}", `cp ${c.rel}seed.txt{,.bak}`, `mkdir -p ${c.rel}src/{a,b}`, "echo {1..5}", "cat {fd}", `cp {fd} ${c.rel}out.txt`, "echo {fd}&>/dev/null",
+        `bash {fd}<<< 'cat ${c.rel}seed.txt' <&$fd`, `exec {fd}<<< 'cat ${c.rel}seed.txt'; bash <&$fd`, `cat {fd}<<< '${write}'`,
+        `cat {fd}<${c.rel}seed.txt`, `exec {fd}<${c.rel}seed.txt; read -r -u $fd x; exec {fd}<&-`, "git status {fd}>/dev/null",
+        "echo hi {out}>/dev/null", "exec {fd}>/dev/null; exec {fd}>&-",
+        // a word to every bash: the script's file, and the feed is its data (the script-by-name line, by decision)
+        `bash '{fd}'<<< '${write}'`, `bash {fd} <<< '${write}'`, `bash x{fd}<<< '${write}'`,
+      ]) {
+        const r = judge(c, sh(line));
+        expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(0);
+      }
+    });
+  }
+
+  it("controls: the same feeds on a numbered descriptor and a bare here-string were refused before and still are", () => {
+    const c = at(fixture(), "root");
+    for (const line of ["bash 3<<< 'echo x > src/x.ts' <&3", "exec {fd}<<< 'echo x > src/x.ts'; bash <&$fd", "bash <<< 'echo x > src/x.ts'"]) {
+      expect(judge(c, sh(line)).status, line).toBe(2);
+    }
+  });
+
+  it("the header says the name is read both ways and where that is asserted", () => {
+    const header = readFileSync(WRITEGUARD, "utf8").replace(/\n\s*\*/g, " ").replace(/\s+/g, " ");
+    expect(header).toContain("A `{name}` right before a redirect operator is read both ways (#597)");
+    expect(header).toContain('writeguard.test.ts "(#597)"');
+  });
+});
