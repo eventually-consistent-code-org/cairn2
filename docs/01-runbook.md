@@ -2336,7 +2336,22 @@ not a list of everything that writes (#556): any other program that
 names a protected path is refused, whether it is `uniq`'s second file,
 an editor, or a tool the guard has never heard of. The price is that a
 script handed a hook file to read is refused too (`node probe.mjs
-hooks/scripts/x.mjs`), while `cat` of the same file passes. A move of
+hooks/scripts/x.mjs`), while `cat` of the same file passes. A variable
+can carry the write instead of a word (#595): git appends its trace to
+the file `GIT_TRACE` names and a shell saves its history to `HISTFILE`,
+so a variable on the guard's table of those (git's trace targets, its
+index and config files, `HISTFILE`, `LESSHISTFILE`, `TMPDIR`, the
+`XDG_*_HOME` folders) is judged as that write wherever the line sets it,
+while a switch (`GIT_TRACE=1`) passes. Any other variable is judged like
+a word: handed to a program that is not a known reader
+(`LOG_FILE=hooks/hooks.json node server.js`) it is refused, and handed
+to a reader or kept by the shell (`F=hooks/hooks.json; cat "$F"`) it
+passes. A variable a program reads code or config from (`BASH_ENV`,
+`NODE_OPTIONS=--require`) is not judged. A line that points git at a
+folder for its own programs (`GIT_EXEC_PATH=DIR`, `git --exec-path=DIR`,
+#596) would run whatever that folder holds under git's name, so it is
+refused unless the folder is the one the installed git reports; asking
+for that folder (`git --exec-path`) passes. A move of
 the whole tree to another commit (a branch switch, a merge, a pull) is
 judged by no word on the line and is not seen, which is why the ship
 gate lives outside the working tree. So does Claude Code writing that configuration itself:

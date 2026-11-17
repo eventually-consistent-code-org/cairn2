@@ -150,7 +150,8 @@
  *   program is read as a command line (#315: man -P, rg --pre, gh alias set
  *   --shell, a gh extension ...), and so is a pager variable set on the
  *   line (PAGER=, MANPAGER=, GIT_PAGER= ...), or any other variable a
- *   program runs as a command (GIT_EDITOR=, GIT_EXTERNAL_DIFF= ..., #586). A
+ *   program runs as a command (GIT_EDITOR=, GIT_EXTERNAL_DIFF= ..., #586); a
+ *   variable that names a file a program writes is that write (#595). A
  *   relative path is judged from every folder a cd, env -C or git -C on the
  *   line can reach (#258); after a cd it can't follow, refused. A git -C or
  *   tar -C value is read like a cd target (#318): ~, $HOME and $PWD spelled
@@ -331,6 +332,101 @@
  *   standing in for `%s` in its filter; a relative path in a foreach
  *   command, judged where git stands and at the top of the tree, never in
  *   each submodule's folder.
+ *
+ *   A variable that names a file a program writes (#595): the table one
+ *   over from PAGER_VARS. Some variables carry no command but the path of a
+ *   file or folder a program writes, and the write is no word of the
+ *   command: `GIT_TRACE=$PWD/hooks/hooks.json git status`. The tabled names
+ *   (shell-words.mjs WRITTEN_VARS, the next one a row) are judged as that
+ *   write, like a redirect, wherever the line sets them -- a prefix on any
+ *   command, env's own words, an export, declare, typeset, readonly or
+ *   local, a bare assignment, a name exported alone after the line set it,
+ *   inside a nested shell. On the table: every GIT_TRACE_* and GIT_TRACE2_*
+ *   target, GIT_INDEX_FILE, GIT_OBJECT_DIRECTORY, GIT_CONFIG_GLOBAL,
+ *   GIT_CONFIG_SYSTEM and GIT_CONFIG, HISTFILE, LESSHISTFILE, SSLKEYLOGFILE,
+ *   GH_CONFIG_DIR, TMPDIR, TMP, TEMP and the XDG_*_HOME folders -- the names
+ *   whose writer is a program the guard judges by its words alone (git, a
+ *   shell, less, curl, sort), so nothing else would see the write. A value
+ *   that is a switch or a descriptor (`GIT_TRACE=1`, 2, true, a number, an
+ *   af_unix: socket, LESSHISTFILE=-), an empty one and a device pass. What
+ *   the refusals stand on,
+ *   measured 2026-11-16 with git 2.56.1 and bash 5.3.20
+ *   in a throwaway repository, and re-measured by the test each run:
+ *   git appends its trace to an absolute path, creating the file, and
+ *   ignores a relative one with a warning (the guard judges a relative
+ *   value as the path it spells all the same: another git may not);
+ *   trace2 handed a folder writes a new file into it; GIT_TRACE_PACKET
+ *   writes on a transfer; `bash -c` saves no history, `bash -i` appends
+ *   what it read to HISTFILE, and `history -w` writes it from any shell.
+ *   GIT_TRACE_CURL was not exercised (no remote): its row is a claim from
+ *   git's documentation, dated 2026-11-16.
+ *   The rule for a variable off the table: it is judged by who is handed
+ *   it, as a word is (#556). In the environment of a program off the reader
+ *   list -- an unknown tool, a runner, an interpreter -- its value is one
+ *   more word handed to that program, each part of it: `LOG_FILE=hooks/x
+ *   node server.js` refuses as `node server.js hooks/x` does. Handed to a
+ *   reader (cat, grep, a git read), or held by the shell alone (`F=hooks/x;
+ *   cat "$F"`), it passes: an assignment that names a file writes nothing.
+ *   "Handed" is a prefix on the command, env's words, a prefix on the shell
+ *   that runs it, and an export earlier on the line. Left out, as read
+ *   never written: the lists of folders a program searches (READ_VARS:
+ *   PATH, NODE_PATH, PYTHONPATH ...) and PAGER_VARS, whose value is a
+ *   command line. Judging every assignment whose value lies in a protected
+ *   zone was weighed and not taken: it refuses `F=hooks/hooks.json; cat
+ *   "$F"`, the daily shape of reading a file through a name. The cost of
+ *   the rule taken, pinned: a script handed a hook file to read through a
+ *   variable refuses (`HOOKS=hooks/hooks.json node check.mjs`), as it has
+ *   handed it as a word since #556. Asserted:
+ *   harnessguard-writers.test.ts "(#595)", shell-words.test.ts "(#595)".
+ *
+ *   Not seen, dated 2026-11-16 (#595; pinned by harnessguard-writers.test.ts
+ *   "(#595)"): a name the line sets by a road the guard reads no assignment
+ *   on -- `set -a`, `${NAME:=value}`; a tabled name the session's own
+ *   environment already holds; a variable off the table handed to a program
+ *   with a reading of its own (curl, tar, cp, a git read) or to a script a
+ *   shell runs; a program's variable that names a file it writes and is on
+ *   no table, when the program is a reader. And another root, open and not
+ *   by decision: a variable a program reads as config or code and never
+ *   writes (BASH_ENV, ENV, GIT_CONFIG_GLOBAL, NODE_OPTIONS=--require,
+ *   PYTHONSTARTUP, PERL5OPT, RUBYOPT, LD_PRELOAD) runs code the guards did
+ *   not read; every one of those passes today.
+ *
+ *   Git's exec path (#596): git looks in its exec path for the programs
+ *   behind its subcommands, so a line that names a folder as the exec path
+ *   (`GIT_EXEC_PATH=DIR`, `--exec-path=DIR`) runs whatever DIR holds under
+ *   a name every guard reads as an ordinary git command. Such a line is
+ *   refused unless DIR is the one folder the guard can vouch for: what the
+ *   installed git answers to `git --exec-path` with the variable emptied,
+ *   in any spelling; an empty value, which git reads as its own; or
+ *   `$(git --exec-path)` itself, on a line that changes no name. A folder
+ *   the guard can't spell is one it can't vouch for. The variable is judged
+ *   wherever the line sets it and on any command, the way a WRITTEN_VARS
+ *   name is, since npm, make and a script run git too. The bare option
+ *   passes: it prints the folder. So does `--exec-path DIR` in two words,
+ *   which git reads as the bare option, printing and running nothing after.
+ *   What the refusal stands on,
+ *   measured 2026-11-16 with git 2.56.1
+ *   and again by the test each run, with stand-ins that only print: a
+ *   git-foo in DIR runs for `git foo` by variable and by option, a
+ *   subcommand git ships as a script (submodule) comes from DIR too, one
+ *   built into git (status) does not, and DIR leads PATH for the aliases
+ *   git starts. The ruling is the coordinator's for wave 8 of phase 31.5,
+ *   the owner's to overrule (a dated claim, 2026-11-16). The cost, measured
+ *   the same day: no line in this repository or its tests names an exec
+ *   path as a folder to use, and of the 9,373 distinct Bash lines this
+ *   project's sessions ran, replayed before and after, none is newly
+ *   refused (one machine's transcripts, not a test). Asserted:
+ *   harnessguard-wrappers.test.ts "(#596)".
+ *
+ *   Not seen, dated 2026-11-16 (#596; pinned by harnessguard-wrappers.test.ts
+ *   "(#596)"): a GIT_EXEC_PATH the session's own environment holds, which
+ *   is no word of the line (git sets it for every hook and alias it runs);
+ *   a folder put first on PATH with a git-foo in it (`PATH=DIR:$PATH git
+ *   foo`) -- the guard reads the PATH assignment, and judges every word on
+ *   that line as an unknown program's (#556), but a line with no protected
+ *   word passes; a program a config key or variable names in the open (`-c
+ *   core.fsmonitor=/tmp/x`, `GIT_SSH=/tmp/x`), read as a command line that
+ *   spells no write (#586); `-c core.hooksPath=DIR`, by the decision of #465.
  *
  *   The ship gate's own folders (#492): the hook git runs is a thin caller,
  *   so protecting the caller and not what it calls left the body an ordinary
@@ -575,6 +671,7 @@ import {
   ARG_SAFE, MAX_NEST, RUNNER_HOPS, SHELLS, UNREADABLE, WRAPPERS, assignVars, braceExpand, evalCommandString, expandAssigned, freshGuess, holdsBraceList, leftOpen, lineVars, literalHead,
   overBudget, pagerCommands, printedText, quoteWord, readBudget, runnerCommands, scriptSource, seedVars, shellCommandString,
   shellSegments, spellWords, stdinLines, suCommandString, toolCommandLines, tooDeep, unreadWhy, unwrap,
+  carriesCommand, isWrittenVar, setHere, writtenPaths,
 } from "./shell-words.mjs";
 // #593 -- what a shell reads as its script, by every way the line feeds it
 import { fedStdin, movesStdin, scriptLines } from "./shell-words.mjs";
@@ -708,6 +805,13 @@ const HOOKS_POINTER_WORDS = /hookspath|include/;
 const WORK_TREE_KEY = "core.worktree";
 const WORK_TREE_WHAT = "the folder git writes its working tree into (core.worktree)";
 const WORK_TREE_WORDS = /core\.worktree|worktree\s*=/;
+// #596 -- the variable that names the folder git finds its own programs in
+// (`--exec-path=DIR` is the option), what a refusal calls it, and the one
+// value the shell computes that the guard can still vouch for: the installed
+// git's own answer.
+const EXEC_PATH_VAR = "GIT_EXEC_PATH";
+const EXEC_PATH_WHAT = "the folder git runs its own programs from (GIT_EXEC_PATH, --exec-path)";
+const EXEC_PATH_ASKED = /^(?:\$\(\s*git\s+--exec-path\s*\)|`\s*git\s+--exec-path\s*`)$/;
 // The variables that name the repository git reads a saved core.worktree from (#585).
 const GIT_REPO_VARS = ["GIT_DIR", "GIT_COMMON_DIR"];
 
@@ -887,6 +991,19 @@ const PM_MODULES = new Set(["rebuild", "rb", "ci", "clean-install", "dedupe", "d
 const PM_MANIFEST = new Set(["install", "i", "add", "remove", "rm", "uninstall", "un", "update", "up", "upgrade",
   "link", "ln"]);
 const PM_FOLDER = ["--prefix", "-C", "--dir", "--cwd"];
+
+// #595 -- the variables whose value is a list of folders a program searches,
+// or the folder the shell stands in: read, never written, so one handed to a
+// program off the reader list is not judged as a word handed to it. Short on
+// purpose: a name left off is judged, which costs a refusal, never a write.
+const READ_VARS = new Set(["PATH", "MANPATH", "INFOPATH", "CDPATH", "FPATH", "NODE_PATH", "PYTHONPATH", "PERL5LIB",
+  "RUBYLIB", "CLASSPATH", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH", "LIBRARY_PATH",
+  "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "PKG_CONFIG_PATH", "XDG_DATA_DIRS", "XDG_CONFIG_DIRS", "PWD",
+  "OLDPWD"]);
+// The marks that part one path from another inside a variable's value: WORD_PARTS, and the blanks a quoted value keeps.
+const HANDED_PARTS = /[=:,\s]+/;
+// The words that put a variable into the environment of every later command.
+const EXPORTS = /^(?:export|declare|typeset)$/;
 
 // Git subcommands that never write a path they are handed into the working
 // tree (#557): they read it, or write the index, the object store or a ref.
@@ -1143,6 +1260,8 @@ const GIT_TOPS = new Map();
 const LINKS = [];
 let GIT_CONFIGS = [];
 let GIT_CONFIG_WHAT = HOOKS_PATH_WHAT;
+// Where the installed git says its own programs are (#596), asked once a run; "" when there is no git to ask.
+let GIT_EXEC = null;
 
 // Paths
 
@@ -3077,6 +3196,33 @@ function heldEnv(name, ctx) {
   return held === null || held === UNREADABLE ? [UNREADABLE] : [...held];
 }
 
+/**
+ * True when a value names the folder the installed git runs its own programs
+ * from, the only one the guard can vouch for (#596): empty (git then uses
+ * its own), `$(git --exec-path)` on a line that changed no name, or a path
+ * that resolves, in any spelling, to what `git --exec-path` answers with the
+ * variable emptied. Anything the guard can't spell, and any other folder,
+ * is one it can't vouch for; so is every folder when there is no git to ask.
+ */
+function vouchedExecPath(value, dir, ctx) {
+  if (value === "") return true;
+  if (EXEC_PATH_ASKED.test(value)) return !ctx.shadow?.all && !ctx.shadow?.names.has("git");
+  GIT_EXEC ??= askGit(["--exec-path"], ROOTS[0], { [EXEC_PATH_VAR]: "" });
+  const { raws, lost } = expandAssigned(value, ctx.vars, MAX_PLACES);
+  if (lost || !GIT_EXEC || !raws.length) return false;
+  return raws.every((one) => {
+    const r = expandVars(spellKnown(one, ctx.vars, ctx.shellDir ?? ctx.dir));
+    // a relative folder is never the installed one from a place the guard lost track of
+    if (/[$`]/.test(r) || (!isAbsolute(r) && isLost(dir))) return false;
+    return spellings(resolveIn(dir, r)).some((a) => spellings(resolve(GIT_EXEC)).some((b) => same(a, b)));
+  });
+}
+
+/** The hit for an exec path the guard can't vouch for (#596), named as the line spelled it. */
+function execPathHit(shown) {
+  return { raw: `${shown} (a folder git would run its own programs from)`, what: EXEC_PATH_WHAT };
+}
+
 /** True when `dir` is `tree` or a folder in it, in any spelling of either. */
 function inTree(tree, dir) {
   return spellings(tree).some((t) => spellings(dir).some((d) => holds(t, d)));
@@ -3151,7 +3297,9 @@ function shellAliasTargets(line, dir, ctx, more = []) {
   if (ctx.depth >= MAX_NEST) return [{ deep: true }];
   const out = [];
   for (const at of new Set([dir, gitRoot(dir)])) {
-    out.push(...lineTargets(line, at, ctx.depth + 1, { walk: ctx.walk, vars: assignVars([...(ctx.assigns ?? []), ...more], ctx.vars, SPELL) }));
+    out.push(...lineTargets(line, at, ctx.depth + 1, {
+      walk: ctx.walk, vars: assignVars([...(ctx.assigns ?? []), ...more], ctx.vars, SPELL), handed: ctx.handed,
+    }));
   }
   return out;
 }
@@ -3249,6 +3397,10 @@ function gitTargets(args, seg, ctx, add, out) {
   const words = ctx.positional ? args.map((a) => a.replace(POSITIONAL, ctx.positional)) : args;
   const { inv, dir } = gitInvocation(words, ctx);
   const { sub } = inv;
+  // #596 -- `--exec-path=DIR` runs whatever DIR holds under git's name
+  if (inv.opts.execPath !== undefined && !vouchedExecPath(inv.opts.execPath, ctx.dir, ctx)) {
+    out.push(execPathHit(`--exec-path=${inv.opts.execPath}`));
+  }
   const rest = inv.paths.length ? [...inv.args, "--", ...inv.paths] : inv.args;
   // #585 -- the tree git writes into, however the line names it: asked once,
   // and only by a command that places a write
@@ -3660,6 +3812,47 @@ function wordTargets(typed, out, add, runs) {
 }
 
 /**
+ * The variables a program off the reader list is handed, each value judged
+ * as one more word handed to it (#595): `LOG_FILE=hooks/hooks.json node
+ * server.js` names the file as surely as `node server.js hooks/hooks.json`
+ * does. `ctx.handed` holds them as NAME=value: this command's prefix (env's
+ * words among them), a prefix on the shell that runs it, and what the line
+ * exported before it -- an export by name alone as `NAME=$NAME`, spelled here
+ * through the line's variables. A name with a reading of its own is left to
+ * it: WRITTEN_VARS (judged where it is set), PAGER_VARS (a command line) and
+ * READ_VARS (folders a program searches). A runner's guess at its later
+ * words is no program the guard knows was run, and is handed nothing.
+ */
+function handedTargets(ctx, out, add) {
+  if (ctx.guess) return;
+  for (const a of ctx.handed ?? []) {
+    const eq = a.indexOf("=");
+    const name = a.slice(0, eq);
+    if (!/^[A-Za-z_]\w*$/.test(name) || READ_VARS.has(name) || isWrittenVar(name) || carriesCommand(name)) continue;
+    for (const value of expandAssigned(a.slice(eq + 1), ctx.vars, MAX_PLACES).raws) {
+      // the shell expands no pattern in a value (`DEBUG=*` is a star), and a
+      // value may hold several words (`NODE_OPTIONS='--a x --b=y'`)
+      const parts = URL_WORD.test(value) ? [] : value.split(HANDED_PARTS);
+      for (const part of new Set([value, ...parts])) spelled(part, out, add, true);
+    }
+  }
+}
+
+/**
+ * The NAME=value words one segment puts into the environment of every
+ * command after it (#595): `export NAME=value`, `declare -x` and `typeset
+ * -x`, and a name exported alone, which holds whatever the line gave it.
+ */
+function exportedBy(seg) {
+  const { words } = unwrap(seg.words, READ);
+  if (!EXPORTS.test(words[0] ?? "")) return [];
+  const rest = words.slice(1);
+  if (words[0] !== "export" && !rest.some((a) => /^-[A-Za-z]*x/.test(a))) return [];
+  if (words[0] === "export" && rest.some((a) => /^-[A-Za-z]*n/.test(a))) return [];
+  return rest.filter((a) => !a.startsWith("-")).map((a) => (ASSIGNMENT.test(a) ? a : `${a}=$${a}`));
+}
+
+/**
  * One word judged as the path it spells and no more (#556): a write the guard
  * can't place is dropped here, where a known writer's would refuse, and so is
  * the guess at what an unspelled head reaches (#524). `literal` keeps a `*`,
@@ -3799,9 +3992,34 @@ function writeTargets(seg, ctx) {
     }
     for (const x of writes) add(x);
   }
+  // #595 -- what this command's program finds in its environment, and so does
+  // any program it starts (a pager, an alias): the line's exports, a prefix
+  // out on the shell that runs it, and its own prefix
+  ctx = { ...ctx, handed: [...(ctx.handed ?? []), ...assigns] };
   // #315 -- a pager variable set here (PAGER=, MANPAGER=, GIT_PAGER= ...)
   // names a program man, git or gh runs: its value is a command line too
   for (const inner of pagerCommands(assigns, w0)) out.push(...deeper(inner, ctx));
+  // #595 -- a variable set here that names a file a program writes (GIT_TRACE=,
+  // HISTFILE=, TMPDIR= ...) is that write, whatever command it is set on or
+  // before: judged like a redirect, so a device passes and so does a switch
+  // (`GIT_TRACE=1`), which the table leaves out. Declared by name alone
+  // (`export GIT_TRACE`), it is every value the line gave it.
+  for (const { name, value } of writtenPaths(assigns, w0)) {
+    const held = value === null ? ctx.vars?.get(name) : [value];
+    if (held === undefined) continue; // the session's own, which this line never set
+    const values = held === null || held === UNREADABLE ? [`$${name}`]
+      : held.flatMap((v) => writtenPaths([`${name}=${v}`], []).map((x) => x.value));
+    for (const v of values) if (!DEVICE.test(v)) add(v);
+  }
+  // #596 -- GIT_EXEC_PATH set here points git, and whatever runs git under
+  // this command, at a folder for its own programs: refused unless it is the
+  // installed git's, wherever it is set, as a tabled variable is judged
+  for (const { name, value } of setHere(assigns, w0, (n) => n === EXEC_PATH_VAR)) {
+    const held = value === null ? ctx.vars?.get(name) : [value];
+    if (held === undefined) continue; // the session's own, which this line never set
+    const values = held === null || held === UNREADABLE ? [`$${name}`] : held;
+    for (const v of values) if (!vouchedExecPath(v, ctx.dir, ctx)) out.push(execPathHit(`${name}=${v}`));
+  }
   const w = xargs && w0.length ? withStdin(w0, xargs.args) : w0;
   // #593 -- an `exec` with a feed and no command re-points the line's own stdin:
   // a shell reading stdin anywhere after it reads that, and is refused unread
@@ -3820,6 +4038,7 @@ function writeTargets(seg, ctx) {
     !seg.words.some((word) => word.includes("/") && WRAPPERS.has(cmdName(word)) && !plainProgram(word));
   if (!known && !ctx.guess) wordTargets(args, out, add, false);
   ctx = { ...ctx, known };
+  if (!known) handedTargets(ctx, out, add);
   // A command handed to another shell as a string is still a command: read
   // it the same way, one level down -- `bash -c`, `eval`, `su -c`, and a
   // heredoc or here-string fed to a shell (or to su) reading stdin (#258).
@@ -3840,6 +4059,7 @@ function writeTargets(seg, ctx) {
         walk: ctx.walk,
         gone: ctx.gone,
         vars: assignVars(assigns, ctx.vars, SPELL), // the line's variables, and this command's own prefix (#291)
+        handed: ctx.handed, // and what the shell's own environment holds is its commands' too (#595)
         shadowAll: ctx.shadow?.all || assigns.some((a) => /^PATH\+?=/.test(a)), // a PATH changed out here holds in there (#556)
         ...more,
       }));
@@ -3905,6 +4125,7 @@ function writeTargets(seg, ctx) {
   else if (cmd === "claude") claudeTargets(args, ctx, add);
   else if (RUNNERS.has(cmd)) {
     runnerTargets(cmd, args, ctx, add, out);
+    if (known) handedTargets(ctx, out, add); // #595 -- whatever its subcommand, a runner reads its environment
     // #556 -- a runner is no reader: the program or script it starts may write
     // any path the line hands it. A package manager's `exec` / `x` / `dlx`, as
     // its first bare word, had the words after it read as a line of their own
@@ -3942,7 +4163,10 @@ function writeTargets(seg, ctx) {
     // reader by its row, any other by every path its words spell
     if (cmd === "sed") sedTargets(typed, add);
     else if (AWKS.has(cmd)) awkTargets(typed, add);
-    else namedTargets(cmd, typed, args, ctx, out, add);
+    else {
+      namedTargets(cmd, typed, args, ctx, out, add);
+      if (known && !READERS.has(cmd)) handedTargets(ctx, out, add);
+    }
     // an alias holds a command line the shell runs when the name is next used
     if (cmd === "alias") {
       for (const a of typed) if (a.indexOf("=") > 0) gather(out, deeper(a.slice(a.indexOf("=") + 1), ctx));
@@ -3974,6 +4198,7 @@ function deeper(line, ctx) {
   if (ctx.depth >= MAX_NEST) return [{ deep: true }];
   return lineTargets(line, ctx.dir, ctx.depth + 1, {
     walk: ctx.walk, hops: ctx.hops, family: ctx.family, gone: ctx.gone, guess: ctx.guess, shadowAll: ctx.shadow?.all,
+    handed: ctx.handed,
   });
 }
 
@@ -4214,6 +4439,8 @@ function lineTargets(command, dir, depth, extra = {}) {
   let upstream = [];
   // #530 -- a pipe earlier on the line, or around it, may feed a shell further on (`x | (true; sh)`)
   let fed = Boolean(extra.fed);
+  // #595 -- what the line has exported so far, over what its caller's commands were handed
+  let handed = extra.handed ?? [];
   for (let k = 0; k < segs.length; k++) {
     if (overBudget(READ.budget)) { out.push({ deep: true }); return out; }
     if (k > 0 && PIPE.has(segs[k - 1].op)) fed = true;
@@ -4232,10 +4459,12 @@ function lineTargets(command, dir, depth, extra = {}) {
         const seg = { ...segs[k], words };
         // #556 -- an arithmetic body is a command only where a shell fails to parse it: a guess
         const guess = extra.guess || Boolean(seg.arith);
-        for (const d of places) gather(out, writeTargets(seg, { ...extra, dir: d, depth, up, vars, gone: gone || extra.gone, fed, guess, shadow }));
+        for (const d of places) gather(out, writeTargets(seg, { ...extra, dir: d, depth, up, vars, gone: gone || extra.gone, fed, guess, shadow, handed }));
       }
     }
     vars = lineVars(segs[k], vars, SPELL);
+    const exported = exportedBy(segs[k]);
+    if (exported.length) handed = [...handed, ...exported];
   }
   if (overBudget(READ.budget)) out.push({ deep: true });
   return out;

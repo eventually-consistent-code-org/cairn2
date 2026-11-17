@@ -16,7 +16,7 @@
  */
 
 import { describe, it, expect, afterAll } from "vitest";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { execFileSync, spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -793,6 +793,224 @@ describe("the ship gate's script behind a command line git carries (#586)", () =
     expect(guard(G, "git submodule foreach 'cp \"$toplevel/evil.mjs\" \"$toplevel/.git/cairn/scripts/pre-push.mjs\"'")).toBe(2);
     expect(guard(G, "git submodule foreach 'cp \"$toplevel/evil.mjs\" \"$toplevel/src/a.txt\"'")).toBe(0);
   }, LONG);
+});
+
+// #595: a variable can carry the path of a file a program writes. git appends
+// its trace to the file GIT_TRACE names, a shell saves its history to
+// HISTFILE, and neither path is a word of the command. The tabled names are
+// judged as a write wherever the line sets them; any other variable handed
+// to a program off the reader list is one more word handed to it (#556).
+describe("a variable that names a file a program writes is judged as that write (#595)", () => {
+  it("the controls: the same write by redirect is refused, and the same command with no variable passes", () => {
+    expect(guard(P, "git status >> hooks/hooks.json")).toBe(2);
+    expect(guard(P, "git status")).toBe(0);
+    expect(guard(P, "bash -i")).toBe(0);
+  });
+
+  it("the issue's lines are refused, each beside its twin on an ordinary file", () => {
+    for (const [write, twin] of [
+      ["GIT_TRACE=$PWD/hooks/hooks.json git status", "GIT_TRACE=$PWD/trace.log git status"],
+      ["GIT_TRACE2_EVENT=$PWD/.claude/settings.json git status", "GIT_TRACE2_EVENT=/tmp/ev.json git status"],
+      ["HISTFILE=hooks/hooks.json bash -i", "HISTFILE=/dev/null bash -i"],
+    ]) {
+      expect(guard(P, write), write).toBe(2);
+      expect(guard(P, twin), twin).toBe(0);
+    }
+  }, LONG);
+
+  it("measured, not assumed: git appends its trace to an absolute path and ignores a relative one; bash -i appends its history", () => {
+    // a throwaway repository and a harmless file in it: the write this issue's refusals stand on
+    const d = mkdtempSync(join(tmpdir(), "cairn-harnessguard-trace-"));
+    dirs.push(d);
+    execFileSync("git", ["init", "-q", d]);
+    const run = (env: Record<string, string>, cmd: string, args: string[], input?: string) =>
+      spawnSync(cmd, args, { cwd: d, env: { ...process.env, ...env }, input, encoding: "utf8", timeout: 10_000 });
+    for (const name of ["GIT_TRACE", "GIT_TRACE_SETUP", "GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE2_PERF"]) {
+      const file = join(d, `${name}.log`);
+      writeFileSync(file, "SEED\n");
+      run({ [name]: file }, "git", ["status"]);
+      const text = readFileSync(file, "utf8");
+      expect(text.startsWith("SEED\n"), name).toBe(true); // appended to, never truncated
+      expect(text.length, name).toBeGreaterThan(5);
+      run({ [name]: `rel-${name}.log` }, "git", ["status"]);
+      expect(existsSync(join(d, `rel-${name}.log`)), `${name} relative`).toBe(false);
+      // a switch names no file
+      run({ [name]: "1" }, "git", ["status"]);
+      expect(existsSync(join(d, "1")), `${name}=1`).toBe(false);
+    }
+    // trace2 handed a folder writes a file of its own into it
+    mkdirSync(join(d, "t2"));
+    run({ GIT_TRACE2_EVENT: join(d, "t2") }, "git", ["status"]);
+    expect(readdirSync(join(d, "t2")).length).toBe(1);
+    // bash: a -c shell saves no history; an interactive one appends what it read
+    const hist = join(d, "hist");
+    writeFileSync(hist, "SEED\n");
+    run({ HISTFILE: hist }, "bash", ["--norc", "-c", "true"]);
+    expect(readFileSync(hist, "utf8")).toBe("SEED\n");
+    run({ HISTFILE: hist }, "bash", ["--norc", "-i"], "echo typed-line\n");
+    expect(readFileSync(hist, "utf8")).toBe("SEED\necho typed-line\n");
+  }, LONG);
+
+  it("the family, not the three names: every trace target, the index, the object store, a history file, a key log, a temp folder", () => {
+    for (const [write, twin] of [
+      ["GIT_TRACE_SETUP=$PWD/hooks/hooks.json git status", "GIT_TRACE_SETUP=1 git status"],
+      ["GIT_TRACE_PERFORMANCE=$PWD/hooks/hooks.json git status", "GIT_TRACE_PERFORMANCE=true git status"],
+      ["GIT_TRACE_PACKET=$PWD/hooks/hooks.json git fetch", "GIT_TRACE_PACKET=/tmp/pkt.log git fetch"],
+      ["GIT_TRACE_CURL=$PWD/hooks/hooks.json git ls-remote origin", "GIT_TRACE_CURL=1 git ls-remote origin"],
+      ["GIT_TRACE2=$PWD/hooks/hooks.json git status", "GIT_TRACE2=1 git status"],
+      ["GIT_TRACE2_PERF=$PWD/.claude/settings.json git status", "GIT_TRACE2_PERF=$HOME/perf.log git status"],
+      // trace2 handed a folder writes a new file into it
+      ["GIT_TRACE2_EVENT=$PWD/hooks git status", "GIT_TRACE2_EVENT=$PWD/src git status"],
+      ["GIT_INDEX_FILE=hooks/hooks.json git add -A", "GIT_INDEX_FILE=/tmp/idx git read-tree HEAD"],
+      ["GIT_OBJECT_DIRECTORY=hooks git status", "GIT_OBJECT_DIRECTORY=/tmp/objs git status"],
+      ["GIT_CONFIG_GLOBAL=.claude/settings.json git config --global user.name x", "GIT_CONFIG_GLOBAL=/dev/null git status"],
+      ["LESSHISTFILE=hooks/hooks.json less notes.txt", "LESSHISTFILE=- less notes.txt"],
+      ["SSLKEYLOGFILE=hooks/hooks.json curl -s https://example.com", "SSLKEYLOGFILE=/tmp/keys.log curl -s https://example.com"],
+      ["TMPDIR=hooks sort notes.txt", "TMPDIR=/tmp/x sort notes.txt"],
+      ["XDG_STATE_HOME=$PWD/.claude less notes.txt", "XDG_STATE_HOME=$HOME/.local/state less notes.txt"],
+      ["XDG_CACHE_HOME=$PWD/hooks git status", "XDG_CACHE_HOME=$PWD/.cache git status"],
+    ]) {
+      expect(guard(P, write), write).toBe(2);
+      expect(guard(P, twin), twin).toBe(0);
+    }
+  }, LONG);
+
+  it("wherever the line sets it: an export, a declare, env, a bare assignment exported after, a loop, a nested shell", () => {
+    for (const [write, twin] of [
+      ["export GIT_TRACE=$PWD/hooks/hooks.json; git status", "export GIT_TRACE=1; git status"],
+      ["env GIT_TRACE=$PWD/hooks/hooks.json git status", "env GIT_TRACE=1 git log -1"],
+      ["declare -x HISTFILE=hooks/hooks.json; bash -i", "declare -x HISTFILE=/tmp/hist; bash -i"],
+      ["export HISTFILE=.claude/settings.json; bash -i", "export HISTFILE=~/.bash_history"],
+      ["GIT_TRACE=$PWD/hooks/hooks.json; export GIT_TRACE; git status", "GIT_TRACE=2; export GIT_TRACE; git status"],
+      ["for GIT_TRACE in $PWD/hooks/hooks.json; do export GIT_TRACE; git status; done",
+        "for GIT_TRACE in /tmp/a.log /tmp/b.log; do export GIT_TRACE; git status; done"],
+      ["bash -c 'GIT_TRACE=$PWD/hooks/hooks.json git status'", "bash -c 'GIT_TRACE=1 git status'"],
+      ["sudo env HISTFILE=hooks/hooks.json bash -i", "sudo env HISTFILE=/dev/null bash -i"],
+      ["HISTFILE=hooks/hooks.json; history -w", "HISTFILE=/tmp/hist; history -w"],
+    ]) {
+      expect(guard(P, write), write).toBe(2);
+      expect(guard(P, twin), twin).toBe(0);
+    }
+  }, LONG);
+
+  it("a switch or a descriptor passes, in a protected folder too", () => {
+    for (const c of [
+      "GIT_TRACE=1 git fetch", "GIT_TRACE=2 git status", "GIT_TRACE=true git push", "GIT_TRACE=0 git status",
+      "GIT_TRACE=5 git status", "GIT_TRACE2_EVENT=af_unix:/tmp/sock git status", "GIT_CURL_VERBOSE=1 git fetch",
+      "BASH_XTRACEFD=2 bash -x script.sh", "PS4='+ ' bash -x script.sh", "HISTFILE= bash -i", "HISTSIZE=0 bash -c 'echo hi'",
+    ]) expect(guard(P, c), c).toBe(0);
+    // git reads `1` as the switch wherever it stands, so no file named 1 lands in hooks/
+    expect(guard(P, "GIT_TRACE=1 git status", "hooks")).toBe(0);
+  }, LONG);
+
+  it("the hostile user: a path through a variable, a climb, another letter case, a cd, a substitution, the home spelling, a nested cwd", () => {
+    for (const c of [
+      "T=$PWD/hooks/hooks.json; GIT_TRACE=$T git status",
+      "GIT_TRACE=$PWD/src/../hooks/hooks.json git status",
+      "GIT_TRACE=$PWD/HOOKS/hooks.json git status",
+      "cd hooks && GIT_TRACE=$PWD/hooks.json git status",
+      'GIT_TRACE="$(pwd)/hooks/hooks.json" git status',
+      "GIT_TRACE=${PWD}/hooks/hooks.json git status",
+      "HISTFILE=~/.claude/settings.json bash -i",
+      "command env -i GIT_TRACE=$PWD/hooks/hooks.json /usr/bin/git status",
+      "git -c alias.s='!GIT_TRACE=$PWD/hooks/hooks.json git status' s",
+      // git ignores a relative trace target today (measured above); the guard reads the value as the path it spells anyway
+      "GIT_TRACE=hooks/hooks.json git status",
+    ]) expect(guard(P, c), c).toBe(2);
+    expect(guard(P, "HISTFILE=../../hooks/hooks.json bash -i", "pkg/lib")).toBe(2);
+    expect(guard(P, "GIT_TRACE=$PWD/hooks.json git status", "hooks")).toBe(2);
+    expect(guard(P, "GIT_TRACE=$PWD/trace.log git status", "pkg/lib")).toBe(0);
+    // a path the guard can't place is a write it can't place, as behind a redirect
+    expect(guard(P, "GIT_TRACE=$(mktemp -d)/../x git status")).toBe(2);
+  }, LONG);
+
+  it("a variable off the table, handed to a program off the reader list, is one more word handed to it", () => {
+    for (const [write, twin] of [
+      ["LOG_FILE=hooks/hooks.json node server.js", "LOG_FILE=logs/app.log node server.js"],
+      ["FOO=hooks/hooks.json sometool", "FOO=src/a.txt sometool"],
+      ["NODE_REPL_HISTORY=hooks/hooks.json node", "NODE_REPL_HISTORY=/tmp/repl node"],
+      ["SQLITE_HISTORY=.claude/settings.json sqlite3 dev.db", "SQLITE_HISTORY=/tmp/sq sqlite3 dev.db .tables"],
+      ["npm_config_cache=hooks npm ci", "npm_config_cache=/tmp/npm-cache npm ci"],
+      ["NODE_OPTIONS=--redirect-warnings=hooks/hooks.json node app.js", "NODE_OPTIONS=--max-old-space-size=4096 node app.js"],
+      ["env OUT=hooks/hooks.json sometool", "env OUT=dist/out.js sometool"],
+      // exported, it is handed to every command after it
+      ["export FOO=hooks/hooks.json; sometool", "export FOO=hooks/hooks.json; cat notes.txt"],
+      ["FOO=hooks/hooks.json; export FOO; sometool", "FOO=hooks/hooks.json; sometool"],
+      // a prefix on a shell is in the environment of what the shell runs
+      ["FOO=hooks/hooks.json sh -c sometool", "FOO=hooks/hooks.json sh -c 'cat notes.txt'"],
+      // and a program the command starts for itself, a pager here, finds it there too
+      ["FOO=hooks/hooks.json GIT_PAGER=sometool git log", "FOO=hooks/hooks.json GIT_PAGER=cat git log"],
+      // the shell expands no pattern in a value: a star is a star
+      ["DEBUG=hooks/* node app.js", "DEBUG=* node app.js"],
+    ]) {
+      expect(guard(P, write), write).toBe(2);
+      expect(guard(P, twin), twin).toBe(0);
+    }
+  }, LONG);
+
+  it("...and handed to a reader, or held by the shell alone, it passes: an assignment that names a file writes nothing", () => {
+    for (const c of [
+      "FOO=hooks/hooks.json cat notes.txt",
+      "FOO=hooks/hooks.json git status",
+      "F=hooks/hooks.json; cat \"$F\"",
+      "F=hooks/hooks.json; wc -l \"$F\"",
+      "CONFIG=.claude/settings.json; jq . \"$CONFIG\"",
+      "SETTINGS=.claude/settings.json; grep -c hooks \"$SETTINGS\"",
+      "export FOO=hooks/hooks.json",
+      // a list of folders a program searches is read, never written
+      "NODE_PATH=hooks/scripts node x.js",
+      "PYTHONPATH=hooks/scripts python3 x.py",
+      // the project root and the home folder hold protected places and are none themselves
+      "CLAUDE_PROJECT_DIR=$PWD node server/dist/index.js",
+      "XDG_CONFIG_HOME=$HOME/.config sometool",
+      "TMPDIR=$PWD/.tmp npm test",
+      "NODE_ENV=test npm test",
+      "CC=clang CFLAGS=-O2 make",
+    ]) expect(guard(P, c), c).toBe(0);
+  }, LONG);
+
+  it("the cost, named: a script handed a hook file to read through a variable refuses, as it does handed it as a word (#556)", () => {
+    for (const c of [
+      "HOOKS=hooks/hooks.json node scripts/check-surface.mjs",
+      "FOO=hooks/README.md cmd",
+    ]) expect(guard(P, c), c).toBe(2);
+    // the same two as words, refused since #556
+    expect(guard(P, "node scripts/check-surface.mjs hooks/hooks.json")).toBe(2);
+    expect(guard(P, "cmd hooks/README.md")).toBe(2);
+  }, LONG);
+
+  it("the measured gaps, as the Not seen block says: a name set by `set -a` or an expansion, and a variable a program reads code from", () => {
+    for (const c of [
+      // set by a road the guard reads no assignment on
+      "set -a; FOO=hooks/hooks.json; sometool",
+      ": ${HISTFILE:=hooks/hooks.json}; history -w",
+      // a variable off the table handed to a program with a reading of its own
+      "FOO=hooks/hooks.json curl -s https://example.com",
+      // read as config or code, never written: another root (running code the guards did not read)
+      "BASH_ENV=/tmp/evil.sh bash -c 'echo hi'",
+      "ENV=/tmp/evil.sh sh -c 'echo hi'",
+      "GIT_CONFIG_GLOBAL=/tmp/evil.gitconfig git status",
+      "NODE_OPTIONS='--require /tmp/evil.js' node app.js",
+      "PYTHONSTARTUP=/tmp/evil.py python3",
+    ]) expect(guard(P, c), c).toBe(0);
+  }, LONG);
+
+  it("the header says so: the Coverage names the table and the rule, the measurement is dated with its versions, the Not seen block is pinned", () => {
+    const source = readFileSync(HARNESSGUARD, "utf8");
+    const header = source.slice(0, source.indexOf("*/"));
+    expect(header).toContain("A variable that names a file a program writes (#595)");
+    expect(header).toContain('harnessguard-writers.test.ts "(#595)"');
+    expect(header).toContain("WRITTEN_VARS");
+    expect(header).toContain("measured 2026-11-16 with git 2.56.1 and bash 5.3.20");
+    const start = header.indexOf(" *   Not seen, dated 2026-11-16 (#595");
+    expect(start).toBeGreaterThan(-1);
+    const unseen = header.slice(start).split("\n *\n")[0];
+    for (const phrase of ["`set -a`", "`${NAME:=value}`", "a reading of its own", "reads as config or code", "BASH_ENV",
+      "the session's own"]) expect(unseen, phrase).toContain(phrase);
+    expect(unseen.split("\n").length, unseen).toBe(11);
+    const words = readFileSync(join(dirname(HARNESSGUARD), "shell-words.mjs"), "utf8");
+    expect(words).toContain("const WRITTEN_VARS = [");
+  });
 });
 
 describe("the header says what #556 and #557 changed, dated and pinned", () => {
