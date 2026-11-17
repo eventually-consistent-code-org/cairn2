@@ -130,6 +130,16 @@
  *   the line makes and feeds (`exec 3< x.sh; bash <&3`, `mkfifo p; echo ...
  *   > p & bash < p`), which are a script read from a file, as `bash x.sh`
  *   and `bash < x.sh` are: its text is the file's, not the line's (#531).
+ *   A `{name}` right before a redirect operator is read both ways (#597):
+ *   as the redirect's own, which it is to a bash from 4.1, so `bash {fd}<<<
+ *   '...' <&$fd` is a shell fed the here-string and `{fd}>file` a write to
+ *   the file; and as a word, which it is to bash 3.2, where what the
+ *   redirect reads is stdin's (`bash -s {fd}< <(...)`). The reader hands on
+ *   both readings of the line (shell-words.mjs, `plainName`), an array
+ *   element for the name included, and this guard keeps none of its own. A
+ *   name read back that only the shell can work out (`<&${a[0]}`) is
+ *   refused unread. Asserted: hooks.test.ts "(#597)", with a stand-in `cp`
+ *   run by both bashes, and shell-words.test.ts "(#597)".
  *   The commands in bash 5.3's `${ cmd; }` and `${| cmd; }` are read like
  *   the body of a `$(...)`: a `${` followed by a space, a tab, a newline or
  *   a `|`, #594: asserted by hooks.test.ts "(#594)", and against bash

@@ -82,7 +82,13 @@
  *   opened, a coprocess, and a shell after an `exec` that re-points the
  *   line's stdin. Asserted: writeguard.test.ts "(#593)". The body of bash
  *   5.3's `${ cmd; }` and `${| cmd; }` is read as a `$(...)`'s is (#594;
- *   asserted: writeguard.test.ts "(#594)"). TEXT_ARGS names the programs whose words are code or text,
+ *   asserted: writeguard.test.ts "(#594)"). A `{name}` right before a
+ *   redirect operator is read both ways (#597): the redirect's own to a bash
+ *   from 4.1, so `sh {fd}<<< '...' <&$fd` is a shell fed the here-string, and
+ *   a word to bash 3.2, where the feed is stdin's -- the reader's two
+ *   readings of the line (shell-words.mjs, `plainName`), with no reading kept
+ *   here. Asserted: writeguard.test.ts "(#597)", and against both bashes by
+ *   shell-words.test.ts "(#597)". TEXT_ARGS names the programs whose words are code or text,
  *   never a line (`awk '$1 > 5'` passes); a quoted argument of a program off
  *   that list reads as a line, so `npx x --grep 'a > b'` is refused, visibly,
  *   by decision (asserted: "an unknown program's quoted argument").
