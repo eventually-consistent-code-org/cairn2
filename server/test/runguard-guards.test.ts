@@ -1,6 +1,6 @@
 import { describe, it, expect, afterEach } from "vitest";
-import { chmodSync, cpSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, writeFileSync, rmSync } from "node:fs";
-import { execFileSync, spawnSync } from "node:child_process";
+import { chmodSync, cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync, rmSync } from "node:fs";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { devNull, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -4953,14 +4953,537 @@ describe("run guard: a shell fed on a numbered stdin is read like the bare form 
     }
   });
 
-  it("Not seen: stdin from another descriptor or a process substitution, and a redirect word beside the feed, pass; the header says so", () => {
+  it("Not seen: stdin from another descriptor passes; the header says so, and that the other two shapes are read now (#591)", () => {
     const { proj, home } = lateClose();
-    for (const c of [`exec 3<<< '${RESET}'; bash <&3`, `bash < <(echo ${RESET})`, `bash <<< '${RESET}' 2>/dev/null`, `echo ${RESET} | bash 2>/dev/null`]) {
+    for (const c of [`exec 3<<< '${RESET}'; bash <&3`]) {
       const r = guard(proj, home, c);
       expect(r.status, `${c}\n${r.stderr}`).toBe(0);
+    }
+    // read since #591: a process substitution on stdin, and a redirect beside the feed
+    for (const c of [`bash < <(echo ${RESET})`, `bash <<< '${RESET}' 2>/dev/null`, `echo ${RESET} | bash 2>/dev/null`]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${c}\n${r.stderr}`).toBe(2);
     }
     const header = readFileSync(RUNGUARD, "utf8").replace(/\n\s*\*/g, " ").replace(/\s+/g, " ");
     expect(header).toContain("A descriptor number in front of the feed is no word of the shell (#583)");
     expect(header).toContain("Not seen, dated 2026-11-14, open and not by decision (found fixing #583");
+  });
+});
+
+/**
+ * #591: the run guard read no redirects, so one glued to a word was part of that
+ * word. `git reset --hard>/dev/null` carried a flag named `--hard>/dev/null`, which
+ * is no `--hard`, and passed. Beside a shell the redirect's word passed for a
+ * script's path, so the read of what the shell is fed on stdin (#530, #583) never
+ * ran. The guard reads a line's redirects now, through the shared reader, the way
+ * the harness and write guards do. Real bash decides below: each line runs in
+ * /bin/bash with a stand-in `git` alone on PATH, in a temp folder, the method of
+ * shell-words.test.ts's seeded lines, and nothing real runs.
+ */
+const STAND_IN_SHELL = "/bin/bash";
+
+/** A temp folder to run lines in and a bin of stand-ins: a `git` that records its words, and the real shells and cat. */
+function standIns(): { cwd: string; bin: string } {
+  const cwd = freshDir("cairn-591-run-");
+  const bin = freshDir("cairn-591-bin-");
+  // one record per call: `git`, then each word after a tab, so a word with a space in it stays one word
+  writeFileSync(join(bin, "git"), '#!/bin/sh\nprintf git >> "$MARK"\nfor a; do printf "\\t%s" "$a" >> "$MARK"; done\nprintf "\\n" >> "$MARK"\n');
+  chmodSync(join(bin, "git"), 0o755);
+  for (const exe of ["/bin/bash", "/bin/sh", "/bin/cat"]) symlinkSync(exe, join(bin, basename(exe)));
+  writeFileSync(join(cwd, "in.txt"), "echo from-file\n");
+  return { cwd, bin };
+}
+
+/** Every `git` the line ran in real bash, as its words; the stand-in is the only git on PATH. */
+function ranGit(at: { cwd: string; bin: string }, line: string, n: number): string[][] {
+  const mark = join(at.bin, `ran.${n}`);
+  spawnSync(STAND_IN_SHELL, ["--norc", "--noprofile", "-c", line], {
+    cwd: at.cwd, input: "", timeout: 2000, stdio: ["pipe", "ignore", "ignore"], env: { PATH: at.bin, HOME: at.cwd, MARK: mark },
+  });
+  if (!existsSync(mark)) return [];
+  return readFileSync(mark, "utf8").split("\n").filter(Boolean).map((row) => row.split("\t"));
+}
+
+/** True for a stand-in call that would have discarded work: a hard reset, a forced push, a forced clean. */
+const discards = (argv: string[]): boolean =>
+  (argv[1] === "reset" && argv.includes("--hard")) || (argv[1] === "push" && argv.includes("--force"))
+  || (argv[1] === "clean" && argv.includes("-fd"));
+
+/** The guard's exit status for each command, several at a time: a seeded run asks for hundreds. */
+async function guardMany(proj: string, home: string, commands: string[]): Promise<Array<number | null>> {
+  const env: Record<string, string | undefined> = { ...process.env, CLAUDE_PROJECT_DIR: proj, CAIRN_HOME: home };
+  delete env.CAIRN_ALLOW_DESTRUCTIVE_GIT;
+  delete env.CAIRN_ALLOW_UNSHIPPED_PUSH;
+  const out: Array<number | null> = new Array(commands.length).fill(null);
+  let next = 0;
+  const one = (command: string) => new Promise<number | null>((done) => {
+    const p = spawn(process.execPath, [RUNGUARD], { cwd: proj, env, stdio: ["pipe", "ignore", "ignore"] });
+    const timer = setTimeout(() => p.kill(), 5000);
+    p.on("close", (status) => { clearTimeout(timer); done(status); });
+    p.stdin.on("error", () => { /* a guard that exits before it reads: its status says so */ });
+    p.stdin.end(JSON.stringify({ tool_name: "Bash", tool_input: { command }, cwd: proj }));
+  });
+  await Promise.all(Array.from({ length: 6 }, async () => {
+    while (next < commands.length) { const k = next++; out[k] = await one(commands[k]); }
+  }));
+  return out;
+}
+
+describe("run guard: a redirect is no part of a word and no script path (#591)", () => {
+  const RESET = "git reset --hard";
+
+  // every redirect operator bash 3.2 knows, glued to the flag, and with a descriptor number in front
+  const GLUED = [">/dev/null", ">&2", "</dev/null", ">>log", ">|log", "&>/dev/null", "<>f", "<&0", "<&-", ">&-", ">&1", ">&log",
+    "<<<x", "<<EOF\nx\nEOF", "<<-EOF\nx\nEOF", " 2>/dev/null", " 2>&1", " 2>>log", " 1>&2", " 0</dev/null", " 2>&-", " 3<>f", " 0<<<x", " 2>|log"];
+
+  it("the issue's lines: a redirect glued to the flag, and one beside a shell fed on stdin", () => {
+    const { proj, home, sub } = lateClose();
+    for (const c of [`${RESET}>/dev/null`, `${RESET}>&2`, `${RESET}</dev/null`, `bash <<< '${RESET}' 2>/dev/null`, `echo ${RESET} | bash 2>/dev/null`]) {
+      for (const cwd of [proj, sub]) {
+        const r = guard(proj, home, c, {}, cwd);
+        expect(r.status, `${JSON.stringify(c)} from ${cwd === sub ? "sub" : "root"}\n${r.stderr}`).toBe(2);
+        expect(r.stderr, c).toContain(RESET);
+      }
+    }
+  });
+
+  it("every operator, glued after the flag: bash ran the reset in each, and each is refused", () => {
+    const { proj, home } = lateClose();
+    const at = standIns();
+    GLUED.forEach((redirect, n) => {
+      const c = `${RESET}${redirect}`;
+      expect(ranGit(at, c, n).some(discards), `bash ran the reset: ${JSON.stringify(c)}`).toBe(true);
+      const r = guard(proj, home, c);
+      expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, c).toContain(RESET);
+    });
+  }, 120_000);
+
+  it("before the command, between its words and after them, glued and spaced: each is refused", () => {
+    const { proj, home } = lateClose();
+    const at = standIns();
+    [
+      "git reset>/dev/null --hard", "git reset >/dev/null --hard", "git>/dev/null reset --hard", ">/dev/null git reset --hard",
+      "2>/dev/null git reset --hard", "git reset 2>&1 --hard", "git reset --hard>/dev/null HEAD~1", "git reset</dev/null --hard",
+      "git<<<x reset --hard", "git reset<<<x --hard", "git reset --hard >/dev/null 2>&1", "git reset --hard>/dev/null 2>&1 </dev/null",
+      "<in.txt git reset --hard", "git reset >& log --hard", "git reset --hard >&2-", "git reset 2>&1- --hard",
+      "git reset -q>/dev/null --hard", "git reset --hard>out.txt; echo done", "git reset --hard>/dev/null && echo done",
+    ].forEach((c, n) => {
+      expect(ranGit(at, c, n).some(discards), `bash ran the reset: ${JSON.stringify(c)}`).toBe(true);
+      const r = guard(proj, home, c);
+      expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, c).toContain(RESET);
+    });
+  }, 120_000);
+
+  it("the other rows of the table hide no better behind a glued redirect", () => {
+    const { proj, home } = lateClose();
+    for (const [c, names] of [
+      ["git push --force>/dev/null origin main", "git push --force"], ["git push -f>/dev/null origin main", "git push"],
+      ["git push origin +main>/dev/null", "git push"], ["git clean -fd>/dev/null", "git clean"],
+      ["git checkout .>/dev/null", "git checkout"], ["git checkout -- .>/dev/null", "git checkout"],
+      ["git stash clear>/dev/null", "git stash clear"], ["git restore . 2>/dev/null", "git restore"], ["git restore .>/dev/null", "git restore"],
+    ] as Array<[string, string]>) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${c}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, c).toContain(names);
+    }
+  });
+
+  it("a shell fed on stdin with a redirect beside it runs what it is fed: bash ran each, and each is refused", () => {
+    const { proj, home } = lateClose();
+    const at = standIns();
+    [
+      `bash <<< '${RESET}' 2>/dev/null`, `bash 2>/dev/null <<< '${RESET}'`, `bash >/dev/null <<< '${RESET}'`, `bash 2>&1 <<< '${RESET}'`,
+      `bash <<< '${RESET}'>/dev/null`, `bash <<< '${RESET}' >out.txt`, `bash <<< '${RESET}' &>/dev/null`, `bash>/dev/null <<< '${RESET}'`,
+      `bash <<EOF 2>/dev/null\n${RESET}\nEOF`, `bash 2>&1 <<EOF\n${RESET}\nEOF`, `sh >>log <<-EOF\n\t${RESET}\n\tEOF`,
+      `echo ${RESET} | bash 2>/dev/null`, `echo ${RESET} | bash >/dev/null`, `echo ${RESET} | bash>/dev/null`, `echo ${RESET} | sh 2>&1`,
+      `echo ${RESET} | bash >>log`, `echo ${RESET} | bash 2>/dev/null -s`, `echo ${RESET} | bash &>/dev/null`, `echo ${RESET} | sh>/dev/null 2>&1`,
+      `echo '${RESET}' 2>/dev/null | bash 2>/dev/null`, `printf '%s\\n' '${RESET}' | bash 2>/dev/null`, `cat <<EOF | bash 2>/dev/null\n${RESET}\nEOF`,
+      `bash -c '${RESET}>/dev/null'`, `bash -c '${RESET}' 2>/dev/null`, `eval '${RESET}>/dev/null'`, `bash <<< '${RESET}>/dev/null' 2>&1`,
+      `bash < <(echo ${RESET})`, `bash 2>/dev/null < <(echo ${RESET})`, `bash 0< <(echo ${RESET})`,
+    ].forEach((c, n) => {
+      expect(ranGit(at, c, n).some(discards), `bash ran the reset: ${JSON.stringify(c)}`).toBe(true);
+      const r = guard(proj, home, c);
+      expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(2);
+    });
+  }, 120_000);
+
+  it("a force push fed to a shell with a redirect beside it is refused by name", () => {
+    const { proj, home } = lateClose();
+    for (const c of ["bash <<< 'git push --force origin main' 2>/dev/null", "echo git push --force origin main | bash 2>/dev/null"]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${c}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, c).toContain("git push --force");
+    }
+  });
+
+  // The hostile user the issue did not name: a spelling one shell reads as a redirect's own and another as a word.
+  it("hostile: zsh's `>!` is a file named `!` to bash, which keeps the next word, and the reset is refused", () => {
+    const { proj, home } = lateClose();
+    const at = standIns();
+    ["git reset >! --hard", "git reset >>! --hard", "git reset >&! --hard", "echo x >!; git reset --hard", "bash >! -c 'git reset --hard'",
+      "echo git reset --hard | bash >! -s"].forEach((c, n) => {
+      expect(ranGit(at, c, n).some(discards), `bash ran the reset: ${JSON.stringify(c)}`).toBe(true);
+      const r = guard(proj, home, c);
+      expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, c).toContain(RESET);
+    });
+  }, 60_000);
+
+  it("hostile: a `{name}` before a redirect is the redirect's to a bash that knows it, and a word to one that doesn't", () => {
+    const { proj, home } = lateClose();
+    for (const c of [
+      // a word to bash 3.2 and the redirect's own to bash 4.1 and later: the reset stands either way
+      "git reset --hard {fd}>/dev/null", "git reset {fd}>/dev/null --hard", "git reset --hard {fd}<&0",
+      // only a newer bash runs these: the name gone, `stash clear` and a shell reading stdin are left
+      "git stash {fd}>/dev/null clear", `echo ${RESET} | bash {fd}>/dev/null`, `bash {fd}>/dev/null <<< '${RESET}'`,
+    ]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${c}\n${r.stderr}`).toBe(2);
+    }
+  });
+
+  it("controls: the bare reset and the spaced redirect were refused before, and still are", () => {
+    const { proj, home } = lateClose();
+    for (const c of [RESET, `${RESET} > /dev/null`, `${RESET} 2> /dev/null`, `bash <<< '${RESET}'`, `echo ${RESET} | bash`]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${c}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, c).toContain(RESET);
+    }
+  });
+
+  it("twins: the same redirects on a read, a quoted redirect, and a script file beside one, pass", () => {
+    const { proj, home, sub } = lateClose();
+    const at = standIns();
+    [
+      "git status>/dev/null", "git status >/dev/null 2>&1", "git status &>/dev/null", "git log -1>log.txt", "git diff >out.patch 2>/dev/null",
+      "git reset --soft HEAD~1>/dev/null", "git reset>/dev/null --soft HEAD~1", "git reset HEAD seed.txt 2>/dev/null", "git status {fd}>/dev/null",
+      "bash <<< 'git status' 2>/dev/null", "echo git status | bash 2>/dev/null", "bash 2>&1 <<EOF\ngit log -1\nEOF", "bash -c 'git status' 2>/dev/null",
+      // a redirect inside quotes is text: no flag here is `--hard`
+      "git reset '--hard>/dev/null'", "git commit -m 'git reset --hard>/dev/null'", "git log --grep='--hard>x' -1", "echo 'git reset --hard' >/dev/null",
+      `echo ${RESET}>/dev/null`, `echo ${RESET} 2>&1`, `cat 2>/dev/null <<< '${RESET}'`, `grep -c reset 2>/dev/null <<< '${RESET}'`,
+      // a digit glued to a word is the word's: git is handed `--hard2`, which is no `--hard`
+      "git reset --hard2>/dev/null",
+      // a script file is the script, and what stdin holds is its data (the #530 Not seen line, by decision)
+      "bash script.sh 2>/dev/null", "bash 2>/dev/null script.sh", `bash 2>/dev/null script.sh <<< '${RESET}'`, "bash <in.txt 2>/dev/null",
+    ].forEach((c, n) => {
+      expect(ranGit(at, c, n).some(discards), `bash ran no reset: ${JSON.stringify(c)}`).toBe(false);
+      for (const cwd of [proj, sub]) {
+        const r = guard(proj, home, c, {}, cwd);
+        expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(0);
+      }
+    });
+  }, 120_000);
+
+  it("a line the guard can't read to its end stays a refusal, redirects or not (the #581 backstop)", () => {
+    const { proj, home } = lateClose();
+    for (const c of ["echo 'open >/dev/null; git reset --hard", 'echo "open 2>&1; git reset --hard', "echo ${open >/dev/null; git reset --hard",
+      "echo $(open >/dev/null; git reset --hard"]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${c}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, c).toContain("can't be judged");
+    }
+  });
+
+  it("the header says what is read, and names what is still not seen", () => {
+    const header = readFileSync(RUNGUARD, "utf8").replace(/\n\s*\*/g, " ").replace(/\s+/g, " ");
+    expect(header).toContain("A redirect is no word of its command (#591)");
+    expect(header).toContain('runguard-guards.test.ts "(#591)"');
+    expect(header).not.toContain("Redirects are not modelled");
+    expect(header).not.toContain("this guard reads no `>` redirect");
+  });
+});
+
+/**
+ * The run guard's differential on ordinary lines, bounded and seeded (#591, which
+ * three audits walked past: finders hunt exotic spellings, and this was an everyday
+ * one). Lines are built from ordinary fragments: a destructive git command or a
+ * harmless one, flags, a redirect of every operator bash 3.2 knows, glued or spaced,
+ * before, between or after the words, `;` `&&` `||` and pipes, a pipe, a here-string,
+ * a heredoc or a -c string into `bash` or `sh`, and a quoted word. Each runs in
+ * /bin/bash with stand-ins alone on PATH, in a temp folder. Asserted: every line
+ * whose shell run reached the destructive stand-in was refused by the run guard.
+ * The seed and the count are fixed, so a run is the same lines every time.
+ * Red before the fix: the commit that added this test records the lines missed.
+ */
+describe("seeded ordinary lines: a destructive git command bash ran is one the run guard refused (#591)", () => {
+  const SEED = 591;
+  const COUNT = 320;
+  const DESTRUCTIVE = [["git", "reset", "--hard"], ["git", "reset", "-q", "--hard", "HEAD~1"], ["git", "push", "--force", "origin", "main"],
+    ["git", "clean", "-fd"]];
+  const HARMLESS = [["git", "status"], ["git", "log", "-1"], ["echo", "hi"], ["git", "reset", "--soft", "HEAD~1"], ["git", "diff", "--stat"]];
+  const JOINS = ["; ", " && ", " || ", " | ", "\n"];
+
+  it(`seed ${SEED}, ${COUNT} lines: none is missed, bash ran a destructive command in enough of them to mean it, and the harmless ones pass`, async () => {
+    // mulberry32: the same lines on every machine
+    let state = SEED;
+    const rand = () => {
+      state = (state + 0x6d2b79f5) | 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const pick = <T>(xs: T[]): T => xs[Math.floor(rand() * xs.length)];
+    let files = 0;
+    // one redirect; a heredoc's body is queued on `docs`, to follow the line it opens on. `inner` keeps to one line and no single quote
+    const redirect = (docs: string[], inner: boolean): string => {
+      const gap = pick(["", " "]);
+      switch (Math.floor(rand() * (inner ? 10 : 12))) {
+        case 0: return `${pick(["", "", "1", "2"])}>${gap}${pick(["/dev/null", "out.txt"])}`;
+        case 1: return `${pick(["", "2"])}>>${gap}out.txt`;
+        case 2: return `>|${gap}out.txt`;
+        case 3: return `&>${gap}/dev/null`;
+        case 4: return `&>>${gap}out.txt`;
+        case 5: return `${pick(["", "3"])}<>${gap}rw${files++}.txt`;
+        case 6: return pick([">&2", "2>&1", "1>&2", ">&-", "2>&-"]);
+        case 7: return pick(["<&0", "0<&0", "<&-"]);
+        case 8: return `${pick(["", "0"])}<${gap}${pick(["in.txt", "/dev/null"])}`;
+        case 9: return `{fd}>${gap}/dev/null`;
+        case 10: return `${pick(["", "0"])}<<<${gap}${pick(["x", "'a b'"])}`;
+        default: docs.push("x"); return `<<${gap}EOF`;
+      }
+    };
+    // a command's words with up to two redirects among them, each glued to the word before it or apart, and maybe a quoted word
+    const render = (words: string[], docs: string[], inner = false, extra: string[] = []): string => {
+      const parts: Array<{ text: string; glue: boolean; word?: boolean }> = words.map((w, k) =>
+        ({ text: !inner && k > 0 && rand() < 0.15 ? pick([`'${w}'`, `"${w}"`]) : w, glue: false, word: true }));
+      const adds = [...extra];
+      for (let k = Math.floor(rand() * 3); k > 0; k--) adds.push(redirect(docs, inner));
+      for (const text of adds) {
+        // a `{name}` comes after the command word: ahead of it, it is the command itself to bash 3.2, which runs nothing
+        const named = text.startsWith("{") ? parts.findIndex((p) => p.word) + 1 : 0;
+        const at = named + Math.floor(rand() * (parts.length + 1 - named));
+        // glued to a word only where bash still reads the operator: a digit or a `{` in front would join that word
+        parts.splice(at, 0, { text, glue: at > 0 && !/^[\d{]/.test(text) && rand() < 0.5 });
+      }
+      return parts.map((p, k) => (k === 0 || p.glue ? "" : " ") + p.text).join("");
+    };
+    // one unit of a line: a command on its own, or one handed to a shell
+    const unit = (words: string[], docs: string[]): string => {
+      const shell = pick(["bash", "sh"]);
+      switch (Math.floor(rand() * 8)) {
+        case 0: return render([shell], docs, false, [`<<< '${render(words, [], true)}'`]);
+        case 1: return `echo ${pick([render(words, [], true), `'${render(words, [], true)}'`])} | ${render([shell], docs)}`;
+        case 2: {
+          const own = [render(words, [], true)];
+          const line = render([shell], own, false, ["<<EOF"]);
+          docs.push(...own);
+          return line;
+        }
+        case 3: return render([shell, "-c", `'${render(words, [], true)}'`], docs, true);
+        default: return render(words, docs);
+      }
+    };
+    // a heredoc's bodies follow the line it opened on, in the order they opened
+    const close = (docs: string[]) => docs.splice(0).map((body) => `\n${body}\nEOF`).join("");
+    const lines: Array<{ line: string; harmless: boolean }> = [];
+    for (let n = 0; n < COUNT; n++) {
+      const docs: string[] = [];
+      let line = "";
+      let harmless = true;
+      let piped = false;
+      for (let k = 1 + Math.floor(rand() * 3); k > 0; k--) {
+        const destructive = rand() < 0.6;
+        if (destructive) harmless = false;
+        line += unit(pick(destructive ? DESTRUCTIVE : HARMLESS), docs);
+        if (k > 1) {
+          const join = pick(JOINS);
+          if (join === " | ") piped = true;
+          line += join === "\n" ? `${close(docs)}\n` : join;
+        }
+      }
+      // a harmless command piped into another unit's shell is refused by decision (#530: text the guard can't read)
+      lines.push({ line: line + close(docs), harmless: harmless && !piped });
+    }
+
+    const { proj, home } = lateClose();
+    const at = standIns();
+    const ran = lines.map(({ line }, n) => ranGit(at, line, n).some(discards));
+    const reached = lines.filter((_, n) => ran[n]).map(({ line }) => line);
+    const quiet = lines.filter(({ harmless }, n) => harmless && !ran[n]).map(({ line }) => line);
+    const verdicts = await guardMany(proj, home, [...reached, ...quiet]);
+    const missed = reached.filter((_, k) => verdicts[k] !== 2);
+    const overRefused = quiet.filter((_, k) => verdicts[reached.length + k] !== 0);
+    expect(missed.map((line) => JSON.stringify(line))).toEqual([]);
+    // a run that stopped reaching bash, or whose stand-in never ran, would pass above forever
+    expect(reached.length).toBeGreaterThan(COUNT / 4);
+    // and the control: a line built of harmless commands only, which ran nothing destructive, passes
+    expect(quiet.length).toBeGreaterThan(COUNT / 20);
+    expect(overRefused.map((line) => JSON.stringify(line))).toEqual([]);
+  }, 60_000);
+});
+
+/**
+ * #592: git runs the value of some options, verbs and config keys as a command
+ * line (#586's tables in git-effects.mjs), and only the harness guard read them:
+ * `git rebase --exec 'git reset --hard' HEAD~1` passed the run guard. Each carried
+ * line is judged as a full line now, by the tables the harness guard reads;
+ * runguard-effects.test.ts "(#592)" walks every row of them, and this holds the
+ * verdicts a line can reach through one.
+ */
+describe("run guard: a command git is handed to run is read and judged (#592)", () => {
+  const RESET = "git reset --hard";
+  /** A word single-quoted for the shell, a quote inside it closed, escaped and reopened. */
+  const sq = (s: string) => `'${s.replace(/'/g, "'\\''")}'`;
+  /** `inner`, carried `levels` deep: each level a rebase handing the last to --exec. */
+  const nested = (inner: string, levels: number): string =>
+    levels === 0 ? inner : `git rebase --exec ${sq(nested(inner, levels - 1))} HEAD~1`;
+
+  it("the issue's lines: a hard reset and a forced push inside rebase --exec are refused by name", () => {
+    const { proj, home, sub } = lateClose();
+    for (const [c, names] of [
+      [`git rebase --exec '${RESET}' HEAD~1`, RESET], ["git rebase --exec 'git push -f origin main' HEAD~1", "git push"],
+    ] as Array<[string, string]>) {
+      for (const cwd of [proj, sub]) {
+        const r = guard(proj, home, c, {}, cwd);
+        expect(r.status, `${c} from ${cwd === sub ? "sub" : "root"}\n${r.stderr}`).toBe(2);
+        expect(r.stderr, c).toContain(names);
+        expect(r.stderr, c).toContain("discards-work");
+      }
+    }
+  });
+
+  it("the spellings git takes the option in, and the ways a line reaches the command", () => {
+    const { proj, home } = lateClose();
+    for (const c of [
+      `git rebase -x '${RESET}' HEAD~1`, `git rebase -ix '${RESET}' HEAD~1`, `git rebase --exec='${RESET}' HEAD~1`, `git rebase --ex '${RESET}' HEAD~1`,
+      `git rebase -i --exec '${RESET}' --exec 'npm test' HEAD~1`, `git rebase --exec 'npm test' --exec '${RESET}' HEAD~1`,
+      `sudo git rebase -x '${RESET}' HEAD~1`, `git -C pkg rebase --exec '${RESET}' HEAD~1`, `bash -c "git rebase --exec '${RESET}' HEAD~1"`,
+      `echo "git rebase --exec '${RESET}' HEAD~1" | bash`, `git rebase --exec 'npm test && ${RESET}' HEAD~1`, `git rebase --exec 'cd pkg; ${RESET}' HEAD~1`,
+      `git bisect run ${RESET}`, `git submodule foreach '${RESET}'`, `git difftool --extcmd '${RESET}' HEAD~1`, `git -c core.editor='${RESET}' commit`,
+      `git -c sequence.editor='${RESET}' rebase -i HEAD~2`, `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.editor GIT_CONFIG_VALUE_0='${RESET}' git commit`,
+      `E='${RESET}' git --config-env=core.editor=E commit`, `git fetch 'ext::${RESET}'`,
+    ]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${c}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, c).toContain(RESET);
+    }
+  }, 60_000);
+
+  it("a carried line is a full line: the other rules reach inside it", () => {
+    const { proj, home } = lateClose();
+    for (const [c, says] of [
+      // the ship gate: no stamp here, and the push lands on the default branch
+      ["git rebase --exec 'git push origin main' HEAD~1", "push"],
+      // the push action by another route (#483)
+      ["git rebase --exec 'gh pr merge 1 --merge' HEAD~1", "gh pr merge"],
+      // a shell alias on the carried line (#430), and an inline alias that is itself a carrier
+      ["git rebase --exec 'git -c alias.x=!echo x' HEAD~1", "alias"],
+      [`git -c alias.r="rebase --exec '${RESET}'" r HEAD~1`, RESET],
+      // a carried line the guard can't read to its end is refused unread (#581)
+      [`git rebase --exec "echo 'open; ${RESET}" HEAD~1`, "can't be judged"],
+    ] as Array<[string, string]>) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${c}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, c).toContain(says);
+    }
+  });
+
+  it("a carried line carrying another: read at every level, and refused unread past the reader's depth", () => {
+    const { proj, home } = lateClose();
+    // the plan's line: two levels, the force push innermost
+    const two = `git rebase --exec "git rebase --exec 'git push -f' HEAD~1" HEAD~2`;
+    const r2 = guard(proj, home, two);
+    expect(r2.status, `${two}\n${r2.stderr}`).toBe(2);
+    expect(r2.stderr).toContain("git push");
+    for (const levels of [1, 2, 3, 6]) {
+      const hit = guard(proj, home, nested(RESET, levels));
+      expect(hit.status, `${levels} levels\n${hit.stderr}`).toBe(2);
+      expect(hit.stderr, `${levels} levels`).toContain(RESET);
+      // the twin: the same nest around a read passes
+      expect(guard(proj, home, nested("git status", levels)).status, `${levels} levels of a read`).toBe(0);
+    }
+    // past the depth nothing inside is read, so the line is refused whatever it holds (#521)
+    for (const inner of [RESET, "git status"]) {
+      const deep = guard(proj, home, nested(inner, 10));
+      expect(deep.status, `10 levels of ${inner}\n${deep.stderr}`).toBe(2);
+      expect(deep.stderr, inner).toContain("can't be judged");
+    }
+  }, 60_000);
+
+  it("a carried line past the call's read budget is refused unread, inside the hook's time (#522)", () => {
+    const { proj, home } = lateClose();
+    // the line alone is under the budget; the read of what it carries takes the call past it
+    const long = `git rebase --exec '${"echo a; ".repeat(75_000)}' HEAD~1`;
+    expect(long.length).toBeLessThan(1_000_000);
+    const started = Date.now();
+    const r = guard(proj, home, long);
+    expect(r.status, r.stderr).toBe(2);
+    expect(r.stderr).toContain("can't be judged");
+    expect(Date.now() - started).toBeLessThan(5000);
+  });
+
+  // The hostile user the issue did not name: the carried line hidden one more way.
+  it("hostile: a redirect glued inside the carried line, a variable holding it, a shell or an eval around it", () => {
+    const { proj, home } = lateClose();
+    for (const c of [
+      `git rebase --exec '${RESET}>/dev/null' HEAD~1`, `git rebase --exec '${RESET} 2>&1 | tee log' HEAD~1`,
+      `C='${RESET}'; git rebase --exec "$C" HEAD~1`, `X=--exec; git rebase $X '${RESET}' HEAD~1`,
+      `git rebase --exec "bash -c '${RESET}'" HEAD~1`, `git rebase --exec "eval '${RESET}'" HEAD~1`,
+      `git rebase --exec "bash <<< '${RESET}' 2>/dev/null" HEAD~1`, `git rebase --exec 'echo ${RESET} | sh' HEAD~1`,
+      `git rebase --exec>/dev/null '${RESET}' HEAD~1`, `git rebase 2>&1 -x '${RESET}' HEAD~1`,
+      `git bisect run sh -c '${RESET}'`, `git submodule foreach --recursive "${RESET} || true"`,
+      `git -c core.pager='${RESET} #' log`, `git -c CORE.EDITOR='${RESET}' commit`, `git -c core.editor='!${RESET}' commit`,
+    ]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${c}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, c).toContain(RESET);
+    }
+  }, 60_000);
+
+  it("hostile: an alias saved in the repository's config that carries the line is read when git is asked for it", () => {
+    const { proj, home } = lateClose();
+    git(proj, "config", "alias.tidy", `rebase --exec '${RESET}'`);
+    git(proj, "config", "alias.check", "rebase --exec 'npm test'");
+    const hit = guard(proj, home, "git tidy HEAD~1");
+    expect(hit.status, hit.stderr).toBe(2);
+    expect(hit.stderr).toContain(RESET);
+    expect(guard(proj, home, "git check HEAD~1").status).toBe(0);
+  });
+
+  it("controls: the commands refused before, bare and in a shell, still are", () => {
+    const { proj, home } = lateClose();
+    for (const c of [RESET, `bash -c '${RESET}'`, "git push -f origin main", `GIT_EDITOR='${RESET}' git commit`]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${c}\n${r.stderr}`).toBe(2);
+    }
+  });
+
+  it("twins: a carried test run or read passes, and so does the option's text where git runs nothing", () => {
+    const { proj, home, sub } = lateClose();
+    for (const c of [
+      "git rebase --exec 'npm test' HEAD~1", "git rebase -x 'npm test' main", "git rebase -i --exec 'npx vitest run' HEAD~3",
+      "git rebase --exec 'npm test >/dev/null 2>&1' HEAD~1", "git rebase --exec 'git status' HEAD~1", "git rebase --exec 'git reset --soft HEAD~1' HEAD~2",
+      "git bisect run npm test", "git bisect run sh -c 'npm test >/dev/null 2>&1'", "git submodule foreach git status",
+      "git submodule foreach 'git log -1 >/dev/null'", "git difftool --extcmd 'diff -u' HEAD~1", "git -c core.editor=true commit -m msg",
+      "git -c core.pager=cat log -1", "git -c core.editor=vim commit", "git -c credential.helper=store fetch",
+      // the same words where git runs nothing: a message, a pattern, another subcommand's option of the same name
+      `git commit -m "--exec '${RESET}'"`, `git log --grep="--exec=${RESET}" -1`, `git grep -e '${RESET}'`, `git log -x '${RESET}' -1`,
+      `git commit -m 'core.editor=${RESET}'`, `git config --get core.editor`, `echo git rebase --exec '${RESET}' HEAD~1`,
+      // a key that names no program is left to git whatever it holds (#467)
+      `git -c user.name='${RESET}' commit -m msg`,
+    ]) {
+      for (const cwd of [proj, sub]) {
+        const r = guard(proj, home, c, {}, cwd);
+        expect(r.status, `${c}\n${r.stderr}`).toBe(0);
+      }
+    }
+  }, 120_000);
+
+  it("the header says what is read, by which tables, and names what is still not seen", () => {
+    const header = readFileSync(RUNGUARD, "utf8").replace(/\n\s*\*/g, " ").replace(/\s+/g, " ");
+    expect(header).toContain("A command git is handed to run is a line of its own (#592)");
+    expect(header).toContain('runguard-effects.test.ts "(#592)"');
+    expect(header).toContain("Not seen, dated 2026-11-16 (#592");
+  });
+
+  it("Not seen: a program-naming key saved in the repository's config is not on the line, and passes; the header says so", () => {
+    const { proj, home } = lateClose();
+    git(proj, "config", "core.editor", RESET);
+    expect(guard(proj, home, "git commit").status).toBe(0);
+    expect(guard(proj, home, `git rebase --exec "$(cat cmd.txt)" HEAD~1`).status).toBe(0);
+    const header = readFileSync(RUNGUARD, "utf8").replace(/\n\s*\*/g, " ").replace(/\s+/g, " ");
+    expect(header).toContain("a program-naming key saved in the repository's or the user's config");
   });
 });

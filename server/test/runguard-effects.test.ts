@@ -18,7 +18,7 @@ import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import {
   DISCARDS_WORK, MOVES_SHARED_REF, TOUCHES_OWNER_CHECKOUT, READ_ONLY, EFFECTS, EFFECT_TABLE,
-  API_PROGRAMS, SIDE_DOOR_TABLE,
+  API_PROGRAMS, SIDE_DOOR_TABLE, COMMAND_OPTS, COMMAND_VERBS, COMMAND_KEYS, carriedCommands, runsCommand,
   apiPath, classify, effectsOf, envConfig, ghAliasSet, parseInvocation, pathspecAsks, readOpts, rootSpelling, sideDoor,
   sideEffectLine, wholeTree,
 // @ts-expect-error untyped hook module
@@ -1389,5 +1389,117 @@ describe("a typed soft or mixed reset spares every reset row from a wild word, a
       ["git reset --soft --merge $T", "--merge"], ["git reset --mixed --keep $T", "--keep"]]) {
       expect(classify(wild(c))[0]?.flag, c).toBe(flag);
     }
+  });
+});
+
+/**
+ * #592: the tables of what git runs as a command (#586: COMMAND_OPTS,
+ * COMMAND_VERBS, COMMAND_KEYS) were read by the harness guard alone, so a hard
+ * reset inside `rebase --exec` passed the run guard. One source of truth: the
+ * run guard reads the same tables through the same carriedCommands, and every
+ * line below is built from the tables themselves, so a row added to one is a
+ * line judged here with no edit.
+ */
+describe("run guard: every row of the carried-command tables is read as a line (#592)", () => {
+  const RESET = "git reset --hard";
+
+  // one key for every COMMAND_KEYS pattern; a pattern with no key here is red below
+  const KEYS = ["core.editor", "core.pager", "core.sshCommand", "core.askPass", "core.fsmonitor", "core.gitProxy", "core.alternateRefsCommand",
+    "sequence.editor", "pager.log", "diff.external", "diff.x.textconv", "diff.x.command", "difftool.x.cmd", "mergetool.x.cmd", "browser.x.cmd",
+    "man.x.cmd", "guitool.x.cmd", "merge.x.driver", "filter.x.clean", "filter.x.smudge", "filter.x.process", "credential.helper",
+    "credential.https://example.com.helper", "gpg.program", "gpg.ssh.program", "uploadpack.packObjectsHook", "remote.origin.uploadpack",
+    "remote.origin.receivepack", "submodule.x.update", "interactive.diffFilter", "sendemail.sendmailCmd", "sendemail.smtpServer", "sendemail.toCmd",
+    "sendemail.ccCmd", "sendemail.headerCmd", "trailer.x.command", "trailer.x.cmd"];
+
+  /** Every way the tables say an option hands git `value`, as [line, row label]. */
+  const optionLines = (value: string): Array<[string, string]> => {
+    const out: Array<[string, string]> = [];
+    for (const row of COMMAND_OPTS as Array<{ subs: string[]; longs?: string[]; letter?: string; joined?: boolean }>) {
+      for (const sub of row.subs) {
+        for (const long of row.longs ?? []) {
+          out.push([`git ${sub} ${long}='${value}' x`, `${sub} ${long}=`]);
+          if (!row.joined) out.push([`git ${sub} ${long} '${value}' x`, `${sub} ${long}`]);
+        }
+        if (row.letter) {
+          out.push([`git ${sub} -${row.letter}'${value}' x`, `${sub} -${row.letter}V`]);
+          if (!row.joined) out.push([`git ${sub} -${row.letter} '${value}' x`, `${sub} -${row.letter} V`]);
+        }
+      }
+    }
+    return out;
+  };
+
+  it("one source of truth: the guard calls carriedCommands, and holds no copy of a table's row", () => {
+    const source = readFileSync(RUNGUARD, "utf8");
+    expect(source).toMatch(/import \{[^}]*\bcarriedCommands\b[^}]*\} from "\.\/git-effects\.mjs"/);
+    expect(source).toContain("carriedCommands(inv)");
+    // no option of the table is spelled as a string in the guard: the rows live in git-effects.mjs alone
+    const longs = (COMMAND_OPTS as Array<{ longs?: string[] }>).flatMap((row) => row.longs ?? []);
+    expect(longs.length).toBeGreaterThan(10);
+    for (const long of longs) expect(source, long).not.toContain(`"${long}"`);
+    for (const name of ["COMMAND_OPTS", "COMMAND_VERBS", "COMMAND_KEYS"]) expect(source, name).not.toMatch(new RegExp(`\\b(?:const|let|var)\\s+${name}\\b`));
+  });
+
+  // a push is judged for where it lands whatever it carries: name a branch that is not the default one, so the carried line alone decides
+  const landing = (c: string) => c.replace(/ x$/, / (push|send-pack) /.test(c) ? " origin feature" : " x");
+
+  it("an option's value: every subcommand and spelling of every COMMAND_OPTS row carrying the reset is refused, by the reset's name", () => {
+    const { proj, home } = fixture();
+    const lines = optionLines(RESET);
+    expect(lines.length).toBeGreaterThan(40);
+    for (const [c, label] of lines) {
+      const r = guard(proj, home, landing(c));
+      expect(r.status, `${label}: ${landing(c)}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, c).toContain(RESET);
+    }
+  }, 120_000);
+
+  it("the twin of each: the same option carrying a read passes", () => {
+    const { proj, home } = fixture();
+    for (const [c, label] of optionLines("git status")) {
+      const r = guard(proj, home, landing(c));
+      expect(r.status, `${label}: ${landing(c)}\n${r.stderr}`).toBe(0);
+    }
+  }, 120_000);
+
+  it("the words after a verb: every COMMAND_VERBS row is read as the command it runs", () => {
+    const { proj, home } = fixture();
+    const verbs = COMMAND_VERBS as Array<{ sub: string; verb: string }>;
+    expect(verbs.length).toBeGreaterThan(1);
+    for (const { sub, verb } of verbs) {
+      for (const c of [`git ${sub} ${verb} ${RESET}`, `git ${sub} ${verb} '${RESET}'`, `git ${sub} ${verb} sh -c '${RESET}'`]) {
+        const r = guard(proj, home, c);
+        expect(r.status, `${c}\n${r.stderr}`).toBe(2);
+        expect(r.stderr, c).toContain(RESET);
+      }
+      for (const c of [`git ${sub} ${verb} git status`, `git ${sub} ${verb} npm test`, `git ${sub} ${verb} 'git log -1'`]) {
+        const r = guard(proj, home, c);
+        expect(r.status, `${c}\n${r.stderr}`).toBe(0);
+      }
+    }
+  });
+
+  it("a config key's value: every COMMAND_KEYS pattern has a key here, refused carrying the reset and passed carrying `true`", () => {
+    const { proj, home } = fixture();
+    for (const re of COMMAND_KEYS as RegExp[]) {
+      expect(KEYS.some((k) => re.test(k.toLowerCase())), `no key in this test for ${re}`).toBe(true);
+    }
+    for (const key of KEYS) {
+      expect(runsCommand(key), key).toBe(true);
+      const hit = guard(proj, home, `git -c ${key}='${RESET}' status`);
+      expect(hit.status, `${key}\n${hit.stderr}`).toBe(2);
+      expect(hit.stderr, key).toContain(RESET);
+      const twin = guard(proj, home, `git -c ${key}=true status`);
+      expect(twin.status, `${key}=true\n${twin.stderr}`).toBe(0);
+    }
+  }, 120_000);
+
+  it("what the guard judges is what carriedCommands hands the harness guard: the same lines, row for row", () => {
+    // the function both guards call, on the invocations above: nothing here is the run guard's own table
+    const carried = (command: string) => carriedCommands(inv(command)).map((c: { line?: string; words?: string[] }) => c.line ?? c.words?.join(" "));
+    expect(carried("git rebase --exec=true HEAD~1")).toEqual(["true"]);
+    expect(carried("git bisect run npm test")).toEqual(["npm test"]);
+    expect(carried("git -c core.editor=true commit")).toEqual(["true"]);
+    expect(carried("git status")).toEqual([]);
   });
 });

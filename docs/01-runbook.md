@@ -2053,7 +2053,17 @@ program judged like any runner; and a pager variable set on the line
 runs as a command (`GIT_EDITOR=`, `GIT_SEQUENCE_EDITOR=`,
 `GIT_EXTERNAL_DIFF=`, `GIT_SSH_COMMAND=`, `EDITOR=`, `VISUAL=`, less's
 `LESSOPEN=`, #586). `man git-reset`, `gh pr create --body "…"`,
-`GIT_PAGER=cat git log` and `rg --pre-glob` stay allowed. An MCP tool's
+`GIT_PAGER=cat git log` and `rg --pre-glob` stay allowed. The command
+line a git option, verb or config key carries (`git rebase --exec`,
+`git bisect run`, `git submodule foreach`, `git -c core.editor=…`) is
+read as a line of its own here too, off the tables the harness guard
+reads (#592): `git rebase --exec 'git reset --hard' HEAD~1` is the hard
+reset, and `--exec 'npm test'` passes (asserted by
+`runguard-effects.test.ts` and `runguard-guards.test.ts`, "(#592)"). A
+redirect is no word of its command (#591): `git reset
+--hard>/dev/null` is the hard reset, and `bash <<< '…' 2>/dev/null`
+runs what it is fed (asserted by `runguard-guards.test.ts` "(#591)",
+against `/bin/bash` with a stand-in git). An MCP tool's
 command line is read the same way (see *Which tools
 the guards see*, below). Quoted text that only mentions git never trips
 it — a commit message saying "never `git reset --hard`" passes. A
