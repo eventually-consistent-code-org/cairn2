@@ -1086,7 +1086,8 @@ describe("`>&` is a descriptor only for a number or `-`; anything else is a redi
  * below hold the reader against real bash under every one of them.
  */
 const GUARD_READS: Record<string, Record<string, boolean>> = {
-  run: { subshells: true, comments: true, substitutions: true, heredocs: true, continuation: true, posixEscapes: true, anyWhitespace: true },
+  // redirects since #591: the run guard reads them through the reader now, as the other two do
+  run: { redirects: true, subshells: true, comments: true, substitutions: true, heredocs: true, continuation: true, posixEscapes: true, anyWhitespace: true },
   harness: { redirects: true, subshells: true, substitutions: true, comments: true, continuation: true, posixEscapes: true },
   write: { redirects: true, subshells: true, substitutions: true, heredocs: true, comments: true, continuation: true, posixEscapes: true, anyWhitespace: true },
 };
@@ -1613,8 +1614,9 @@ describe("a line left open at its end is marked unread, and says what was open (
  * stand-in `git` alone on PATH, in a temp folder. A reset a bash ran has to be a
  * command in every guard's read of that line, or the line has to be marked
  * unread. The seed and the count are fixed, so a run is the same lines every
- * time; a reset behind a redirect glued to it is left out, since the run guard
- * reads no redirects. Red before the fix: six of this seed's lines were missed,
+ * time; no fragment here glues a redirect to the reset: that shape has seeded
+ * lines of its own, in runguard-guards.test.ts "(#591)", since the run guard has
+ * read redirects from #591 on. Red before the fix: six of this seed's lines were missed,
  * by every guard's read, under both bashes on the machine that wrote it.
  */
 describe("seeded lines: a reset bash ran is a command the reader read, or a line it marked unread (#581, #582, #584)", () => {
@@ -1828,6 +1830,8 @@ describe("what a shell reads as its script is the line's, by every way stdin is 
     "{ bash; } <<< 'echo TAIL'", "(bash) <<< 'echo TAIL'", "{ bash; } < <(echo echo TAIL)", "if true; then bash; fi <<< 'echo TAIL'",
     "while true; do bash; break; done <<EOF\necho TAIL\nEOF", "f() { bash; }; f <<< 'echo TAIL'", "function f { bash; }; f <<< 'echo TAIL'",
     "{ bash <&3; } 3<<< 'echo TAIL'",
+    // a second redirect glued to the copy: the 3 is the copy's, never the next redirect's descriptor
+    "exec 3<<< 'echo TAIL'; bash <&3>&1", "exec 3<<< 'echo TAIL'; bash <&3 2>/dev/null",
   ];
   // bash runs the tail, and the line can't say where the shell reads from: refused
   const LOST = [

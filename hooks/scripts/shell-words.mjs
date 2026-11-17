@@ -646,6 +646,12 @@ function ansiQuoted(body, stop = "'") {
  *                  (oldPair). Off: where a bash that parses the body does
  *                  (closeParen, closeBrace). Set only by the reader, on a line
  *                  the two part over, whose segments it adds to the rest (#584).
+ *   plainBang      a `!` right after `>`, `>>` or `>&` opens the redirect's target,
+ *                  as bash reads it (`>! x` writes a file named `!`, and `x` is a
+ *                  word). Off: it is the operator's, as zsh reads it. Set only by
+ *                  the reader, on a line the two part over, whose segments it adds
+ *                  to the rest (#591; held to bash by runguard-guards.test.ts
+ *                  "(#591)", "hostile: zsh's").
  *
  * A quote, a `${` or a substitution the line never closes marks the line unread
  * (#581, #582, #584): a `deep` segment whose `open` names what was open stands in
@@ -711,10 +717,9 @@ export function shellSegments(command, read = {}, depth = 0) {
       herestrings.push(cur);
       if (fd !== null) opens.push({ fd, text: cur });
     } else if (next === "input") {
-      // `< <(cmd)` reads what cmd prints (#593); any other word is a file. Only a
-      // reader of `<` keeps either as an input, as before.
+      // `< <(cmd)` reads what cmd prints (#593); any other word is a file
       const sub = whole !== null && cur === whole && !spans.length;
-      if (read.redirects) inputs.push(cur);
+      inputs.push(cur);
       if (sub) feed({ sub: cur.slice(2, -1) });
       else if (fd !== null) opens.push({ fd, file: cur });
     } else if (next === "copy") {
@@ -799,6 +804,8 @@ export function shellSegments(command, read = {}, depth = 0) {
   // #584 -- and a line bash 3.2 pairs off differently (oldPair): read its way too,
   // so what an old bash runs after an early close reaches the guard as well
   let aged = false;
+  // #591 -- and a line with a `!` right after a redirect, which zsh and bash part over
+  let banged = false;
   const pairs = { over: false };
   const braceEnd = (at, dq) => {
     const old = oldPair(command, at, "{", "}", { dq, first: !dq, state: pairs });
@@ -1023,29 +1030,28 @@ export function shellSegments(command, read = {}, depth = 0) {
 
     if (blank(c)) { pushWord(); i++; continue; }
 
-    // #593 -- `0>&3` copies descriptor 3 onto stdin, whichever way the arrow points,
-    // so a reader of heredocs alone reads that one copy as it reads `0<&3`
-    if (!read.redirects && read.heredocs && c === ">" && n === "&" && cur !== null && !spans.length && /^0+$/.test(cur)
-      && /^\d/.test(command[i + 2] ?? "")) {
-      cur = null;
-      next = "copy";
-      i += 2;
-      continue;
-    }
-
     if (read.redirects && (c === ">" || (c === "&" && n === ">"))) {
       // a bare number right before `>` is the descriptor, not a word
-      const zero = c === ">" && cur !== null && /^0+$/.test(cur);
-      if (cur !== null && /^\d+$/.test(cur)) { cur = null; spans = []; } else pushWord();
+      // (a number that is the word of the redirect before it is that redirect's: `<&3>&2`, #593)
+      const zero = c === ">" && next === "word" && cur !== null && /^0+$/.test(cur);
+      if (cur !== null && next === "word" && /^\d+$/.test(cur)) { cur = null; spans = []; } else pushWord();
       onto0 = zero;
       let j = i + (c === "&" ? 2 : 1);
+      // #591 -- zsh's `!` is the operator's; to bash it opens the target, a file named
+      // `!`, and the word after it is still the command's. Read zsh's way here, and
+      // bash's in a second reading (`plainBang`), so neither shell's word is lost.
+      const bang = () => {
+        if (command[j] !== "!" || read.plainBang) return false;
+        banged = true;
+        return true;
+      };
       if (command[j] === ">") j++;
-      if (command[j] === "|" || command[j] === "!") j++; // >|, and zsh's >! and >>!
+      if (command[j] === "|" || bang()) j++; // >|, and zsh's >! and >>!
       next = "redirect";
       if (command[j] === "&") {
         next = "dup"; // a descriptor (>&2) or a file (>& f): the word says which
         j++;
-        if (command[j] === "|" || command[j] === "!") j++; // zsh's >&| and >&!
+        if (command[j] === "|" || bang()) j++; // zsh's >&| and >&!
       }
       i = j;
       continue;
@@ -1054,9 +1060,7 @@ export function shellSegments(command, read = {}, depth = 0) {
     // `<` is read when redirects are; `<<` when heredocs alone are (#322), and
     // `<<<` with it, since a here-string is a shell's script as much as a heredoc (#530);
     // `<&` with either, since a descriptor copied onto another is no word and no file (#583)
-    // #593 -- and `<` in front of a process substitution with them: what it prints is a script too
-    if (c === "<" && (read.redirects
-      || (read.heredocs && ((n === "<" && command[i - 1] !== "<") || n === "&" || /^[ \t]*<\(/.test(command.slice(i + 1, i + 64)))))) {
+    if (c === "<" && (read.redirects || (read.heredocs && ((n === "<" && command[i - 1] !== "<") || n === "&")))) {
       // a bare number right before `<` is the descriptor, not a word (#583), as before `>`:
       // `bash 0<<< x` is fed x on stdin, and runs no script named 0. A quoted or
       // escaped number is a word to bash (`bash '0'<<< x`), and stays one.
@@ -1064,11 +1068,11 @@ export function shellSegments(command, read = {}, depth = 0) {
       // A `{name}` there names the descriptor a bash from 4.1 opens; to an older
       // bash it is a word, so it stays one as well.
       let key = null;
-      if (cur !== null && !spans.length && /^\d+$/.test(cur)) {
+      if (cur !== null && next === "word" && !spans.length && /^\d+$/.test(cur)) {
         key = Number.parseInt(cur, 10) === 0 ? null : fdKey(cur);
         cur = null;
       } else {
-        const named = cur !== null && !spans.length ? /^\{([A-Za-z_]\w*)\}$/.exec(cur) : null;
+        const named = cur !== null && next === "word" && !spans.length ? /^\{([A-Za-z_]\w*)\}$/.exec(cur) : null;
         pushWord();
         if (named) key = `$${named[1]}`;
       }
@@ -1124,6 +1128,7 @@ export function shellSegments(command, read = {}, depth = 0) {
   if (pairs.over) segs.push(deepSegment());
   if (parted) for (const seg of shellSegments(command, { ...read, plainQuote: true }, depth)) segs.push(seg);
   if (aged) for (const seg of shellSegments(command, { ...read, old: true }, depth)) segs.push(seg);
+  if (banged) for (const seg of shellSegments(command, { ...read, plainBang: true }, depth)) segs.push(seg);
   // Each body is read once, as a line of its own, one level deeper. Past
   // SUBSTITUTION_DEPTH levels the rest is not read at all (#321): a deep
   // segment stands in for it, and the guards refuse the line on sight.

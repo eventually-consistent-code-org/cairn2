@@ -29,7 +29,9 @@
  *   And a git line can carry a command line of its own (#586): COMMAND_OPTS,
  *   COMMAND_VERBS and COMMAND_KEYS say which option, verb or config key
  *   does, and carriedCommands reads them off an invocation for the harness
- *   guard to judge (asserted: harnessguard-wrappers.test.ts "(#586)").
+ *   guard to judge (asserted: harnessguard-wrappers.test.ts "(#586)"), and
+ *   for the run guard, which reads each as a line of its own (#592; asserted:
+ *   runguard-effects.test.ts "(#592)", a line built from every row).
  *
  * removeWhen: the run guard meets its own removeWhen -- it is this
  *   module's only reader.

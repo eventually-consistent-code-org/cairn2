@@ -202,6 +202,50 @@
  *   runguard-guards.test.ts (#583), and against real bash by
  *   shell-words.test.ts (#583).
  *
+ *   A redirect is no word of its command (#591). The reader the harness and
+ *   write guards read redirects with takes each one off the words here too:
+ *   `>` `>>` `<` `<<` `<<<` `>&` `<&` `&>` `&>>` `>|` `<>`, glued to a word or
+ *   apart, before the command, between its words or after them, with its
+ *   descriptor number. So `git reset --hard>/dev/null` is the hard reset, and a
+ *   redirect beside a shell is never its script's path: `bash <<< '...'
+ *   2>/dev/null` and `echo ... | bash 2>/dev/null` run what they are fed, and
+ *   `bash < <(echo ...)` is fed like the pipe it is. Two spellings shells part
+ *   over are read both ways: a `!` right after `>` (zsh's operator, and to bash
+ *   a file named `!` with the next word still the command's), and a bare
+ *   `{name}` (a redirect's own to bash 4.1 and later, a word to bash 3.2). A
+ *   quoted redirect is text, and a digit glued to a word is that word's
+ *   (`--hard2>x` hands git `--hard2`). Asserted by runguard-guards.test.ts
+ *   "(#591)", line by line against /bin/bash with a stand-in git, and by the
+ *   seeded ordinary lines beside it: every line whose bash run reached the
+ *   destructive stand-in was refused, for that seed and count.
+ *
+ *   A command git is handed to run is a line of its own (#592). The tables in
+ *   git-effects.mjs say which option, verb or config key carries one
+ *   (COMMAND_OPTS, COMMAND_VERBS, COMMAND_KEYS: `rebase --exec` and `-x`,
+ *   `difftool --extcmd`, the filter-branch filters, `bisect run`, `submodule
+ *   foreach`, `core.editor` and kin on -c, --config-env or GIT_CONFIG_COUNT, an
+ *   `ext::` remote), and carriedCommands reads them off an invocation: the one
+ *   function and the one set of rows the harness guard reads, with no copy
+ *   here. Each carried line is read like a `sh -c` string, where that git runs
+ *   and under its --git-dir, so every rule above reaches inside it: `git rebase
+ *   --exec 'git reset --hard' HEAD~1` is the hard reset, a push inside one
+ *   meets the push gates, and `--exec 'npm test'` is read and passes. Lines
+ *   nest to the reader's depth and are charged to the call's budget like any
+ *   other; past either, the line is refused unread. An alias git answers for
+ *   (the repository's or the user's config) that carries one is read when git
+ *   answers. The variable rows (GIT_EDITOR and kin) arrive as before, through
+ *   pagerCommands. Asserted by runguard-effects.test.ts "(#592)", which builds
+ *   a line from every row of the three tables, and runguard-guards.test.ts
+ *   "(#592)".
+ *
+ *   Not seen, dated 2026-11-16 (#592, by decision: the guard reads what a line
+ *   spells; pinned by runguard-guards.test.ts "(#592)" "Not seen"): a
+ *   program-naming key saved in the repository's or the user's config
+ *   (`core.editor` set by an earlier call), whose value no word on the line
+ *   holds, as with the saved gc.pruneExpire above; and a carried value only
+ *   the shell can work out (`--exec "$(cat cmd)"`), which is the
+ *   substitution-output line of #494.
+ *
  *   And every other way the line feeds a shell its script (#593), each read
  *   when its text is on the line and refused when it is not. Read: a process
  *   substitution on stdin (`bash < <(echo ...)`, `0< <(...)`), by the same
@@ -419,17 +463,13 @@
  *   dated 2026-11-05 (#530, pinned by runguard-guards.test.ts (#530) "Not
  *   seen"): a script a shell or `source` reads from a file (`bash x.sh`,
  *   `source x.sh`), whose text is the file's, not the line's.
- *   Not seen, dated 2026-11-14, open and not by decision (found fixing #583,
- *   pinned by runguard-guards.test.ts (#583) "Not seen"): a shell fed on
- *   stdin with any other redirect beside it (`bash <<< '...' 2>/dev/null`,
- *   `echo ... | bash 2>/dev/null`), since this guard reads no `>` redirect
- *   and the redirect word passes for the script's path.
  *   Not seen, dated 2026-11-16 (#593, pinned by runguard-guards.test.ts
- *   "(#593)" "Not seen"): a named pipe the line makes and feeds (`mkfifo p;
- *   echo ... > p & bash < p`), which is a file written and then read, the
- *   `bash x.sh` line above, and closes with it (#531). A descriptor opened on
- *   a plain file (`exec 3< x.sh; bash <&3`) is refused here, since this guard
- *   reads no `<` in front of a file and so never sees it opened.
+ *   "(#593)" "Not seen"): a descriptor opened on a file, and a named pipe
+ *   the line makes and feeds (`exec 3< x.sh; bash <&3`, `mkfifo p; echo ...
+ *   > p & bash < p`), which are a script read from a file, the `bash x.sh`
+ *   line above, and close with it (#531). What #583 left open here is read
+ *   since #591 and #593: a redirect beside the feed, a process substitution
+ *   on stdin, and a descriptor opened earlier on the line.
  *
  *   Which tools (#310): the Bash tool's command, and the same line from any
  *   other tool -- an MCP server's shell tool -- found by its input's fields:
@@ -462,13 +502,11 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { defaultBranches, projectKey, readShipGateStamp, shipGateMismatch, worktreeKey } from "./lib.mjs";
 import {
   MAX_NEST, RUNNER_HOPS, SHELLS, UNREADABLE, argCommands, assignVars, commandName, evalCommandString, freshGuess,
-  holdsBraceList, leftOpen, lineVars, overBudget, pagerCommands, printedText, readBudget, runnerCommands, scriptSource, seedVars,
-  shellCommandString, shellSegments, spellWords, stdinLines, tooDeep, toolCommandLines, unreadWhy, unwrap,
+  fedStdin, holdsBraceList, leftOpen, lineVars, movesStdin, overBudget, pagerCommands, printedText, quoteWord, readBudget, runnerCommands,
+  scriptLines, scriptSource, seedVars, shellCommandString, shellSegments, spellWords, tooDeep, toolCommandLines, unreadWhy, unwrap,
 } from "./shell-words.mjs";
-// #593 -- what a shell reads as its script, by every way the line feeds it
-import { fedStdin, movesStdin, scriptLines } from "./shell-words.mjs";
 import {
-  DISCARDS_WORK, EFFECT_TABLE, MOVES_SHARED_REF, PUSH_READ, TOUCHES_OWNER_CHECKOUT, classify, effectLine,
+  DISCARDS_WORK, EFFECT_TABLE, MOVES_SHARED_REF, PUSH_READ, TOUCHES_OWNER_CHECKOUT, carriedCommands, classify, effectLine,
   envConfig, ghAliasSet, longNames, parseInvocation, pushArgs, pushWild, readArgs, resolveAlias, rootSpelling,
   sideDoor, sideEffectLine, truthy,
 } from "./git-effects.mjs";
@@ -501,13 +539,16 @@ const BREAKER = await import("./breaker.mjs").catch(() => null);
  * A heredoc body is data, never command lines (#322): only the
  * substitutions an unquoted body runs are read, each as a line of its
  * own, so a README written through `cat <<'EOF'` can mention a hard
- * reset. Redirects are not modelled: `>` and `< file` are word text. A `<&`
- * copy is read, and a bare number before `<<`, `<<<` or `<&` is its descriptor,
- * never a word (#583). So is a `<` in front of a process substitution, and a
- * `0>&N` copy onto stdin (#593).
+ * reset. Redirects are read, by the reader the harness and write guards read
+ * them with (#591): every operator and its target comes off the words, glued to
+ * one or apart, with its descriptor number, so `--hard>/dev/null` is `--hard`
+ * and the word after `2>` is no script's path. A target is a file the command
+ * writes (writesFile); a `< file` is read as a shell's stdin, its text the file's and not the line's.
+ * A `<` in front of a process substitution, and a descriptor copied onto stdin
+ * (`<&3`, `0>&3`), are kept as what feeds the command (#593, scriptLines).
  */
 const READ = {
-  subshells: true, comments: true, substitutions: true, heredocs: true,
+  redirects: true, subshells: true, comments: true, substitutions: true, heredocs: true,
   continuation: true, posixEscapes: true, anyWhitespace: true, budget: readBudget(),
 };
 
@@ -540,6 +581,36 @@ function fedBy(seg, vars, inherit) {
 function substitutionText(body, vars, inherit) {
   const segs = shellSegments(body, READ);
   return segs.length === 1 && !tooDeep(segs) ? fedBy(segs[0], vars, inherit) : null;
+}
+
+/**
+ * The command lines one git invocation carries (#592), each as the line git
+ * hands a shell: git-effects.mjs carriedCommands, which reads them off the
+ * tables the harness guard reads, so the two guards judge the same rows. A
+ * command given word by word (`bisect run CMD ARG`) is joined requoted; one
+ * word alone is already a line.
+ */
+function carriedLines(inv) {
+  return carriedCommands(inv).map((c) => c.line ?? (c.words.length === 1 ? c.words[0] : c.words.map(quoteWord).join(" ")));
+}
+
+// A bare `{name}` word: right before a redirect, bash 4.1 and later take it for
+// the redirect's own (`{fd}>file`), and bash 3.2 for a word of the command (#591).
+const REDIRECT_NAME = /^\{[A-Za-z_]\w*\}$/;
+
+/**
+ * The ways a segment's words read (#591): as typed, and with every bare,
+ * unquoted `{name}` gone, since which it is depends on the bash that runs the
+ * line. So `git stash {fd}>/dev/null clear` is read as the `stash clear` a new
+ * bash runs, and `echo ... | bash {fd}>/dev/null` as a shell reading stdin. The
+ * reader hands over no word's place beside its redirect, so a `{name}` with no
+ * redirect after it is read both ways too: the cheaper side.
+ */
+function namedReadings(seg) {
+  const named = seg.words.map((w, k) => REDIRECT_NAME.test(w) && !seg.quotes?.[k]);
+  if (!named.some(Boolean)) return [seg];
+  const keep = (list) => list.filter((_, k) => !named[k]);
+  return [seg, { ...seg, words: keep(seg.words), quotes: keep(seg.quotes ?? []) }];
 }
 
 // The session-wide escape for the always-on destructive refusals. Same shape
@@ -636,9 +707,6 @@ function readLine(line) {
     cdpaths: [], envSets: Object.fromEntries(GIT_ENV.map((k) => [k, []])), deep: false, ghAliases: new Map() };
   const walk = (text, depth, inherit) => {
     if (out.deep) return; // nothing more is read of a line the reader gave up on (#321)
-    // the last command ended in `>&` or `<&`, so the `&` was a redirect's,
-    // and this one starts with its descriptor -- `2>&1` reads as `2>`, `1`
-    let descriptor = false;
     // #315 -- a pager variable's value (PAGER=, GIT_PAGER= ...) runs once the
     // command it rides on is going, so it's judged right after that command,
     // never ahead of a push beside it
@@ -663,9 +731,8 @@ function readLine(line) {
       // #530 -- a pipe earlier on the line may feed this command too (`x | (true; sh)`)
       const pipedBefore = piping;
       if (upstream) piping = true;
-      const afterDescriptor = descriptor;
-      descriptor = seg.op === "&" && /[<>]$/.test(seg.words[seg.words.length - 1] ?? "");
-      if ((seg.op === "&" && !descriptor) || seg.op === "|" || seg.op === "|&") out.unordered = true;
+      // the `&` of a `2>&1` or a `<&0` is its redirect's, and the reader took it with the redirect (#591)
+      if (seg.op === "&" || seg.op === "|" || seg.op === "|&") out.unordered = true;
       if (seg.reserved.some((w) => REPEATS.has(w))
         || (seg.op === "(" && seg.words.length === 1 && FUNC_NAME.test(seg.words[0]))) {
         out.unordered = true;
@@ -679,13 +746,14 @@ function readLine(line) {
       const firstStep = out.steps.length;
       const stepsRead = [];
       const foldSteps = () => out.steps.splice(firstStep).forEach((moves, k) => { stepsRead[k] ||= moves; });
-      for (const { words: spelled, wild, open } of spellWords(seg, vars, { wild: inherit.wild })) {
+      // #591 -- and one more set of readings where a `{name}` may be a redirect's own, never a word
+      const spellings = namedReadings(seg).flatMap((s) => spellWords(s, vars, { wild: inherit.wild }));
+      for (const { words: spelled, wild, open } of spellings) {
         foldSteps();
-        const segWords = afterDescriptor && /^(\d+|-)$/.test(spelled[0] ?? "") ? spelled.slice(1) : spelled;
         // Assignments and wrappers come off the front, flag values and all, so
         // `/usr/bin/sudo -u root git reset --hard` is still git (#270) -- and
         // in any letter case: a Mac runs `GIT` and `/usr/bin/Git` as git (#300)
-        const { words, assigns, wrappers, dirs: wrapDirs } = unwrap(segWords, READ);
+        const { words, assigns, wrappers, dirs: wrapDirs } = unwrap(spelled, READ);
         const cmd = commandName(words[0]);
         // git's own env -C applies to it alone (see invTargets); anything
         // else's -- a `bash -c` -- is where its commands run
@@ -701,6 +769,10 @@ function readLine(line) {
           // #530 -- what this command reads on stdin is a pipe or text, so a shell it
           // runs that reads stdin is fed what this line can't show it (`... | sh -c sh`)
           fed: Boolean(inherit.fed || out.moved || piped || pipedBefore || fedStdin(seg)),
+          // #592 -- the folders of the git commands this line is carried by, outermost
+          // first, and the carried lines being read around it
+          gitDirs: inherit.gitDirs ?? [],
+          carrying: inherit.carrying ?? new Set(),
         };
         // #593 -- an `exec` with a feed and no command re-points the line's own stdin:
         // a shell reading stdin anywhere after it reads that, and is refused unread
@@ -720,6 +792,8 @@ function readLine(line) {
           // here-string, or the literal text the command before it prints (`cat <<EOF
           // | sh`, `echo ... | sh`); a process substitution's literal text is its script
           // too. Anything else a pipe feeds it is text the guard can't read, refused.
+          // #591 -- a redirect beside the feed is no word of the shell, so its target
+          // is never the script's path
           // #593 -- and so is what it reads through a process substitution on stdin, a
           // descriptor the line opened, or a group's redirect (scriptLines)
           const docs = script ? []
@@ -761,7 +835,7 @@ function readLine(line) {
           if (alias) out.ghAliases.set(alias[0], alias[1]);
           const side = sideDoor(cmd, words.slice(1), out.ghAliases);
           if (side) {
-            out.invs.push({ side, assigns, step: out.steps.length, wrapDirs, envAssigns: env.assigns,
+            out.invs.push({ side, assigns, step: out.steps.length, wrapDirs: [...env.gitDirs, ...wrapDirs], envAssigns: env.assigns,
               envCleared: env.cleared, dirs: [], configs: [], configEnvs: [], unread: [], opts: {}, sub: "", args: [], paths: [] });
             out.steps.push(true);
             continue;
@@ -777,7 +851,7 @@ function readLine(line) {
             const fresh = inner.filter((line) => freshGuess(family, line, hops));
             for (const line of fresh) walk(line, depth + 1, { ...env, hops: hops + 1, family });
           }
-          out.steps.push(alias ? writesFile(words) : !HARMLESS.has(cmd) || writesFile(words));
+          out.steps.push(alias ? writesFile(seg) : !HARMLESS.has(cmd) || writesFile(seg));
           continue;
         }
 
@@ -801,15 +875,35 @@ function readLine(line) {
           configs: [...fromEnv.configs, ...parsed.configs],
           unread: [...fromEnv.unread, ...parsed.unread, ...wildConfigs],
           step: out.steps.length,
-          wrapDirs,
+          // #592 -- a command git was handed to run starts where that git runs
+          wrapDirs: [...env.gitDirs, ...wrapDirs],
           envAssigns: env.assigns,
           envCleared: env.cleared,
           wild,
           open,
         };
         resolveAlias(inv);
-        out.steps.push(movesRefs(inv) || writesFile(words));
+        out.steps.push(movesRefs(inv) || writesFile(seg));
         out.invs.push(inv);
+        // #592 -- the command lines this one carries, off the tables the harness
+        // guard reads (git-effects.mjs carriedCommands): an option's value git runs
+        // (rebase --exec), the words after bisect run or submodule foreach, a
+        // program-naming config key on any channel, an ext:: remote. git hands each
+        // to a shell while this command runs, so each is read as a line of its own,
+        // in the folder and under the GIT_DIR this git runs in. Read, never refused
+        // for being there: `--exec 'npm test'` is judged, and passes.
+        inv.carried = carriedLines(inv);
+        // a key set through the environment is the carried git's too (GIT_CONFIG_COUNT
+        // is inherited), so a line would carry itself for ever: one being read up the
+        // chain is judged there, and not read again
+        const fresh = inv.carried.filter((line) => !env.carrying.has(line));
+        if (fresh.length && depth >= MAX_NEST) { out.deep = true; return; }
+        const within = {
+          ...env,
+          gitDirs: [...env.gitDirs, ...wrapDirs, ...inv.dirs],
+          assigns: [...env.assigns, ...GIT_ENV.filter((k) => inv.opts[k] !== undefined).map((k) => `${k}=${inv.opts[k]}`)],
+        };
+        for (const line of fresh) walk(line, depth + 1, { ...within, carrying: new Set([...env.carrying, line]) });
       }
       foldSteps();
       out.steps.push(...stepsRead);
@@ -879,19 +973,12 @@ function clearsEnv({ name, args }) {
 }
 
 /**
- * True when a command's words send its output into a file (#305) -- `> f`,
- * `2>>f` -- rather than a descriptor or /dev/null. A file could be a ref.
- * A `>` ending the words had its `&` read as an operator: `2>&1`.
+ * True when a command sends its output into a file (#305) -- `> f`, `2>>f`,
+ * `>& f` -- rather than a descriptor or /dev/null. A file could be a ref.
+ * The targets are the reader's (#591): a `>` in a quoted word is text, and
+ * the `1` of a `2>&1` is a descriptor, so neither is a file here.
  */
-function writesFile(words) {
-  for (let k = 0; k < words.length; k++) {
-    const at = words[k].indexOf(">");
-    if (at < 0) continue;
-    const target = words[k].slice(at + 1).replace(/^>/, "") || (words[k + 1] ?? "");
-    if (target && !target.startsWith("&") && target !== "/dev/null") return true;
-  }
-  return false;
-}
+const writesFile = (seg) => seg.redirects.some((target) => target !== "/dev/null");
 
 // The options of `git branch` and `git tag` that take a value, and the ones that list.
 const REF_VALUED = ["--contains", "--no-contains", "--merged", "--no-merged", "--points-at", "--sort",
@@ -2063,6 +2150,16 @@ function judgeLine(line, start, ctx) {
     // for may be an alias from the repository's or the user's config, asked
     // of git once, where the command first runs
     if (inv.sub && !gitBuiltin(inv.sub)) configAlias(inv, known[0] ?? { dir: ctx.cwd });
+    // #592 -- an alias git answered for may carry a command line the line never
+    // spelled (`alias.tidy = rebase --exec '...'`): read now, each as a line of its
+    // own from where this line starts, after a command that may have moved a ref.
+    // An alias whose carried line runs the alias again stops at the reader's depth.
+    for (const carried of carriedLines(inv).filter((c) => !inv.carried?.includes(c))) {
+      const nest = (ctx.carried ?? 0) + 1;
+      if (nest > MAX_NEST) refuseUnread();
+      const inner = readLine(carried);
+      judgeLine({ command: carried, ...inner }, start, { ...ctx, where: inner, carried: nest, priorMoves: true });
+    }
     // #359 -- what it does, read off the effect table; the rows only the
     // repository can answer wait for a target, below
     const [shared] = classify(inv, {}, { only: MOVES_SHARED_REF, first: true });
@@ -2376,4 +2473,13 @@ try {
  *   #505  writes to branch protection, rulesets and the default branch are table
  *         rows, refused in every session under gh repo delete's escape, so the
  *         control the Not seen block cites can't be removed by a route it reads.
+ *   #591  the guard reads redirects, with the reader's `redirects` mode the
+ *         harness and write guards already read through: before, a redirect was
+ *         word text, so one glued to a flag hid the flag and one beside a shell
+ *         passed for its script's path. writesFile reads the reader's targets,
+ *         the `2>&1` workaround in the line walk is gone, and a seeded
+ *         differential on ordinary lines holds the guard to /bin/bash.
+ *   #592  a command line git carries is judged as a line: the guard calls
+ *         git-effects.mjs carriedCommands, the reading of #586's tables the
+ *         harness guard uses, where it used to read the variable rows alone.
  */
