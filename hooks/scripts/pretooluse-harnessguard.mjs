@@ -111,10 +111,30 @@
  *   the #383 rows). A descriptor number in front of the feed is no word of
  *   the shell (#583): `bash 0<<< '...'`, `0<<EOF` and a pipe into `bash
  *   0<&0` are read like the bare forms (asserted: hooks.test.ts "(#583)").
- *   Not seen, dated 2026-11-14, open and not by decision (found fixing #583,
- *   pinned by hooks.test.ts "(#583)" "Not seen"): a shell whose stdin is
- *   another descriptor or a process substitution (`exec 3<<< '...'; bash
- *   <&3`, `bash < <(echo ...)`). An `eval` runs its words joined by one space, read as
+ *   And every other way the line feeds a shell its script (#593), each read
+ *   when its text is on the line and refused when it is not. Read: a process
+ *   substitution on stdin (`bash < <(echo ...)`), by the printers a pipe is
+ *   read by; a descriptor copied onto stdin (`<&3`, `0<&3`, `0>&3`) or named
+ *   as the script (`bash /dev/fd/3`), which is whatever the line opened on
+ *   it, in that command or an earlier one (`exec 3<<< '...'`, a heredoc, a
+ *   process substitution, `exec 4<&3`, a `{name}<<<` read back as `<&$name`);
+ *   and the redirect of a group or a function call around the shell (`{
+ *   bash; } <<< '...'`, `f() { bash; }; f <<< '...'`). Refused unread: a
+ *   descriptor the line never opened or one only the shell can work out
+ *   (`bash <&9`, `<&$X`), a process substitution no word spells, a
+ *   coprocess, a line that re-points its own stdin (`exec <<< '...'; bash`),
+ *   and any of these read by a shell a nested line starts. Asserted:
+ *   hooks.test.ts "(#593)", and against real bash by shell-words.test.ts
+ *   "(#593)". Not seen, dated 2026-11-16 (#593, pinned by hooks.test.ts
+ *   "(#593)" "Not seen"): a descriptor opened on a file, and a named pipe
+ *   the line makes and feeds (`exec 3< x.sh; bash <&3`, `mkfifo p; echo ...
+ *   > p & bash < p`), which are a script read from a file, as `bash x.sh`
+ *   and `bash < x.sh` are: its text is the file's, not the line's (#531).
+ *   The commands in bash 5.3's `${ cmd; }` and `${| cmd; }` are read like
+ *   the body of a `$(...)`: a `${` followed by a space, a tab, a newline or
+ *   a `|`, #594: asserted by hooks.test.ts "(#594)", and against bash
+ *   5.3.20 by shell-words.test.ts "(#594)".
+ *   An `eval` runs its words joined by one space, read as
  *   a line through the function the run guard reads it with (#283,
  *   shell-words.mjs evalCommandString), and an unquoted `#` at a word
  *   start comments out the rest of its line, so a write spelled behind one
@@ -351,8 +371,8 @@
  *   a write in an interpreter (python -c, an MCP tool running python or
  *   javascript).
  *   A write that only exists in a substitution's output (`$(cat script)`
- *   run as a command -- the body of a $(...), a <(...), >(...) or $((...)),
- *   and the literal target after any of them are read, #319, #320).
+ *   run as a command -- the body of a $(...), <(...), >(...), $((...)) or
+ *   `${ cmd; }`, and the literal target after any are read, #319, #320, #594).
  *   The members of an archive or patch the guard can't read, landing where
  *   it is extracted or applied (`curl ... | tar xz`, `curl ... | patch -p1`,
  *   `tar xzf a.tgz` at the project root: the folder is judged, the members
@@ -556,6 +576,8 @@ import {
   overBudget, pagerCommands, printedText, quoteWord, readBudget, runnerCommands, scriptSource, seedVars, shellCommandString,
   shellSegments, spellWords, stdinLines, suCommandString, toolCommandLines, tooDeep, unreadWhy, unwrap,
 } from "./shell-words.mjs";
+// #593 -- what a shell reads as its script, by every way the line feeds it
+import { fedStdin, movesStdin, scriptLines } from "./shell-words.mjs";
 import { SHELL_ALIAS, aliasWords, carriedCommands, envConfig, parseInvocation, resolveAlias, runsCommand } from "./git-effects.mjs";
 import { projectRoots } from "./lib.mjs";
 import { OWNER_ONLY_KEYS, OWNER_ONLY_SAFE } from "./owner-keys.mjs";
@@ -2343,6 +2365,9 @@ function stdinText(seg, dir, up = []) {
 // Why a line a shell is fed goes unread (#530), for the refusal.
 const FEED_UNREAD = "feeds a shell text another command makes, which the guard can't read";
 
+// Set once the line re-points its own stdin (`exec <<< '...'`, #593), and never unset in a call.
+let STDIN_MOVED = false;
+
 /**
  * The lines the command piping into a shell prints, every way the line spells
  * it (`up` holds each reading, nearest last), or null when any of them prints
@@ -3778,6 +3803,9 @@ function writeTargets(seg, ctx) {
   // names a program man, git or gh runs: its value is a command line too
   for (const inner of pagerCommands(assigns, w0)) out.push(...deeper(inner, ctx));
   const w = xargs && w0.length ? withStdin(w0, xargs.args) : w0;
+  // #593 -- an `exec` with a feed and no command re-points the line's own stdin:
+  // a shell reading stdin anywhere after it reads that, and is refused unread
+  if (movesStdin(seg, w0, wrappers)) STDIN_MOVED = true;
   if (!w.length) return out;
   const cmd = cmdName(w[0]); // `TEE` and `/BIN/RM` run tee and rm on a Mac (#295)
   let args = w.slice(1);
@@ -3801,7 +3829,7 @@ function writeTargets(seg, ctx) {
   const from = cmd === "su" ? "stdin" : cmd === "eval" ? null : scriptSource(cmd, args);
   if (SHELLS.has(cmd) || cmd === "eval" || cmd === "su" || ((cmd === "source" || cmd === ".") && from)) {
     // what this command reads on stdin is a pipe or text, so a shell its string runs is fed it too
-    const fed = Boolean(ctx.fed || ctx.up.length || seg.heredocs.length || seg.herestrings?.length);
+    const fed = Boolean(ctx.fed || STDIN_MOVED || ctx.up.length || fedStdin(seg));
     const nest = (text, rest = [], more = {}) => {
       // #521 -- past the reader's depth a line is refused unread, never passed
       if (ctx.depth >= MAX_NEST) { out.push({ deep: true }); return; }
@@ -3825,8 +3853,9 @@ function writeTargets(seg, ctx) {
     // #322, #530 -- its own heredoc or here-string, the literal text the command
     // before it prints (`cat <<EOF | sh`, `echo ... | sh`), or a process
     // substitution's; anything else a pipe feeds it can't be read, and refuses
-    const texts = from === "stdin" ? stdinLines(seg, ctx.up.length ? fedText(ctx.up) : ctx.fed ? null : [])
-      : from ? substitutionText(from.body) : [];
+    // #593 -- and what it reads through a process substitution on stdin, a descriptor
+    // the line opened, or a group's redirect (scriptLines)
+    const texts = scriptLines(from, seg, ctx.up.length ? fedText(ctx.up) : ctx.fed || STDIN_MOVED ? null : [], substitutionText);
     if (texts === null) out.push({ deep: true, why: FEED_UNREAD });
     else for (const text of texts) nest(text);
     return out;

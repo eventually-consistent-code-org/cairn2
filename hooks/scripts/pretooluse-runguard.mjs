@@ -246,6 +246,24 @@
  *   the shell can work out (`--exec "$(cat cmd)"`), which is the
  *   substitution-output line of #494.
  *
+ *   And every other way the line feeds a shell its script (#593), each read
+ *   when its text is on the line and refused when it is not. Read: a process
+ *   substitution on stdin (`bash < <(echo ...)`, `0< <(...)`), by the same
+ *   printers a pipe is read by; a descriptor copied onto stdin (`<&3`,
+ *   `0<&3`, `<&3-`, `0>&3`) or named as the script (`bash /dev/fd/3`), which
+ *   is whatever the line opened on it, in that command or an earlier one --
+ *   a here-string, a heredoc, a process substitution, another descriptor
+ *   (`exec 3<<< '...'`, `exec 4<&3`), or a `{name}<<<` read back as
+ *   `<&$name`; and the redirect of a group or a function call around the
+ *   shell (`{ bash; } <<< '...'`, `(bash) < <(...)`, `f() { bash; }; f <<<
+ *   '...'`). Refused unread: a descriptor the line never opened or one only
+ *   the shell can work out (`bash <&9`, `<&$X`), a process substitution no
+ *   word spells, a coprocess, a line that re-points its own stdin (`exec <<<
+ *   '...'; bash`, since which later command reads it is the run's to say),
+ *   and any of these read by a shell a nested line starts (`bash -c 'bash
+ *   <&3'`). Asserted by runguard-guards.test.ts "(#593)", and against real
+ *   bash by shell-words.test.ts "(#593)", the last with seeded lines.
+ *
  *   The push action by another route (#483): moves-shared-ref is reachable
  *   with no git on the line -- `gh pr merge`; a `gh api` write (-X PUT,
  *   PATCH, POST or DELETE, or -f / -F fields or --input with no method)
@@ -378,7 +396,16 @@
  *   inside arithmetic -- or the whole `$((...))`, when a shell can't parse
  *   it as arithmetic and runs it as a subshell -- so `diff <(git reset
  *   --hard) x`, `$(( $(git reset --hard) ))` and `$((git reset --hard))`
- *   are read as the reset they are (#320). A heredoc body is data (#322):
+ *   are read as the reset they are (#320). So do braces that hold commands
+ *   (#594): bash 5.3's `${ cmd; }` and `${| cmd; }` run cmd in the shell
+ *   itself, so a `${` followed by a space, a tab, a newline or a `|` is a
+ *   command substitution, its body judged like a `$(...)`, quoted or not,
+ *   and one left open at the end of the line is refused unread. A `${`
+ *   followed by anything else is the parameter expansion it was (`${VAR}`,
+ *   `${VAR: -1}`). Asserted by runguard-guards.test.ts "(#594)", and against
+ *   bash 5.3.20 by shell-words.test.ts "(#594)", with seeded lines. A claim,
+ *   dated 2026-11-16, checked on this machine: bash 3.2 and zsh 5.9 call
+ *   the form a bad substitution and run nothing of the line. A heredoc body is data (#322):
  *   its lines are never commands, so a README written through `cat
  *   <<'EOF'` may say never to hard reset -- but the $(...) or backtick an
  *   unquoted body runs is read as a line of its own, and a heredoc fed to
@@ -436,12 +463,13 @@
  *   dated 2026-11-05 (#530, pinned by runguard-guards.test.ts (#530) "Not
  *   seen"): a script a shell or `source` reads from a file (`bash x.sh`,
  *   `source x.sh`), whose text is the file's, not the line's.
- *   Not seen, dated 2026-11-14, open and not by decision (found fixing #583,
- *   pinned by runguard-guards.test.ts (#583) "Not seen"): a shell whose stdin
- *   is another descriptor, opened earlier on the line (`exec 3<<< '...'; bash
- *   <&3`): the reader drops the copy and keeps no record of what descriptor 3
- *   holds. The other two shapes this block named until 2026-11-16 are read
- *   (#591): a process substitution on stdin, and a redirect beside the feed.
+ *   Not seen, dated 2026-11-16 (#593, pinned by runguard-guards.test.ts
+ *   "(#593)" "Not seen"): a descriptor opened on a file, and a named pipe
+ *   the line makes and feeds (`exec 3< x.sh; bash <&3`, `mkfifo p; echo ...
+ *   > p & bash < p`), which are a script read from a file, the `bash x.sh`
+ *   line above, and close with it (#531). What #583 left open here is read
+ *   since #591 and #593: a redirect beside the feed, a process substitution
+ *   on stdin, and a descriptor opened earlier on the line.
  *
  *   Which tools (#310): the Bash tool's command, and the same line from any
  *   other tool -- an MCP server's shell tool -- found by its input's fields:
@@ -474,8 +502,8 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { defaultBranches, projectKey, readShipGateStamp, shipGateMismatch, worktreeKey } from "./lib.mjs";
 import {
   MAX_NEST, RUNNER_HOPS, SHELLS, UNREADABLE, argCommands, assignVars, commandName, evalCommandString, freshGuess,
-  holdsBraceList, leftOpen, lineVars, overBudget, pagerCommands, printedText, quoteWord, readBudget, runnerCommands, scriptSource, seedVars,
-  shellCommandString, shellSegments, spellWords, stdinLines, tooDeep, toolCommandLines, unreadWhy, unwrap,
+  fedStdin, holdsBraceList, leftOpen, lineVars, movesStdin, overBudget, pagerCommands, printedText, quoteWord, readBudget, runnerCommands,
+  scriptLines, scriptSource, seedVars, shellCommandString, shellSegments, spellWords, tooDeep, toolCommandLines, unreadWhy, unwrap,
 } from "./shell-words.mjs";
 import {
   DISCARDS_WORK, EFFECT_TABLE, MOVES_SHARED_REF, PUSH_READ, TOUCHES_OWNER_CHECKOUT, carriedCommands, classify, effectLine,
@@ -515,7 +543,9 @@ const BREAKER = await import("./breaker.mjs").catch(() => null);
  * them with (#591): every operator and its target comes off the words, glued to
  * one or apart, with its descriptor number, so `--hard>/dev/null` is `--hard`
  * and the word after `2>` is no script's path. A target is a file the command
- * writes (writesFile); a `< file` is read as a shell's stdin (stdinFeed).
+ * writes (writesFile); a `< file` is read as a shell's stdin, its text the file's and not the line's.
+ * A `<` in front of a process substitution, and a descriptor copied onto stdin
+ * (`<&3`, `0>&3`), are kept as what feeds the command (#593, scriptLines).
  */
 const READ = {
   redirects: true, subshells: true, comments: true, substitutions: true, heredocs: true,
@@ -551,25 +581,6 @@ function fedBy(seg, vars, inherit) {
 function substitutionText(body, vars, inherit) {
   const segs = shellSegments(body, READ);
   return segs.length === 1 && !tooDeep(segs) ? fedBy(segs[0], vars, inherit) : null;
-}
-
-/**
- * The lines a shell reading stdin runs (#530), every source the line names for
- * it: its heredocs and here-strings, else `fed`, what a pipe hands it
- * (stdinLines), and with them the text of each process substitution it reads
- * with `<` (`bash < <(echo ...)`, #591). Null when any of them is text the
- * guard can't read. A plain `< file` adds nothing: the file's text is not the
- * line's (the #530 Not seen line).
- */
-function stdinFeed(seg, fed, vars, inherit) {
-  let lines = stdinLines(seg, fed);
-  for (const input of seg.inputs ?? []) {
-    if (!input.startsWith("<(") || !input.endsWith(")")) continue;
-    const text = substitutionText(input.slice(2, -1), vars, inherit);
-    if (text === null || lines === null) return null;
-    lines = [...lines, ...text];
-  }
-  return lines;
 }
 
 /**
@@ -757,12 +768,15 @@ function readLine(line) {
           wild: new Set([...inherit.wild, ...wild]),
           // #530 -- what this command reads on stdin is a pipe or text, so a shell it
           // runs that reads stdin is fed what this line can't show it (`... | sh -c sh`)
-          fed: Boolean(inherit.fed || piped || pipedBefore || seg.heredocs.length || seg.herestrings.length),
+          fed: Boolean(inherit.fed || out.moved || piped || pipedBefore || fedStdin(seg)),
           // #592 -- the folders of the git commands this line is carried by, outermost
           // first, and the carried lines being read around it
           gitDirs: inherit.gitDirs ?? [],
           carrying: inherit.carrying ?? new Set(),
         };
+        // #593 -- an `exec` with a feed and no command re-points the line's own stdin:
+        // a shell reading stdin anywhere after it reads that, and is refused unread
+        if (movesStdin(seg, words, wrappers)) out.moved = true;
         // #521 -- one depth with every guard, and a line past it is refused unread:
         // before this, a shell string past the depth was never read, and passed
         const nested = pagerCommands(assigns, words);
@@ -779,10 +793,12 @@ function readLine(line) {
           // | sh`, `echo ... | sh`); a process substitution's literal text is its script
           // too. Anything else a pipe feeds it is text the guard can't read, refused.
           // #591 -- a redirect beside the feed is no word of the shell, so its target
-          // is never the script's path; a `< <(...)` feeds stdin like the pipe it is
+          // is never the script's path
+          // #593 -- and so is what it reads through a process substitution on stdin, a
+          // descriptor the line opened, or a group's redirect (scriptLines)
           const docs = script ? []
-            : from === "stdin" ? stdinFeed(seg, piped ? fedBy(piped, vars, inherit) : pipedBefore || inherit.fed ? null : [], vars, inherit)
-            : from ? substitutionText(from.body, vars, inherit) : [];
+            : scriptLines(from, seg, piped ? fedBy(piped, vars, inherit) : pipedBefore || inherit.fed || out.moved ? null : [],
+              (body) => substitutionText(body, vars, inherit));
           if (docs === null) { out.deep = true; out.why = FEED_UNREAD; return; }
           if ((script || docs.length) && depth >= MAX_NEST) { out.deep = true; return; }
           if (script) walk(script, depth + 1, env);

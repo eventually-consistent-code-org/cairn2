@@ -4953,20 +4953,17 @@ describe("run guard: a shell fed on a numbered stdin is read like the bare form 
     }
   });
 
-  it("Not seen: stdin from another descriptor passes; the header says so, and that the other two shapes are read now (#591)", () => {
+  // (#591 and #593 closed everything this pinned as not seen: each shape is refused now, and tested in its own block below)
+  it("what #583 left not seen is read now: another descriptor, a process substitution, a redirect beside the feed", () => {
     const { proj, home } = lateClose();
-    for (const c of [`exec 3<<< '${RESET}'; bash <&3`]) {
-      const r = guard(proj, home, c);
-      expect(r.status, `${c}\n${r.stderr}`).toBe(0);
-    }
-    // read since #591: a process substitution on stdin, and a redirect beside the feed
-    for (const c of [`bash < <(echo ${RESET})`, `bash <<< '${RESET}' 2>/dev/null`, `echo ${RESET} | bash 2>/dev/null`]) {
+    for (const c of [`exec 3<<< '${RESET}'; bash <&3`, `bash < <(echo ${RESET})`, `bash <<< '${RESET}' 2>/dev/null`, `echo ${RESET} | bash 2>/dev/null`]) {
       const r = guard(proj, home, c);
       expect(r.status, `${c}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, c).toContain(RESET);
     }
     const header = readFileSync(RUNGUARD, "utf8").replace(/\n\s*\*/g, " ").replace(/\s+/g, " ");
     expect(header).toContain("A descriptor number in front of the feed is no word of the shell (#583)");
-    expect(header).toContain("Not seen, dated 2026-11-14, open and not by decision (found fixing #583");
+    expect(header).not.toContain("open and not by decision (found fixing #583");
   });
 });
 
@@ -5485,5 +5482,213 @@ describe("run guard: a command git is handed to run is read and judged (#592)", 
     expect(guard(proj, home, `git rebase --exec "$(cat cmd.txt)" HEAD~1`).status).toBe(0);
     const header = readFileSync(RUNGUARD, "utf8").replace(/\n\s*\*/g, " ").replace(/\s+/g, " ");
     expect(header).toContain("a program-naming key saved in the repository's or the user's config");
+  });
+});
+
+/**
+ * #593: a script that reached a shell through a process substitution on stdin, a
+ * descriptor the line opened, a path naming one, or the redirect of a group around
+ * the shell was never read, so the reset in it ran unjudged. The root: what a shell
+ * reads as its script is read or refused, by every way the line feeds it.
+ * shell-words.test.ts (#593) holds the reader against real bash; this holds the guard.
+ */
+describe("run guard: a script fed through a process substitution, a descriptor or a group is read or refused (#593)", () => {
+  const RESET = "git reset --hard";
+  const UNREAD = "feeds a shell text another command makes, which the guard can't read";
+
+  it("the issue's lines and their siblings are the reset, from the root and a nested folder", () => {
+    const { proj, home, sub } = lateClose();
+    for (const c of [
+      `bash < <(echo ${RESET})`, `bash 0< <(echo ${RESET})`, `exec 3<<< '${RESET}'; bash <&3`,
+      // siblings: another shell, a wrapper, -s, another printer, a copy written every way, a heredoc
+      // and a process substitution on the descriptor, a copy of a copy, the shell opening it itself
+      `sh < <(echo ${RESET})`, `env bash < <(echo ${RESET})`, `bash -s < <(echo ${RESET})`, `bash < <(printf '%s\\n' '${RESET}')`,
+      `exec 3<<< '${RESET}'; bash 0<&3`, `exec 3<<< '${RESET}'; bash <&3-`, `exec 3<<< '${RESET}'; sh <&03`,
+      `exec 3<<EOF\n${RESET}\nEOF\nbash <&3`, `exec 3< <(echo ${RESET}); bash <&3`, `exec 3<<< '${RESET}'; exec 4<&3; bash <&4`,
+      `bash 3<<< '${RESET}' <&3`, `exec 3<<< '${RESET}'; true && bash <&3`, `exec 3<<< '${RESET}'; . /dev/stdin <&3`,
+    ]) {
+      for (const cwd of [proj, sub]) {
+        const r = guard(proj, home, c, {}, cwd);
+        expect(r.status, `${JSON.stringify(c)} from ${cwd === sub ? "sub" : "root"}\n${r.stderr}`).toBe(2);
+        expect(r.stderr, c).toContain(RESET);
+      }
+    }
+  }, 120_000);
+
+  it("hostile: a copy the other way, a descriptor's path, a named descriptor, and a group or a function fed the script", () => {
+    const { proj, home } = lateClose();
+    for (const c of [
+      `exec 3<<< '${RESET}'; bash 0>&3`, `exec 3<<< '${RESET}'; bash /dev/fd/3`, `bash /dev/fd/3 3<<< '${RESET}'`,
+      `exec 3<<< '${RESET}'; source /dev/fd/3`, `exec {fd}<<< '${RESET}'; bash <&$fd`, `exec {fd}<<< '${RESET}'; bash <&"\${fd}"`,
+      `{ bash; } <<< '${RESET}'`, `(bash) <<< '${RESET}'`, `{ sh; } < <(echo ${RESET})`, `if true; then bash; fi <<< '${RESET}'`,
+      `while true; do bash; break; done <<EOF\n${RESET}\nEOF`, `f() { bash; }; f <<< '${RESET}'`, `{ bash <&3; } 3<<< '${RESET}'`,
+      // a second redirect glued to the copy: the 3 is the copy's, never the next redirect's descriptor
+      `exec 3<<< '${RESET}'; bash <&3>&2`, `exec 3<<< '${RESET}'; bash <&3 2>/dev/null`,
+    ]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, c).toContain(RESET);
+    }
+  }, 60_000);
+
+  it("a force push fed the same ways is refused by name", () => {
+    const { proj, home } = lateClose();
+    for (const c of ["bash < <(echo git push --force origin main)", "exec 3<<< 'git push --force origin main'; bash <&3",
+      "{ bash; } <<< 'git push --force origin main'"]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${c}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, c).toContain("git push --force");
+    }
+  });
+
+  it("a shell reading a stdin the line can't spell is refused unread, whatever it would have run", () => {
+    const { proj, home } = lateClose();
+    for (const c of [
+      // a descriptor the line never opened, one only the shell can work out, one a nested line reads
+      "bash <&9", "bash <&$X", "X=3; exec 3<<< 'git status'; bash <&$X", "bash /dev/fd/9", `exec 3<<< '${RESET}'; bash -c 'bash <&3'`,
+      // what a process substitution prints when no word spells it, a coprocess, the line's own stdin re-pointed
+      "bash < <(cat x.sh)", `exec 3<<< '${RESET}'; bash < <(cat <&3)`, `coproc bash; echo ${RESET} >&\${COPROC[1]}`,
+      `exec <<< '${RESET}'; bash`, `exec < <(echo ${RESET}); bash`, `E=exec; $E <<< '${RESET}'; bash`, `eval "exec <<< '${RESET}'"; bash`,
+      `{ bash -c bash; } <<< '${RESET}'`,
+    ]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, c).toContain(UNREAD);
+    }
+  }, 60_000);
+
+  it("controls: a here-string, a pipe and a process substitution as the script were refused before and still are", () => {
+    const { proj, home } = lateClose();
+    for (const c of [`bash <<< '${RESET}'`, `echo ${RESET} | bash`, `bash <(echo ${RESET})`, `bash 0<<< '${RESET}'`]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${c}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, c).toContain(RESET);
+    }
+  });
+
+  it("twins: the same feeds holding a read pass, and so does a reset fed to a program that is no shell", () => {
+    const { proj, home, sub } = lateClose();
+    for (const c of [
+      "bash < <(echo git status)", "exec 3<<< 'git status'; bash <&3", "exec 3<<EOF\ngit log -1\nEOF\nbash <&3", "bash /dev/fd/3 3<<< 'git status'",
+      "{ bash; } <<< 'git status'", "f() { bash; }; f <<< 'git log -1'", "exec 3<<< 'git status'; bash 0>&3",
+      `cat < <(echo ${RESET})`, `exec 3<<< '${RESET}'; cat <&3`, `{ cat; } <<< '${RESET}'`, `grep -c reset < <(echo ${RESET})`,
+      `exec 3<<< '${RESET}'; cat /dev/fd/3`, `f() { cat; }; f <<< '${RESET}'`, `diff <(echo ${RESET}) <(echo x)`,
+    ]) {
+      for (const cwd of [proj, sub]) {
+        const r = guard(proj, home, c, {}, cwd);
+        expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(0);
+      }
+    }
+  }, 120_000);
+
+  it("everyday lines pass: a process substitution into a loop or a tool, descriptors saved and closed, a script fed a file", () => {
+    const { proj, home } = lateClose();
+    for (const c of [
+      "while read -r l; do echo \"$l\"; done < <(git log --oneline)", "diff <(sort a.txt) <(sort b.txt)", "comm -12 <(sort a) <(sort b)",
+      "mapfile -t rows < <(git ls-files)", "exec 3>&1", "exec 3<&0", "exec 3< seed.txt; read -r -u 3 x; exec 3<&-", "cat < seed.txt",
+      "bash script.sh < input.txt", "bash script.sh 3< data.txt", "sh -c 'cat <&3' 3< seed.txt", "while read l; do sh -c \"echo $l\"; done < seed.txt",
+    ]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(0);
+    }
+  }, 60_000);
+
+  it("Not seen: a named pipe the line makes and a descriptor opened on a file pass, and the header says what is read, refused and left", () => {
+    const { proj, home } = lateClose();
+    for (const c of [`mkfifo p; echo ${RESET} > p & bash < p`, `echo ${RESET} > x.sh; bash < x.sh`, "exec 3< x.sh; bash <&3"]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${c}\n${r.stderr}`).toBe(0);
+    }
+    const header = readFileSync(RUNGUARD, "utf8").replace(/\n\s*\*/g, " ").replace(/\s+/g, " ");
+    expect(header).toContain("every other way the line feeds a shell its script (#593)");
+    expect(header).toContain('runguard-guards.test.ts "(#593)"');
+    expect(header).toContain("a named pipe the line makes and feeds");
+    expect(header).not.toContain("a shell whose stdin is another descriptor or a process substitution");
+  });
+});
+
+/**
+ * #594: bash 5.3 runs the commands in `${ cmd; }` and `${| cmd; }`, and the guard
+ * read the braces as a variable and never looked inside. shell-words.test.ts
+ * (#594) holds the reader against a real bash 5.3; this holds the guard.
+ */
+describe("run guard: braces that hold commands are judged like a `$(...)` (#594)", () => {
+  const RESET = "git reset --hard";
+
+  it("the issue's lines and their siblings are the reset, from the root and a nested folder", () => {
+    const { proj, home, sub } = lateClose();
+    for (const c of [
+      `echo \${ ${RESET}; }`, `echo \${| ${RESET}; }`,
+      // siblings: a tab, a newline, no space after the `|`, quoted, an assignment, a default, a
+      // `$(...)`, a heredoc, a nested shell, and the closers bash takes
+      `echo \${\t${RESET}; }`, `echo \${\n${RESET}\n}`, `echo \${|${RESET}; }`, `echo "\${ ${RESET}; }"`, `x=\${ ${RESET}; }`,
+      `echo \${X:-\${ ${RESET}; }}`, `echo $(echo \${ ${RESET}; })`, `cat <<EOF\n\${ ${RESET}; }\nEOF`, `bash -c 'echo \${ ${RESET}; }'`,
+      `: \${ ${RESET};}`, `echo \${ if true; then ${RESET}; fi }`, `echo \${ { ${RESET}; } }`, `echo \${ (${RESET}) }`,
+    ]) {
+      for (const cwd of [proj, sub]) {
+        const r = guard(proj, home, c, {}, cwd);
+        expect(r.status, `${JSON.stringify(c)} from ${cwd === sub ? "sub" : "root"}\n${r.stderr}`).toBe(2);
+        expect(r.stderr, c).toContain(RESET);
+      }
+    }
+  }, 120_000);
+
+  it("hostile: a `}` that is only a word closes nothing, a second pair of braces, and a flag the braces build", () => {
+    const { proj, home } = lateClose();
+    for (const c of [
+      `echo \${ echo }; ${RESET}; }`, `echo \${ echo "}"; ${RESET}; }`, `echo \${ echo }x; ${RESET}; }`, `echo \${ true; } \${ ${RESET}; }`,
+      `echo \${ echo \${ ${RESET}; }; }`, `echo \${ f() { ${RESET}; }; f; }`, `X=\${ ${RESET}; } ls`,
+    ]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, c).toContain(RESET);
+    }
+    // the flag comes out of the braces: unspelled, as `git reset $(echo --hard)` is
+    for (const c of ["git reset ${ echo --hard; }", "git reset $(echo --hard)"]) {
+      expect(guard(proj, home, c).status, c).toBe(2);
+    }
+    // and a force push inside them is refused by name
+    const push = guard(proj, home, "echo ${ git push --force origin main; }");
+    expect(push.status, push.stderr).toBe(2);
+    expect(push.stderr).toContain("git push --force");
+  }, 60_000);
+
+  it("braces left open at the end of the line are refused unread", () => {
+    const { proj, home } = lateClose();
+    for (const c of [`echo \${ ${RESET}`, `echo \${ ${RESET} }`, `echo "\${ ${RESET} }"`, `echo \${| ${RESET} }`]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, c).toContain("unclosed at its end");
+    }
+  });
+
+  it("controls: a `$(...)` and a backtick holding the reset were refused before and still are", () => {
+    const { proj, home } = lateClose();
+    for (const c of [`echo $(${RESET})`, `echo "$(${RESET})"`, `echo \`${RESET}\``]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${c}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, c).toContain(RESET);
+    }
+  });
+
+  it("twins: braces holding a read, the reset as text, and every kind of parameter expansion pass", () => {
+    const { proj, home, sub } = lateClose();
+    for (const c of [
+      "echo ${ git status; }", "echo ${| git log -1; }", `echo '\${ ${RESET}; }'`, `echo \\\${ ${RESET}\\; }`,
+      "echo ${VAR} ${VAR:-x} ${#VAR} ${!VAR} ${VAR/a/b} ${VAR: -1}", "echo ${VAR:1:2} ${VAR: 1 : 2} ${VAR%.*} ${VAR##*/} ${ARR[@]} ${#ARR[@]}",
+      `echo "\${VAR:- ${RESET} }"`, `echo \${VAR:-${RESET}; }`, 'echo "see ${ISSUE: -3}"',"echo ${ echo a; }}; git status",
+    ]) {
+      for (const cwd of [proj, sub]) {
+        const r = guard(proj, home, c, {}, cwd);
+        expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(0);
+      }
+    }
+  }, 60_000);
+
+  it("the header says which `${` runs commands, where that is asserted, and what the older shells do", () => {
+    const header = readFileSync(RUNGUARD, "utf8").replace(/\n\s*\*/g, " ").replace(/\s+/g, " ");
+    expect(header).toContain("So do braces that hold commands (#594)");
+    expect(header).toContain('runguard-guards.test.ts "(#594)"');
+    expect(header).toContain("A claim, dated 2026-11-16, checked on this machine: bash 3.2 and zsh 5.9");
   });
 });

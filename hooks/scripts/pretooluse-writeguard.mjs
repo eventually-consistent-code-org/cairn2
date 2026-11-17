@@ -73,7 +73,16 @@
  *   read inside the hook's timeout, #522), a substitution past the reader's depth,
  *   a line left open at its end (a quote, a `${` or a substitution it never
  *   closes, #584), and tee fed by xargs. Asserted: writeguard.test.ts, "a
- *   redirect inside a nested shell", and "(#584)" for the open line. TEXT_ARGS names the programs whose words are code or text,
+ *   redirect inside a nested shell", and "(#584)" for the open line. A script
+ *   a shell reads through a descriptor the line opened (`exec 3<<< '...'; sh
+ *   <&3`, `0>&3`) or from the redirect of a group or a function call around
+ *   it (`{ sh; } <<< '...'`) is read like a here-string of its own (#593,
+ *   shell-words.mjs stdinLines); refused unread with the pipe: a process
+ *   substitution on its stdin (`sh < <(cmd)`), a descriptor the line never
+ *   opened, a coprocess, and a shell after an `exec` that re-points the
+ *   line's stdin. Asserted: writeguard.test.ts "(#593)". The body of bash
+ *   5.3's `${ cmd; }` and `${| cmd; }` is read as a `$(...)`'s is (#594;
+ *   asserted: writeguard.test.ts "(#594)"). TEXT_ARGS names the programs whose words are code or text,
  *   never a line (`awk '$1 > 5'` passes); a quoted argument of a program off
  *   that list reads as a line, so `npx x --grep 'a > b'` is refused, visibly,
  *   by decision (asserted: "an unknown program's quoted argument").
@@ -139,6 +148,8 @@ import {
   MAX_NEST, RUNNER_HOPS, SHELLS, argCommands, assignVars, braceExpand, childVars, commandName, evalCommandString, expandAssigned, freshGuess, leftOpen, lineVars, literalHead,
   overBudget, pagerCommands, readBudget, runnerCommands, seedVars, shellCommandString, shellReadsStdin, shellSegments, spellWords, suCommandString, tooDeep, unwrap,
 } from "./shell-words.mjs";
+// #593 -- what a shell reads as its script, by every way the line feeds it
+import { movesStdin, stdinLines } from "./shell-words.mjs";
 
 // #358 -- the breaker loads on its own: a breaker.mjs that is missing or
 // broken leaves this guard refusing exactly as before, never crashed
@@ -157,6 +168,9 @@ const READ = {
 
 /** The same, for a runner's guess at its later words (#522), on the same budget. */
 const GUESS = { ...READ, guess: true };
+
+// Set once the line re-points its own stdin (`exec <<< '...'`, #593), and never unset in a call.
+let STDIN_MOVED = false;
 
 /** Descriptors and devices -- never a file this guard cares about. */
 const DEVICE = /^\/dev\/(null|stdout|stderr|tty|fd\/\d+)$/;
@@ -339,6 +353,8 @@ function shellWrites(command, cwd) {
         const own = [...writes, ...(name === "tee" ? args.filter((a) => !a.startsWith("-")) : [])];
         for (const f of own) for (const target of spellTilde(f, vars)) out.push({ raw: target, dirs: there });
         if (name === "tee" && wrappers.some((w) => commandName(w.name) === "xargs")) unread("the files xargs hands tee");
+        // #593 -- an `exec` with a feed and no command re-points the line's own stdin
+        if (movesStdin(seg, words, wrappers)) STDIN_MOVED = true;
 
         const below = { dirs: there, vars: standing(childVars(assignVars(assigns, vars, SPELL)), there) };
         const deeper = new Set([...wilds, ...wild]);
@@ -361,10 +377,15 @@ function shellWrites(command, cwd) {
           } else if (script) nest(script);
           else if (name === "su" || shellReadsStdin(args)) {
             // no string: its own heredoc or the one piped in, else whatever a pipe feeds it
-            const fed = [seg, ...(piped ? [piped] : [])].flatMap((s) => [...s.heredocs.map((h) => h.body), ...(s.herestrings ?? [])]);
-            if (fed.length && depth >= MAX_NEST) unread("a line nested deeper than the guard reads");
+            // #593 -- its own is every way the line feeds it text (stdinLines): a descriptor
+            // the line opened, a group's redirect. A process substitution, a descriptor the
+            // line never opened and a stdin an `exec` re-pointed are fed what it can't read.
+            const typed = stdinLines(seg);
+            const fed = [...(typed ?? []), ...(piped ? [...piped.heredocs.map((h) => h.body), ...(piped.herestrings ?? [])] : [])];
+            if (typed === null) unread("what the line feeds a shell's stdin");
+            else if (fed.length && depth >= MAX_NEST) unread("a line nested deeper than the guard reads");
             else if (fed.length) for (const doc of fed) nest(doc);
-            else if (piped) unread("what a pipe feeds a shell");
+            else if (piped || STDIN_MOVED) unread("what a pipe feeds a shell");
           }
         } else if (name === "cd" || name === "pushd") {
           if (moves !== null) {
