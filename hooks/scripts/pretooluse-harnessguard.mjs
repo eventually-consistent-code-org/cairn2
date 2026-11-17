@@ -130,7 +130,8 @@
  *   program is read as a command line (#315: man -P, rg --pre, gh alias set
  *   --shell, a gh extension ...), and so is a pager variable set on the
  *   line (PAGER=, MANPAGER=, GIT_PAGER= ...), or any other variable a
- *   program runs as a command (GIT_EDITOR=, GIT_EXTERNAL_DIFF= ..., #586). A
+ *   program runs as a command (GIT_EDITOR=, GIT_EXTERNAL_DIFF= ..., #586); a
+ *   variable that names a file a program writes is that write (#595). A
  *   relative path is judged from every folder a cd, env -C or git -C on the
  *   line can reach (#258); after a cd it can't follow, refused. A git -C or
  *   tar -C value is read like a cd target (#318): ~, $HOME and $PWD spelled
@@ -311,6 +312,64 @@
  *   standing in for `%s` in its filter; a relative path in a foreach
  *   command, judged where git stands and at the top of the tree, never in
  *   each submodule's folder.
+ *
+ *   A variable that names a file a program writes (#595): the table one
+ *   over from PAGER_VARS. Some variables carry no command but the path of a
+ *   file or folder a program writes, and the write is no word of the
+ *   command: `GIT_TRACE=$PWD/hooks/hooks.json git status`. The tabled names
+ *   (shell-words.mjs WRITTEN_VARS, the next one a row) are judged as that
+ *   write, like a redirect, wherever the line sets them -- a prefix on any
+ *   command, env's own words, an export, declare, typeset, readonly or
+ *   local, a bare assignment, a name exported alone after the line set it,
+ *   inside a nested shell. On the table: every GIT_TRACE_* and GIT_TRACE2_*
+ *   target, GIT_INDEX_FILE, GIT_OBJECT_DIRECTORY, GIT_CONFIG_GLOBAL,
+ *   GIT_CONFIG_SYSTEM and GIT_CONFIG, HISTFILE, LESSHISTFILE, SSLKEYLOGFILE,
+ *   GH_CONFIG_DIR, TMPDIR, TMP, TEMP and the XDG_*_HOME folders -- the names
+ *   whose writer is a program the guard judges by its words alone (git, a
+ *   shell, less, curl, sort), so nothing else would see the write. A value
+ *   that is a switch or a descriptor (`GIT_TRACE=1`, 2, true, a number, an
+ *   af_unix: socket, LESSHISTFILE=-), an empty one and a device pass. What
+ *   the refusals stand on,
+ *   measured 2026-11-16 with git 2.56.1 and bash 5.3.20
+ *   in a throwaway repository, and re-measured by the test each run:
+ *   git appends its trace to an absolute path, creating the file, and
+ *   ignores a relative one with a warning (the guard judges a relative
+ *   value as the path it spells all the same: another git may not);
+ *   trace2 handed a folder writes a new file into it; GIT_TRACE_PACKET
+ *   writes on a transfer; `bash -c` saves no history, `bash -i` appends
+ *   what it read to HISTFILE, and `history -w` writes it from any shell.
+ *   GIT_TRACE_CURL was not exercised (no remote): its row is a claim from
+ *   git's documentation, dated 2026-11-16.
+ *   The rule for a variable off the table: it is judged by who is handed
+ *   it, as a word is (#556). In the environment of a program off the reader
+ *   list -- an unknown tool, a runner, an interpreter -- its value is one
+ *   more word handed to that program, each part of it: `LOG_FILE=hooks/x
+ *   node server.js` refuses as `node server.js hooks/x` does. Handed to a
+ *   reader (cat, grep, a git read), or held by the shell alone (`F=hooks/x;
+ *   cat "$F"`), it passes: an assignment that names a file writes nothing.
+ *   "Handed" is a prefix on the command, env's words, a prefix on the shell
+ *   that runs it, and an export earlier on the line. Left out, as read
+ *   never written: the lists of folders a program searches (READ_VARS:
+ *   PATH, NODE_PATH, PYTHONPATH ...) and PAGER_VARS, whose value is a
+ *   command line. Judging every assignment whose value lies in a protected
+ *   zone was weighed and not taken: it refuses `F=hooks/hooks.json; cat
+ *   "$F"`, the daily shape of reading a file through a name. The cost of
+ *   the rule taken, pinned: a script handed a hook file to read through a
+ *   variable refuses (`HOOKS=hooks/hooks.json node check.mjs`), as it has
+ *   handed it as a word since #556. Asserted:
+ *   harnessguard-writers.test.ts "(#595)", shell-words.test.ts "(#595)".
+ *
+ *   Not seen, dated 2026-11-16 (#595; pinned by harnessguard-writers.test.ts
+ *   "(#595)"): a name the line sets by a road the guard reads no assignment
+ *   on -- `set -a`, `${NAME:=value}`; a tabled name the session's own
+ *   environment already holds; a variable off the table handed to a program
+ *   with a reading of its own (curl, tar, cp, a git read) or to a script a
+ *   shell runs; a program's variable that names a file it writes and is on
+ *   no table, when the program is a reader. And another root, open and not
+ *   by decision: a variable a program reads as config or code and never
+ *   writes (BASH_ENV, ENV, GIT_CONFIG_GLOBAL, NODE_OPTIONS=--require,
+ *   PYTHONSTARTUP, PERL5OPT, RUBYOPT, LD_PRELOAD) runs code the guards did
+ *   not read; every one of those passes today.
  *
  *   The ship gate's own folders (#492): the hook git runs is a thin caller,
  *   so protecting the caller and not what it calls left the body an ordinary
@@ -555,6 +614,7 @@ import {
   ARG_SAFE, MAX_NEST, RUNNER_HOPS, SHELLS, UNREADABLE, WRAPPERS, assignVars, braceExpand, evalCommandString, expandAssigned, freshGuess, holdsBraceList, leftOpen, lineVars, literalHead,
   overBudget, pagerCommands, printedText, quoteWord, readBudget, runnerCommands, scriptSource, seedVars, shellCommandString,
   shellSegments, spellWords, stdinLines, suCommandString, toolCommandLines, tooDeep, unreadWhy, unwrap,
+  carriesCommand, isWrittenVar, writtenPaths,
 } from "./shell-words.mjs";
 import { SHELL_ALIAS, aliasWords, carriedCommands, envConfig, parseInvocation, resolveAlias, runsCommand } from "./git-effects.mjs";
 import { projectRoots } from "./lib.mjs";
@@ -865,6 +925,19 @@ const PM_MODULES = new Set(["rebuild", "rb", "ci", "clean-install", "dedupe", "d
 const PM_MANIFEST = new Set(["install", "i", "add", "remove", "rm", "uninstall", "un", "update", "up", "upgrade",
   "link", "ln"]);
 const PM_FOLDER = ["--prefix", "-C", "--dir", "--cwd"];
+
+// #595 -- the variables whose value is a list of folders a program searches,
+// or the folder the shell stands in: read, never written, so one handed to a
+// program off the reader list is not judged as a word handed to it. Short on
+// purpose: a name left off is judged, which costs a refusal, never a write.
+const READ_VARS = new Set(["PATH", "MANPATH", "INFOPATH", "CDPATH", "FPATH", "NODE_PATH", "PYTHONPATH", "PERL5LIB",
+  "RUBYLIB", "CLASSPATH", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH", "LIBRARY_PATH",
+  "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "PKG_CONFIG_PATH", "XDG_DATA_DIRS", "XDG_CONFIG_DIRS", "PWD",
+  "OLDPWD"]);
+// The marks that part one path from another inside a variable's value: WORD_PARTS, and the blanks a quoted value keeps.
+const HANDED_PARTS = /[=:,\s]+/;
+// The words that put a variable into the environment of every later command.
+const EXPORTS = /^(?:export|declare|typeset)$/;
 
 // Git subcommands that never write a path they are handed into the working
 // tree (#557): they read it, or write the index, the object store or a ref.
@@ -3126,7 +3199,9 @@ function shellAliasTargets(line, dir, ctx, more = []) {
   if (ctx.depth >= MAX_NEST) return [{ deep: true }];
   const out = [];
   for (const at of new Set([dir, gitRoot(dir)])) {
-    out.push(...lineTargets(line, at, ctx.depth + 1, { walk: ctx.walk, vars: assignVars([...(ctx.assigns ?? []), ...more], ctx.vars, SPELL) }));
+    out.push(...lineTargets(line, at, ctx.depth + 1, {
+      walk: ctx.walk, vars: assignVars([...(ctx.assigns ?? []), ...more], ctx.vars, SPELL), handed: ctx.handed,
+    }));
   }
   return out;
 }
@@ -3635,6 +3710,47 @@ function wordTargets(typed, out, add, runs) {
 }
 
 /**
+ * The variables a program off the reader list is handed, each value judged
+ * as one more word handed to it (#595): `LOG_FILE=hooks/hooks.json node
+ * server.js` names the file as surely as `node server.js hooks/hooks.json`
+ * does. `ctx.handed` holds them as NAME=value: this command's prefix (env's
+ * words among them), a prefix on the shell that runs it, and what the line
+ * exported before it -- an export by name alone as `NAME=$NAME`, spelled here
+ * through the line's variables. A name with a reading of its own is left to
+ * it: WRITTEN_VARS (judged where it is set), PAGER_VARS (a command line) and
+ * READ_VARS (folders a program searches). A runner's guess at its later
+ * words is no program the guard knows was run, and is handed nothing.
+ */
+function handedTargets(ctx, out, add) {
+  if (ctx.guess) return;
+  for (const a of ctx.handed ?? []) {
+    const eq = a.indexOf("=");
+    const name = a.slice(0, eq);
+    if (!/^[A-Za-z_]\w*$/.test(name) || READ_VARS.has(name) || isWrittenVar(name) || carriesCommand(name)) continue;
+    for (const value of expandAssigned(a.slice(eq + 1), ctx.vars, MAX_PLACES).raws) {
+      // the shell expands no pattern in a value (`DEBUG=*` is a star), and a
+      // value may hold several words (`NODE_OPTIONS='--a x --b=y'`)
+      const parts = URL_WORD.test(value) ? [] : value.split(HANDED_PARTS);
+      for (const part of new Set([value, ...parts])) spelled(part, out, add, true);
+    }
+  }
+}
+
+/**
+ * The NAME=value words one segment puts into the environment of every
+ * command after it (#595): `export NAME=value`, `declare -x` and `typeset
+ * -x`, and a name exported alone, which holds whatever the line gave it.
+ */
+function exportedBy(seg) {
+  const { words } = unwrap(seg.words, READ);
+  if (!EXPORTS.test(words[0] ?? "")) return [];
+  const rest = words.slice(1);
+  if (words[0] !== "export" && !rest.some((a) => /^-[A-Za-z]*x/.test(a))) return [];
+  if (words[0] === "export" && rest.some((a) => /^-[A-Za-z]*n/.test(a))) return [];
+  return rest.filter((a) => !a.startsWith("-")).map((a) => (ASSIGNMENT.test(a) ? a : `${a}=$${a}`));
+}
+
+/**
  * One word judged as the path it spells and no more (#556): a write the guard
  * can't place is dropped here, where a known writer's would refuse, and so is
  * the guess at what an unspelled head reaches (#524). `literal` keeps a `*`,
@@ -3777,6 +3893,21 @@ function writeTargets(seg, ctx) {
   // #315 -- a pager variable set here (PAGER=, MANPAGER=, GIT_PAGER= ...)
   // names a program man, git or gh runs: its value is a command line too
   for (const inner of pagerCommands(assigns, w0)) out.push(...deeper(inner, ctx));
+  // #595 -- a variable set here that names a file a program writes (GIT_TRACE=,
+  // HISTFILE=, TMPDIR= ...) is that write, whatever command it is set on or
+  // before: judged like a redirect, so a device passes and so does a switch
+  // (`GIT_TRACE=1`), which the table leaves out. Declared by name alone
+  // (`export GIT_TRACE`), it is every value the line gave it.
+  for (const { name, value } of writtenPaths(assigns, w0)) {
+    const held = value === null ? ctx.vars?.get(name) : [value];
+    if (held === undefined) continue; // the session's own, which this line never set
+    const values = held === null || held === UNREADABLE ? [`$${name}`]
+      : held.flatMap((v) => writtenPaths([`${name}=${v}`], []).map((x) => x.value));
+    for (const v of values) if (!DEVICE.test(v)) add(v);
+  }
+  // #595 -- what this command's program finds in its environment: the line's
+  // exports, a prefix out on the shell that runs it, and its own prefix
+  ctx = { ...ctx, handed: [...(ctx.handed ?? []), ...assigns] };
   const w = xargs && w0.length ? withStdin(w0, xargs.args) : w0;
   if (!w.length) return out;
   const cmd = cmdName(w[0]); // `TEE` and `/BIN/RM` run tee and rm on a Mac (#295)
@@ -3792,6 +3923,7 @@ function writeTargets(seg, ctx) {
     !seg.words.some((word) => word.includes("/") && WRAPPERS.has(cmdName(word)) && !plainProgram(word));
   if (!known && !ctx.guess) wordTargets(args, out, add, false);
   ctx = { ...ctx, known };
+  if (!known) handedTargets(ctx, out, add);
   // A command handed to another shell as a string is still a command: read
   // it the same way, one level down -- `bash -c`, `eval`, `su -c`, and a
   // heredoc or here-string fed to a shell (or to su) reading stdin (#258).
@@ -3812,6 +3944,7 @@ function writeTargets(seg, ctx) {
         walk: ctx.walk,
         gone: ctx.gone,
         vars: assignVars(assigns, ctx.vars, SPELL), // the line's variables, and this command's own prefix (#291)
+        handed: ctx.handed, // and what the shell's own environment holds is its commands' too (#595)
         shadowAll: ctx.shadow?.all || assigns.some((a) => /^PATH\+?=/.test(a)), // a PATH changed out here holds in there (#556)
         ...more,
       }));
@@ -3876,6 +4009,7 @@ function writeTargets(seg, ctx) {
   else if (cmd === "claude") claudeTargets(args, ctx, add);
   else if (RUNNERS.has(cmd)) {
     runnerTargets(cmd, args, ctx, add, out);
+    if (known) handedTargets(ctx, out, add); // #595 -- whatever its subcommand, a runner reads its environment
     // #556 -- a runner is no reader: the program or script it starts may write
     // any path the line hands it. A package manager's `exec` / `x` / `dlx`, as
     // its first bare word, had the words after it read as a line of their own
@@ -3913,7 +4047,10 @@ function writeTargets(seg, ctx) {
     // reader by its row, any other by every path its words spell
     if (cmd === "sed") sedTargets(typed, add);
     else if (AWKS.has(cmd)) awkTargets(typed, add);
-    else namedTargets(cmd, typed, args, ctx, out, add);
+    else {
+      namedTargets(cmd, typed, args, ctx, out, add);
+      if (known && !READERS.has(cmd)) handedTargets(ctx, out, add);
+    }
     // an alias holds a command line the shell runs when the name is next used
     if (cmd === "alias") {
       for (const a of typed) if (a.indexOf("=") > 0) gather(out, deeper(a.slice(a.indexOf("=") + 1), ctx));
@@ -3945,6 +4082,7 @@ function deeper(line, ctx) {
   if (ctx.depth >= MAX_NEST) return [{ deep: true }];
   return lineTargets(line, ctx.dir, ctx.depth + 1, {
     walk: ctx.walk, hops: ctx.hops, family: ctx.family, gone: ctx.gone, guess: ctx.guess, shadowAll: ctx.shadow?.all,
+    handed: ctx.handed,
   });
 }
 
@@ -4185,6 +4323,8 @@ function lineTargets(command, dir, depth, extra = {}) {
   let upstream = [];
   // #530 -- a pipe earlier on the line, or around it, may feed a shell further on (`x | (true; sh)`)
   let fed = Boolean(extra.fed);
+  // #595 -- what the line has exported so far, over what its caller's commands were handed
+  let handed = extra.handed ?? [];
   for (let k = 0; k < segs.length; k++) {
     if (overBudget(READ.budget)) { out.push({ deep: true }); return out; }
     if (k > 0 && PIPE.has(segs[k - 1].op)) fed = true;
@@ -4203,10 +4343,12 @@ function lineTargets(command, dir, depth, extra = {}) {
         const seg = { ...segs[k], words };
         // #556 -- an arithmetic body is a command only where a shell fails to parse it: a guess
         const guess = extra.guess || Boolean(seg.arith);
-        for (const d of places) gather(out, writeTargets(seg, { ...extra, dir: d, depth, up, vars, gone: gone || extra.gone, fed, guess, shadow }));
+        for (const d of places) gather(out, writeTargets(seg, { ...extra, dir: d, depth, up, vars, gone: gone || extra.gone, fed, guess, shadow, handed }));
       }
     }
     vars = lineVars(segs[k], vars, SPELL);
+    const exported = exportedBy(segs[k]);
+    if (exported.length) handed = [...handed, ...exported];
   }
   if (overBudget(READ.budget)) out.push({ deep: true });
   return out;

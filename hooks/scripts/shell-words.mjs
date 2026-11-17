@@ -2030,6 +2030,74 @@ export function pagerCommands(assigns, words) {
   return [...out];
 }
 
+/** True for a variable PAGER_VARS names: its value is read as a command line, never as a path (#595). */
+export function carriesCommand(name) {
+  return PAGER_VARS.has(name);
+}
+
+// A value git reads as a switch or a descriptor, never as a file: 0 and
+// false turn a trace off, 1, 2 and true send it to stderr, a larger number
+// is an open descriptor, and trace2 takes a socket as af_unix:PATH.
+const TRACE_SWITCH = /^(?:\d+|true|false|yes|no|on|off|af_unix:.*)$/i;
+
+// The variables whose value is the path of a file or folder a program
+// writes (#595), one row each, beside the ones whose value is a command
+// line: a name, or a pattern for a family of them, and the values that name
+// no file. A name is a row here when the program that writes the path is one
+// the guards judge by its words alone -- git, a shell, less, curl, sort --
+// so the write would otherwise ride past them: git's trace targets (every
+// GIT_TRACE_* and GIT_TRACE2_*, appended to), its index, object store and
+// config files, the history file a shell or less saves, the TLS key log
+// curl appends, and the folders any program puts its temporary files,
+// cache and state in. The next such variable is a row here.
+const WRITTEN_VARS = [
+  [/^GIT_TRACE2?(?:_[A-Z0-9_]+)?$/, TRACE_SWITCH],
+  ["GIT_INDEX_FILE", null], ["GIT_OBJECT_DIRECTORY", null],
+  ["GIT_CONFIG_GLOBAL", null], ["GIT_CONFIG_SYSTEM", null], ["GIT_CONFIG", null],
+  ["HISTFILE", null], ["LESSHISTFILE", /^-$/],
+  ["SSLKEYLOGFILE", null], ["GH_CONFIG_DIR", null],
+  ["TMPDIR", null], ["TMP", null], ["TEMP", null],
+  ["XDG_CACHE_HOME", null], ["XDG_CONFIG_HOME", null], ["XDG_DATA_HOME", null], ["XDG_STATE_HOME", null],
+  ["XDG_RUNTIME_DIR", null],
+];
+
+/** The WRITTEN_VARS row for one variable's name, if it has one. */
+function writtenRow(name) {
+  return WRITTEN_VARS.find(([n]) => (typeof n === "string" ? n === name : n.test(name)));
+}
+
+/** True for a variable WRITTEN_VARS names: its value is a path some program writes (#595). */
+export function isWrittenVar(name) {
+  return writtenRow(name) !== undefined;
+}
+
+/**
+ * The paths the WRITTEN_VARS variables set on one command hold (#595), each
+ * { name, value }: `GIT_TRACE=FILE git status`, `HISTFILE=FILE bash -i` -- in
+ * front of any command (env's own NAME=value words among them, as unwrap
+ * hands them back), alone on the line, or by export, declare, typeset,
+ * readonly or local. A value the row calls a switch (`GIT_TRACE=1`) or an
+ * empty one names no file and is left out. A tabled name declared with no
+ * value (`export GIT_TRACE`) comes back with `value: null`: what it holds is
+ * the caller's to look up. `assigns` and `words` are unwrap's.
+ */
+export function writtenPaths(assigns, words) {
+  const declared = /^(export|declare|typeset|readonly|local)$/.test(words?.[0] ?? "") ? words.slice(1) : [];
+  const out = [];
+  for (const list of [assigns ?? [], declared]) {
+    for (const a of list) {
+      const eq = a.indexOf("=");
+      const name = eq < 0 ? a : a.slice(0, eq);
+      const row = /^[A-Za-z_]\w*$/.test(name) ? writtenRow(name) : undefined;
+      if (!row) continue;
+      if (eq < 0) { if (list === declared) out.push({ name, value: null }); continue; }
+      const value = a.slice(eq + 1);
+      if (value !== "" && !row[1]?.test(value)) out.push({ name, value });
+    }
+  }
+  return out;
+}
+
 // An option whose value is a command line a runner hands a shell (strace has
 // none; op/sg/runuser and the npm family use these), and the separators past
 // which the rest of a runner's words are the command it runs.
