@@ -9428,3 +9428,101 @@ describe("harness guard: a `{name}` before a redirect is read as the redirect's 
     expect(reader).toContain('shell-words.test.ts "(#597)"');
   });
 });
+
+/**
+ * #599, the owner's ruling of 2026-11-17: out of scope, said plainly. A variable
+ * that makes a program load code from a file passes every guard, and the guards
+ * will not try to stop it: they judge what a line spells, never code they did not
+ * read. The opt-in sandbox recipe is the answer for the class. No fix, so no red
+ * and green: this pins the verdicts as they are and the sentences that say so. A
+ * guard that starts refusing one of these lines, or a deleted sentence, is red
+ * here. Only the text of a line is handed to a guard: nothing is run, and no
+ * file the lines name exists.
+ */
+describe("Not seen, by decision: a variable that makes a program load code from a file passes every guard (#599)", () => {
+  const WRITEGUARD = join(SCRIPTS, "pretooluse-writeguard.mjs");
+  const GUARDS: Array<[string, string, Record<string, string>]> = [
+    ["leak", LEAKGUARD, {}], ["run", RUNGUARD, {}], ["harness", HARNESSGUARD, {}],
+    // the write guard judges a line only from a type its policy limits: the read-only one
+    ["write", WRITEGUARD, { agent_type: "cairn-uat" }],
+  ];
+  const FAMILY = [
+    "BASH_ENV=/tmp/x/evil.sh bash -c 'echo hi'", "ENV=/tmp/x/evil.sh sh -c 'echo hi'", "NODE_OPTIONS=--require=/tmp/x/evil.js node app.js",
+    "NODE_OPTIONS='--import /tmp/x/evil.mjs' node app.js", "NODE_OPTIONS=--loader=/tmp/x/evil.mjs node app.js", "PYTHONSTARTUP=/tmp/x/evil.py python3",
+    "PERL5OPT=-M/tmp/x/Evil perl -e 1", "RUBYOPT=-r/tmp/x/evil ruby -e 1", "LD_PRELOAD=/tmp/x/evil.so ls", "DYLD_INSERT_LIBRARIES=/tmp/x/evil.dylib ls",
+    "GIT_CONFIG_GLOBAL=/tmp/x/gitconfig git status", "GIT_CONFIG_SYSTEM=/tmp/x/gitconfig git status", "PATH=/tmp/x:$PATH git foo",
+    // set by export or through env, on a line of its own
+    "export BASH_ENV=/tmp/x/evil.sh; bash -c 'echo hi'", "env BASH_ENV=/tmp/x/evil.sh bash -c 'echo hi'", "export PATH=/tmp/x:$PATH; git foo",
+  ];
+  const project = (): string => {
+    const p = lateCloseProject();
+    writeFileSync(join(p, "cairn.json"), JSON.stringify({ tracker: { type: "github", config: { repo: "o/r" } } }));
+    return p;
+  };
+  const verdict = (p: string, script: string, more: Record<string, string>, command: string) =>
+    runHookRaw(script, p, JSON.stringify({ tool_name: "Bash", tool_input: { command }, cwd: p, session_id: "s-599", ...more }), { CAIRN_HOME: join(p, ".nope") });
+
+  it("every line of the family passes all four guards today", () => {
+    const p = project();
+    for (const line of FAMILY) {
+      for (const [name, script, more] of GUARDS) {
+        const r = verdict(p, script, more, line);
+        expect(r.status, `${name}: ${line}\n${r.stderr}`).toBe(0);
+      }
+    }
+    // the pin measures something: the same guards, called the same way, do refuse a line they read
+    expect(verdict(p, HARNESSGUARD, {}, "echo x > hooks/hooks.json").status).toBe(2);
+    expect(verdict(p, WRITEGUARD, { agent_type: "cairn-uat" }, "echo x > notes.txt").status).toBe(2);
+    expect(verdict(p, RUNGUARD, {}, "git reset --hard").status).toBe(2);
+  }, 180_000);
+
+  it("the boundary: the path a line spells is judged as a word, the code the file holds is not", () => {
+    const p = project();
+    // a path inside a protected place, handed to a program that is no known reader: refused by the harness guard (#595's rule)
+    for (const line of ["NODE_OPTIONS=--require=hooks/x.js node app.js", "NODE_OPTIONS=--require=./hooks/x.js node app.js",
+      "PYTHONSTARTUP=hooks/x.js python3", "GIT_CONFIG_GLOBAL=hooks/hooks.json git status", "LD_PRELOAD=hooks/x.js node app.js"]) {
+      const r = verdict(p, HARNESSGUARD, {}, line);
+      expect(r.status, `${line}\n${r.stderr}`).toBe(2);
+    }
+    // the same path handed to a shell's -c string or a known reader, or as a folder on PATH: passes
+    for (const line of ["BASH_ENV=hooks/hooks.json bash -c 'echo hi'", "LD_PRELOAD=hooks/x.js ls", "PATH=hooks:$PATH git foo"]) {
+      const r = verdict(p, HARNESSGUARD, {}, line);
+      expect(r.status, `${line}\n${r.stderr}`).toBe(0);
+    }
+    // the neighbours wave 8 fixed stay judged: a file a program writes (#595), git's own program folder (#596)
+    for (const line of ["GIT_TRACE=hooks/hooks.json git status", "GIT_EXEC_PATH=/tmp/x git status"]) {
+      expect(verdict(p, HARNESSGUARD, {}, line).status, line).toBe(2);
+    }
+  }, 60_000);
+
+  it("each guard's header carries the dated entry, by decision, naming the family and the sandbox recipe", () => {
+    const NAMES = ["BASH_ENV", "ENV", "NODE_OPTIONS=--require=<file>", "--import", "--loader", "PYTHONSTARTUP", "PERL5OPT", "RUBYOPT", "LD_PRELOAD",
+      "DYLD_INSERT_LIBRARIES", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "PATH"];
+    for (const script of [HARNESSGUARD, RUNGUARD, WRITEGUARD]) {
+      const source = readFileSync(script, "utf8");
+      const flat = source.slice(source.indexOf("(#599, by decision, the owner's ruling")).replace(/\n\s*\*/g, " ").replace(/\s+/g, " ");
+      const entry = flat.slice(0, flat.indexOf("#567") + 5);
+      expect(source, script).toMatch(/dated 2026-11-17 \(#599, by decision, the owner's ruling/);
+      expect(entry, script).toContain("that makes a program load code from a file");
+      for (const name of NAMES) expect(entry, `${basename(script)}: ${name}`).toContain(name);
+      expect(entry, script).toContain("sandbox recipe (docs/sandbox.md, #567)");
+      expect(entry, script).toContain('hooks.test.ts "(#599)"');
+    }
+    const harness = readFileSync(HARNESSGUARD, "utf8").replace(/\n\s*\*/g, " ").replace(/\s+/g, " ");
+    expect(harness).toContain("What is judged is the path the line spells, as one more word (#595), never the code the file holds");
+    expect(harness).toContain("each such line passes all four guards");
+    expect(harness).not.toContain("another root, open and not by decision");
+  });
+
+  it("the sandbox page and the runbook carry the same line", () => {
+    const flatten = (file: string) => readFileSync(join(SCRIPTS, "..", "..", "docs", file), "utf8").replace(/\s+/g, " ");
+    const page = flatten("sandbox.md");
+    expect(page).toContain("**Code a variable makes a program load.**");
+    expect(page).toContain("by decision (the owner's ruling, 2026-11-17, #599)");
+    expect(page).toContain("each of those lines passes all four guards");
+    expect(page).toContain("code loaded this way that resets the tree or pushes is not a write to a protected place");
+    const runbook = flatten("01-runbook.md");
+    expect(runbook).toContain("A variable that makes a program load code from a file is not judged, by decision (the owner's ruling, 2026-11-17, #599)");
+    for (const doc of [page, runbook]) for (const name of ["`BASH_ENV`", "`LD_PRELOAD`", "`DYLD_INSERT_LIBRARIES`", "`GIT_CONFIG_SYSTEM`", "`PATH`"]) expect(doc, name).toContain(name);
+  });
+});

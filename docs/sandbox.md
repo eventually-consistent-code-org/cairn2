@@ -113,6 +113,24 @@ install, `--check` and the drill read it. The gate's folder in the git
 common folder (#558) is one of them, and `sandbox.test.ts` fails if it and
 the folder setup installs the gate into ever part.
 
+**Code a variable makes a program load.** One class the guards don't see, by
+decision (the owner's ruling, 2026-11-17, #599), and leave to these rows: a
+variable that makes a program load code from a file. `BASH_ENV` and `ENV`,
+`NODE_OPTIONS=--require=<file>` (and `--import`, `--loader`),
+`PYTHONSTARTUP`, `PERL5OPT`, `RUBYOPT`, `LD_PRELOAD`,
+`DYLD_INSERT_LIBRARIES`, `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_SYSTEM` naming
+a config file, and a folder put first on `PATH` (`PATH=/tmp/x:$PATH git foo`
+runs a `git-foo` from it). A guard judges what a line spells and can't judge
+code it never read, so each of those lines passes all four guards. It's the
+same gap as a script a shell runs from a file (`bash x.sh`), reached another
+way. The sandbox doesn't read the line at all: a write to a row above is
+refused at the operating system however the code came to run (a claim, per
+the sandboxing page read 2026-11-06; no row of the drill loads code this way
+yet). What the next section lists stays uncovered for this class too: code
+loaded this way that resets the tree or pushes is not a write to a protected
+place. That the lines pass the guards is asserted in `hooks.test.ts`
+"(#599)".
+
 ## What it does not cover
 
 - **Claude's built-in file tools.** Read, Edit and Write, and MCP servers,

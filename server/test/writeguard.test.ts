@@ -729,8 +729,11 @@ describe("the write guard's header: Not seen block, sunset, axiom, and the rule 
       "a quoted",
       "dated 2026-11-05 (#521)",
       "more than eight runner guesses",
+      "dated 2026-11-17 (#599, by decision, the owner's ruling",
+      "a variable that makes a program load code",
     ]) expect(block, phrase).toContain(phrase);
-    expect(block.split("\n").length, block).toBe(35);
+    // 35 lines until #599 added its nine-line entry: a shape added moves the pin, a line deleted is red (ADR 0038)
+    expect(block.split("\n").length, block).toBe(44);
   });
 
   it("the header carries removeWhen: inside the 40-line window and derives: naming an axiom", () => {

@@ -477,6 +477,19 @@
  *   line above, and close with it (#531). What #583 left open here is read
  *   since #591 and #593: a redirect beside the feed, a process substitution
  *   on stdin, and a descriptor opened earlier on the line.
+ *   Not seen, dated 2026-11-17 (#599, by decision, the owner's ruling;
+ *   pinned by hooks.test.ts "(#599)"): a variable that makes a program load
+ *   code from a file -- BASH_ENV, ENV, NODE_OPTIONS=--require=<file> (and
+ *   --import, --loader), PYTHONSTARTUP, PERL5OPT, RUBYOPT, LD_PRELOAD,
+ *   DYLD_INSERT_LIBRARIES, GIT_CONFIG_GLOBAL and GIT_CONFIG_SYSTEM naming a
+ *   config file (which can carry aliases and program-naming keys), and a
+ *   folder put first on PATH (`PATH=/tmp/x:$PATH git foo` runs a git-foo
+ *   from it). The guard judges what a line spells and cannot judge code it
+ *   never read: this is the `bash x.sh` line above, reached another way,
+ *   and each such line passes. The opt-in sandbox recipe (docs/sandbox.md,
+ *   #567) is the answer for a write to a protected place by such code; a
+ *   reset or a push it runs is work the recipe does not cover either, as
+ *   that page says.
  *
  *   Which tools (#310): the Bash tool's command, and the same line from any
  *   other tool -- an MCP server's shell tool -- found by its input's fields:

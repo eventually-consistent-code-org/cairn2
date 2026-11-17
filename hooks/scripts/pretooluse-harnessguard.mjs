@@ -395,11 +395,38 @@
  *   environment already holds; a variable off the table handed to a program
  *   with a reading of its own (curl, tar, cp, a git read) or to a script a
  *   shell runs; a program's variable that names a file it writes and is on
- *   no table, when the program is a reader. And another root, open and not
- *   by decision: a variable a program reads as config or code and never
- *   writes (BASH_ENV, ENV, GIT_CONFIG_GLOBAL, NODE_OPTIONS=--require,
- *   PYTHONSTARTUP, PERL5OPT, RUBYOPT, LD_PRELOAD) runs code the guards did
- *   not read; every one of those passes today.
+ *   no table, when the program is a reader. And another root, by decision
+ *   since 2026-11-17 (#599, the next block): a variable a program
+ *   reads as config or code and never writes (BASH_ENV, ENV,
+ *   GIT_CONFIG_GLOBAL, NODE_OPTIONS=--require, PYTHONSTARTUP, LD_PRELOAD)
+ *   runs code the guards did not read; every one of those passes today.
+ *
+ *   Not seen, dated 2026-11-17 (#599, by decision, the owner's ruling;
+ *   pinned by hooks.test.ts "(#599)"): a variable that makes a program load
+ *   code from a file. The family: BASH_ENV and ENV, which a shell runs
+ *   before the line's own commands; NODE_OPTIONS=--require=<file>, and its
+ *   --import and --loader; PYTHONSTARTUP; PERL5OPT; RUBYOPT; LD_PRELOAD;
+ *   DYLD_INSERT_LIBRARIES; GIT_CONFIG_GLOBAL and GIT_CONFIG_SYSTEM naming
+ *   a config file, which can carry aliases and program-naming keys; and a
+ *   folder put first on PATH, so a program finds another under an expected
+ *   name (`PATH=/tmp/x:$PATH git foo` runs a git-foo from it). A guard
+ *   judges what a line spells and cannot judge code it never read: this is
+ *   the script a shell runs from a file (`bash x.sh`, #531), reached
+ *   another way, and each such line passes all four guards (measured
+ *   2026-11-17, and by the pin each run). What is judged is the path the
+ *   line spells, as one more word (#595), never the code the file holds:
+ *   a path inside a protected place handed to a program that is no known
+ *   reader is refused by this guard (`NODE_OPTIONS=--require=hooks/x.js
+ *   node app.js`, `PYTHONSTARTUP=hooks/x.js python3`,
+ *   `GIT_CONFIG_GLOBAL=hooks/hooks.json git status`), and the same path
+ *   handed to a shell's -c string or a known reader, or as a folder on
+ *   PATH, passes (`BASH_ENV=hooks/hooks.json bash -c '...'`,
+ *   `LD_PRELOAD=hooks/x.js ls`, `PATH=hooks:$PATH git foo`). The
+ *   neighbours stay judged: a variable naming a file a program writes
+ *   (#595), and git's exec path (#596). The answer for the class is the
+ *   opt-in sandbox recipe (docs/sandbox.md, #567), which refuses a write
+ *   to a protected place at the operating system however the code came to
+ *   run -- a claim about Claude Code, dated on that page.
  *
  *   Git's exec path (#596): git looks in its exec path for the programs
  *   behind its subcommands, so a line that names a folder as the exec path

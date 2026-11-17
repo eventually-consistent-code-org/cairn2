@@ -2346,8 +2346,16 @@ while a switch (`GIT_TRACE=1`) passes. Any other variable is judged like
 a word: handed to a program that is not a known reader
 (`LOG_FILE=hooks/hooks.json node server.js`) it is refused, and handed
 to a reader or kept by the shell (`F=hooks/hooks.json; cat "$F"`) it
-passes. A variable a program reads code or config from (`BASH_ENV`,
-`NODE_OPTIONS=--require`) is not judged. A line that points git at a
+passes. A variable that makes a program load code from a file is not
+judged, by decision (the owner's ruling, 2026-11-17, #599): `BASH_ENV`,
+`ENV`, `NODE_OPTIONS=--require=<file>` (and `--import`, `--loader`),
+`PYTHONSTARTUP`, `PERL5OPT`, `RUBYOPT`, `LD_PRELOAD`,
+`DYLD_INSERT_LIBRARIES`, `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_SYSTEM` naming
+a config file, and a folder put first on `PATH`. The guards judge what a
+line spells and cannot judge code they never read, the same gap as a
+script a shell runs from a file; [the sandbox recipe](sandbox.md) is the
+answer for the class (asserted passing: `hooks.test.ts` "(#599)"). A line
+that points git at a
 folder for its own programs (`GIT_EXEC_PATH=DIR`, `git --exec-path=DIR`,
 #596) would run whatever that folder holds under git's name, so it is
 refused unless the folder is the one the installed git reports; asking
