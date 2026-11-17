@@ -219,6 +219,33 @@
  *   seeded ordinary lines beside it: every line whose bash run reached the
  *   destructive stand-in was refused, for that seed and count.
  *
+ *   A command git is handed to run is a line of its own (#592). The tables in
+ *   git-effects.mjs say which option, verb or config key carries one
+ *   (COMMAND_OPTS, COMMAND_VERBS, COMMAND_KEYS: `rebase --exec` and `-x`,
+ *   `difftool --extcmd`, the filter-branch filters, `bisect run`, `submodule
+ *   foreach`, `core.editor` and kin on -c, --config-env or GIT_CONFIG_COUNT, an
+ *   `ext::` remote), and carriedCommands reads them off an invocation: the one
+ *   function and the one set of rows the harness guard reads, with no copy
+ *   here. Each carried line is read like a `sh -c` string, where that git runs
+ *   and under its --git-dir, so every rule above reaches inside it: `git rebase
+ *   --exec 'git reset --hard' HEAD~1` is the hard reset, a push inside one
+ *   meets the push gates, and `--exec 'npm test'` is read and passes. Lines
+ *   nest to the reader's depth and are charged to the call's budget like any
+ *   other; past either, the line is refused unread. An alias git answers for
+ *   (the repository's or the user's config) that carries one is read when git
+ *   answers. The variable rows (GIT_EDITOR and kin) arrive as before, through
+ *   pagerCommands. Asserted by runguard-effects.test.ts "(#592)", which builds
+ *   a line from every row of the three tables, and runguard-guards.test.ts
+ *   "(#592)".
+ *
+ *   Not seen, dated 2026-11-16 (#592, by decision: the guard reads what a line
+ *   spells; pinned by runguard-guards.test.ts "(#592)" "Not seen"): a
+ *   program-naming key saved in the repository's or the user's config
+ *   (`core.editor` set by an earlier call), whose value no word on the line
+ *   holds, as with the saved gc.pruneExpire above; and a carried value only
+ *   the shell can work out (`--exec "$(cat cmd)"`), which is the
+ *   substitution-output line of #494.
+ *
  *   The push action by another route (#483): moves-shared-ref is reachable
  *   with no git on the line -- `gh pr merge`; a `gh api` write (-X PUT,
  *   PATCH, POST or DELETE, or -f / -F fields or --input with no method)
@@ -447,11 +474,11 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { defaultBranches, projectKey, readShipGateStamp, shipGateMismatch, worktreeKey } from "./lib.mjs";
 import {
   MAX_NEST, RUNNER_HOPS, SHELLS, UNREADABLE, argCommands, assignVars, commandName, evalCommandString, freshGuess,
-  holdsBraceList, leftOpen, lineVars, overBudget, pagerCommands, printedText, readBudget, runnerCommands, scriptSource, seedVars,
+  holdsBraceList, leftOpen, lineVars, overBudget, pagerCommands, printedText, quoteWord, readBudget, runnerCommands, scriptSource, seedVars,
   shellCommandString, shellSegments, spellWords, stdinLines, tooDeep, toolCommandLines, unreadWhy, unwrap,
 } from "./shell-words.mjs";
 import {
-  DISCARDS_WORK, EFFECT_TABLE, MOVES_SHARED_REF, PUSH_READ, TOUCHES_OWNER_CHECKOUT, classify, effectLine,
+  DISCARDS_WORK, EFFECT_TABLE, MOVES_SHARED_REF, PUSH_READ, TOUCHES_OWNER_CHECKOUT, carriedCommands, classify, effectLine,
   envConfig, ghAliasSet, longNames, parseInvocation, pushArgs, pushWild, readArgs, resolveAlias, rootSpelling,
   sideDoor, sideEffectLine, truthy,
 } from "./git-effects.mjs";
@@ -543,6 +570,17 @@ function stdinFeed(seg, fed, vars, inherit) {
     lines = [...lines, ...text];
   }
   return lines;
+}
+
+/**
+ * The command lines one git invocation carries (#592), each as the line git
+ * hands a shell: git-effects.mjs carriedCommands, which reads them off the
+ * tables the harness guard reads, so the two guards judge the same rows. A
+ * command given word by word (`bisect run CMD ARG`) is joined requoted; one
+ * word alone is already a line.
+ */
+function carriedLines(inv) {
+  return carriedCommands(inv).map((c) => c.line ?? (c.words.length === 1 ? c.words[0] : c.words.map(quoteWord).join(" ")));
 }
 
 // A bare `{name}` word: right before a redirect, bash 4.1 and later take it for
@@ -720,6 +758,10 @@ function readLine(line) {
           // #530 -- what this command reads on stdin is a pipe or text, so a shell it
           // runs that reads stdin is fed what this line can't show it (`... | sh -c sh`)
           fed: Boolean(inherit.fed || piped || pipedBefore || seg.heredocs.length || seg.herestrings.length),
+          // #592 -- the folders of the git commands this line is carried by, outermost
+          // first, and the carried lines being read around it
+          gitDirs: inherit.gitDirs ?? [],
+          carrying: inherit.carrying ?? new Set(),
         };
         // #521 -- one depth with every guard, and a line past it is refused unread:
         // before this, a shell string past the depth was never read, and passed
@@ -777,7 +819,7 @@ function readLine(line) {
           if (alias) out.ghAliases.set(alias[0], alias[1]);
           const side = sideDoor(cmd, words.slice(1), out.ghAliases);
           if (side) {
-            out.invs.push({ side, assigns, step: out.steps.length, wrapDirs, envAssigns: env.assigns,
+            out.invs.push({ side, assigns, step: out.steps.length, wrapDirs: [...env.gitDirs, ...wrapDirs], envAssigns: env.assigns,
               envCleared: env.cleared, dirs: [], configs: [], configEnvs: [], unread: [], opts: {}, sub: "", args: [], paths: [] });
             out.steps.push(true);
             continue;
@@ -817,7 +859,8 @@ function readLine(line) {
           configs: [...fromEnv.configs, ...parsed.configs],
           unread: [...fromEnv.unread, ...parsed.unread, ...wildConfigs],
           step: out.steps.length,
-          wrapDirs,
+          // #592 -- a command git was handed to run starts where that git runs
+          wrapDirs: [...env.gitDirs, ...wrapDirs],
           envAssigns: env.assigns,
           envCleared: env.cleared,
           wild,
@@ -826,6 +869,25 @@ function readLine(line) {
         resolveAlias(inv);
         out.steps.push(movesRefs(inv) || writesFile(seg));
         out.invs.push(inv);
+        // #592 -- the command lines this one carries, off the tables the harness
+        // guard reads (git-effects.mjs carriedCommands): an option's value git runs
+        // (rebase --exec), the words after bisect run or submodule foreach, a
+        // program-naming config key on any channel, an ext:: remote. git hands each
+        // to a shell while this command runs, so each is read as a line of its own,
+        // in the folder and under the GIT_DIR this git runs in. Read, never refused
+        // for being there: `--exec 'npm test'` is judged, and passes.
+        inv.carried = carriedLines(inv);
+        // a key set through the environment is the carried git's too (GIT_CONFIG_COUNT
+        // is inherited), so a line would carry itself for ever: one being read up the
+        // chain is judged there, and not read again
+        const fresh = inv.carried.filter((line) => !env.carrying.has(line));
+        if (fresh.length && depth >= MAX_NEST) { out.deep = true; return; }
+        const within = {
+          ...env,
+          gitDirs: [...env.gitDirs, ...wrapDirs, ...inv.dirs],
+          assigns: [...env.assigns, ...GIT_ENV.filter((k) => inv.opts[k] !== undefined).map((k) => `${k}=${inv.opts[k]}`)],
+        };
+        for (const line of fresh) walk(line, depth + 1, { ...within, carrying: new Set([...env.carrying, line]) });
       }
       foldSteps();
       out.steps.push(...stepsRead);
@@ -2072,6 +2134,16 @@ function judgeLine(line, start, ctx) {
     // for may be an alias from the repository's or the user's config, asked
     // of git once, where the command first runs
     if (inv.sub && !gitBuiltin(inv.sub)) configAlias(inv, known[0] ?? { dir: ctx.cwd });
+    // #592 -- an alias git answered for may carry a command line the line never
+    // spelled (`alias.tidy = rebase --exec '...'`): read now, each as a line of its
+    // own from where this line starts, after a command that may have moved a ref.
+    // An alias whose carried line runs the alias again stops at the reader's depth.
+    for (const carried of carriedLines(inv).filter((c) => !inv.carried?.includes(c))) {
+      const nest = (ctx.carried ?? 0) + 1;
+      if (nest > MAX_NEST) refuseUnread();
+      const inner = readLine(carried);
+      judgeLine({ command: carried, ...inner }, start, { ...ctx, where: inner, carried: nest, priorMoves: true });
+    }
     // #359 -- what it does, read off the effect table; the rows only the
     // repository can answer wait for a target, below
     const [shared] = classify(inv, {}, { only: MOVES_SHARED_REF, first: true });
@@ -2391,4 +2463,7 @@ try {
  *         passed for its script's path. writesFile reads the reader's targets,
  *         the `2>&1` workaround in the line walk is gone, and a seeded
  *         differential on ordinary lines holds the guard to /bin/bash.
+ *   #592  a command line git carries is judged as a line: the guard calls
+ *         git-effects.mjs carriedCommands, the reading of #586's tables the
+ *         harness guard uses, where it used to read the variable rows alone.
  */

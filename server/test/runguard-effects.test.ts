@@ -1437,16 +1437,19 @@ describe("run guard: every row of the carried-command tables is read as a line (
     const longs = (COMMAND_OPTS as Array<{ longs?: string[] }>).flatMap((row) => row.longs ?? []);
     expect(longs.length).toBeGreaterThan(10);
     for (const long of longs) expect(source, long).not.toContain(`"${long}"`);
-    for (const { verb } of COMMAND_VERBS as Array<{ verb: string }>) expect(source, verb).not.toContain(`"${verb}"`);
+    for (const name of ["COMMAND_OPTS", "COMMAND_VERBS", "COMMAND_KEYS"]) expect(source, name).not.toMatch(new RegExp(`\\b(?:const|let|var)\\s+${name}\\b`));
   });
+
+  // a push is judged for where it lands whatever it carries: name a branch that is not the default one, so the carried line alone decides
+  const landing = (c: string) => c.replace(/ x$/, / (push|send-pack) /.test(c) ? " origin feature" : " x");
 
   it("an option's value: every subcommand and spelling of every COMMAND_OPTS row carrying the reset is refused, by the reset's name", () => {
     const { proj, home } = fixture();
     const lines = optionLines(RESET);
     expect(lines.length).toBeGreaterThan(40);
     for (const [c, label] of lines) {
-      const r = guard(proj, home, c);
-      expect(r.status, `${label}: ${c}\n${r.stderr}`).toBe(2);
+      const r = guard(proj, home, landing(c));
+      expect(r.status, `${label}: ${landing(c)}\n${r.stderr}`).toBe(2);
       expect(r.stderr, c).toContain(RESET);
     }
   }, 120_000);
@@ -1454,10 +1457,8 @@ describe("run guard: every row of the carried-command tables is read as a line (
   it("the twin of each: the same option carrying a read passes", () => {
     const { proj, home } = fixture();
     for (const [c, label] of optionLines("git status")) {
-      // a push is judged for where it lands whatever it carries: name a branch that is not the default one
-      const line = c.replace(/ x$/, / (push|send-pack) /.test(c) ? " origin feature" : " x");
-      const r = guard(proj, home, line);
-      expect(r.status, `${label}: ${line}\n${r.stderr}`).toBe(0);
+      const r = guard(proj, home, landing(c));
+      expect(r.status, `${label}: ${landing(c)}\n${r.stderr}`).toBe(0);
     }
   }, 120_000);
 
