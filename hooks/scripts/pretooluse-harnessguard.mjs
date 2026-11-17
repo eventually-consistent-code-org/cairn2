@@ -130,6 +130,10 @@
  *   the line makes and feeds (`exec 3< x.sh; bash <&3`, `mkfifo p; echo ...
  *   > p & bash < p`), which are a script read from a file, as `bash x.sh`
  *   and `bash < x.sh` are: its text is the file's, not the line's (#531).
+ *   The commands in bash 5.3's `${ cmd; }` and `${| cmd; }` are read like
+ *   the body of a `$(...)`: a `${` followed by a space, a tab, a newline or
+ *   a `|`, #594: asserted by hooks.test.ts "(#594)", and against bash
+ *   5.3.20 by shell-words.test.ts "(#594)".
  *   An `eval` runs its words joined by one space, read as
  *   a line through the function the run guard reads it with (#283,
  *   shell-words.mjs evalCommandString), and an unquoted `#` at a word
@@ -367,8 +371,8 @@
  *   a write in an interpreter (python -c, an MCP tool running python or
  *   javascript).
  *   A write that only exists in a substitution's output (`$(cat script)`
- *   run as a command -- the body of a $(...), a <(...), >(...) or $((...)),
- *   and the literal target after any of them are read, #319, #320).
+ *   run as a command -- the body of a $(...), <(...), >(...), $((...)) or
+ *   `${ cmd; }`, and the literal target after any are read, #319, #320, #594).
  *   The members of an archive or patch the guard can't read, landing where
  *   it is extracted or applied (`curl ... | tar xz`, `curl ... | patch -p1`,
  *   `tar xzf a.tgz` at the project root: the folder is judged, the members

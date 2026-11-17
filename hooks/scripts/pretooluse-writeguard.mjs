@@ -80,7 +80,9 @@
  *   shell-words.mjs stdinLines); refused unread with the pipe: a process
  *   substitution on its stdin (`sh < <(cmd)`), a descriptor the line never
  *   opened, a coprocess, and a shell after an `exec` that re-points the
- *   line's stdin. Asserted: writeguard.test.ts "(#593)". TEXT_ARGS names the programs whose words are code or text,
+ *   line's stdin. Asserted: writeguard.test.ts "(#593)". The body of bash
+ *   5.3's `${ cmd; }` and `${| cmd; }` is read as a `$(...)`'s is (#594;
+ *   asserted: writeguard.test.ts "(#594)"). TEXT_ARGS names the programs whose words are code or text,
  *   never a line (`awk '$1 > 5'` passes); a quoted argument of a program off
  *   that list reads as a line, so `npx x --grep 'a > b'` is refused, visibly,
  *   by decision (asserted: "an unknown program's quoted argument").

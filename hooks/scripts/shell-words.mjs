@@ -200,6 +200,29 @@ function skipDocs(line, from, docs) {
 }
 
 /**
+ * Notes the heredoc a `<<` at `i` opens in `docs`, by its delimiter as the shell
+ * reads it past its quoting, and returns the index just past that word.
+ */
+function docOpened(line, i, docs) {
+  let k = i + 2;
+  const strip = line[k] === "-";
+  if (strip) k++;
+  while (line[k] === " " || line[k] === "\t") k++;
+  let delim = "";
+  for (; k < line.length && !WORD_BREAK.includes(line[k]); k++) {
+    const d = line[k];
+    if (d === "\\") delim += line[++k] ?? "";
+    else if (d === "'" || d === '"') {
+      const j = line.indexOf(d, k + 1);
+      delim += line.slice(k + 1, j < 0 ? line.length : j);
+      k = j < 0 ? line.length : j;
+    } else delim += d;
+  }
+  if (delim) docs.push({ delim, strip });
+  return k;
+}
+
+/**
  * Index of the `)` closing a `$(` whose body starts at `i`, as a bash that
  * parses the body as commands closes it (4 and later): nesting-aware, so parens
  * inside quotes, inner substitutions, a `${...}` (#527) and backticks don't close
@@ -232,22 +255,7 @@ function closeParen(line, i, quoted = 0) {
     }
     if (c === "<" && line[i + 1] === "<") {
       if (line[i + 2] === "<") { i += 2; continue; }
-      let k = i + 2;
-      const strip = line[k] === "-";
-      if (strip) k++;
-      while (line[k] === " " || line[k] === "\t") k++;
-      let delim = "";
-      for (; k < line.length && !WORD_BREAK.includes(line[k]); k++) {
-        const d = line[k];
-        if (d === "\\") delim += line[++k] ?? "";
-        else if (d === "'" || d === '"') {
-          const j = line.indexOf(d, k + 1);
-          delim += line.slice(k + 1, j < 0 ? line.length : j);
-          k = j < 0 ? line.length : j;
-        } else delim += d;
-      }
-      if (delim) docs.push({ delim, strip });
-      i = k - 1;
+      i = docOpened(line, i, docs) - 1;
       continue;
     }
     if (c === "\n" && docs.length) {
@@ -276,6 +284,114 @@ function closeTick(line, i) {
   for (; i < line.length; i++) {
     if (line[i] === "\\") i++;
     else if (line[i] === "`") return i;
+  }
+  return line.length;
+}
+
+// What follows `${` when the braces hold commands, not a name (#594): bash 5.3's
+// `${ cmd; }` and `${| cmd; }` run cmd in the shell itself. Checked against bash
+// 5.3.20 by shell-words.test.ts "(#594)"; no other character opens one there.
+const FUNSUB = " \t\n|";
+
+/** True when the `${` whose body starts at `i` holds commands (#594). */
+const funsubAt = (line, i) => i < line.length && FUNSUB.includes(line[i]);
+
+/**
+ * Index of the `}` closing a `${ cmd; }` whose body starts at `i`, on the space,
+ * tab, newline or `|` that makes it one (#594). bash 5.3 parses the body as
+ * commands and closes it at a `}` standing where a reserved word may: after a
+ * `;`, `&`, newline or `)`, after a keyword that ends a compound command (`fi`,
+ * `done`, `esac`, the `}` of a `{ ...; }` group inside), or first in the body.
+ * There a `}` closes it whatever follows (`${ a; }}` is the body and a `}`);
+ * anywhere else it is a word (`${ echo }; b; }` runs both). Quotes, substitutions,
+ * comments and a heredoc's body close nothing, and a `{` group inside is matched
+ * first. Unterminated runs to the end of the line, and shellSegments marks the
+ * line unread for it. Held to bash 5.3 by shell-words.test.ts "(#594)", form by
+ * form and with seeded lines, where one is installed.
+ */
+function closeFunsub(line, i, quoted = 0) {
+  // nested past the reader's own depth anyway: runs to the end, and the reader marks it (#522)
+  if (quoted > MAX_QUOTED) return line.length;
+  let depth = 0; // `{ ...; }` groups open inside the body
+  let reserved = true; // a reserved word may stand here
+  let target = false; // the next word is a redirect's, never a reserved word
+  let named = false; // the next word is the name `function` or `coproc` gives
+  let docs = []; // heredocs opened on this line of the body
+  i++;
+  while (i < line.length) {
+    const c = line[i];
+    if (c === " " || c === "\t") { i++; continue; }
+    if (c === "\n") {
+      i = docs.length ? skipDocs(line, i + 1, docs) : i + 1;
+      docs = [];
+      reserved = true;
+      continue;
+    }
+    if (c === "#") {
+      const j = line.indexOf("\n", i);
+      if (j < 0) return line.length;
+      i = j;
+      continue;
+    }
+    if (c === "<" && line[i + 1] === "<" && line[i + 2] !== "<") { i = docOpened(line, i, docs); continue; }
+    if ((c === "<" || c === ">") && line[i + 1] === "(") {
+      i = closeParen(line, i + 2, quoted + 1) + 1;
+      reserved = false;
+      continue;
+    }
+    if (c === "<" || c === ">") {
+      while (i < line.length && "<>&|".includes(line[i])) i++;
+      target = true;
+      continue;
+    }
+    if (";&|()".includes(c)) {
+      reserved = true;
+      named = false;
+      i++;
+      continue;
+    }
+    if (reserved && !target && depth === 0 && c === "}") return i;
+    // one word, to the next break: its quotes and substitutions are followed, and make it no reserved word
+    const from = i;
+    let plain = true;
+    while (i < line.length && !WORD_BREAK.includes(line[i])) {
+      const d = line[i];
+      const e = line[i + 1];
+      if (d === "\\") { plain = false; i += 2; continue; }
+      if (d === "'") { plain = false; const j = line.indexOf("'", i + 1); i = j < 0 ? line.length : j + 1; continue; }
+      if (d === "`") { plain = false; i = closeTick(line, i + 1) + 1; continue; }
+      if (d === "$" && e === "$") { plain = false; i += 2; continue; }
+      if (d === "$" && e === "'") {
+        plain = false;
+        for (i += 2; i < line.length && line[i] !== "'"; i++) if (line[i] === "\\") i++;
+        i++;
+        continue;
+      }
+      if (d === "$" && e === "(") { plain = false; i = closeParen(line, i + 2, quoted + 1) + 1; continue; }
+      if (d === "$" && e === "{") { plain = false; i = closeBrace(line, i + 2, false, quoted + 1) + 1; continue; }
+      if (d === '"') {
+        plain = false;
+        for (i++; i < line.length && line[i] !== '"'; i++) {
+          if (line[i] === "\\") i++;
+          else if (line[i] === "$" && line[i + 1] === "(") i = closeParen(line, i + 2, quoted + 1);
+          else if (line[i] === "$" && line[i + 1] === "{") i = closeBrace(line, i + 2, true, quoted + 1);
+          else if (line[i] === "`") i = closeTick(line, i + 1);
+        }
+        i++;
+        continue;
+      }
+      i++;
+    }
+    const word = line.slice(from, i);
+    if (target) { target = false; continue; }
+    if (reserved && plain) {
+      if (word === "}") { depth--; continue; }
+      if (word === "{") { depth++; named = false; continue; }
+      if (word === "function" || word === "coproc") { named = true; continue; }
+      if (RESERVED.has(word) || word === "time") continue;
+    }
+    if (named) { named = false; continue; }
+    reserved = false;
   }
   return line.length;
 }
@@ -367,6 +483,13 @@ function heredocBodies(body) {
     if (c === "`") {
       const end = closeTick(body, i + 1);
       out.push(body.slice(i + 1, end).replace(/\\([`\\$])/g, "$1"));
+      i = end + 1;
+      continue;
+    }
+    // #594 -- `${ cmd; }` and `${| cmd; }` run cmd too: its body is what follows the space or the `|`
+    if (c === "$" && n === "{" && funsubAt(body, i + 2)) {
+      const end = closeFunsub(body, i + 2);
+      out.push(body.slice(i + 3, end));
       i = end + 1;
       continue;
     }
@@ -481,6 +604,11 @@ function ansiQuoted(body, stop = "'") {
  *                  bodies of `<(...)`, `>(...)` and `$((...))` (#320): a
  *                  substitution runs inside arithmetic, and a body that
  *                  isn't arithmetic is a command substitution after all.
+ *                  And the body of `${ cmd; }` and `${| cmd; }` (#594), the
+ *                  command substitution bash 5.3 spells with braces: a `${`
+ *                  followed by a space, a tab, a newline or a `|`, closed
+ *                  where its commands end (closeFunsub). A `${` followed by
+ *                  anything else is a parameter expansion, as before.
  *                  Bodies nest up to SUBSTITUTION_DEPTH levels; past that
  *                  a `deep` segment stands in (#321, tooDeep) and nothing
  *                  below it is read.
@@ -1450,6 +1578,8 @@ const IN_QUOTE = 2;
  * shell-words.test.ts "(#527)".
  */
 function closeBrace(word, i, dq = false, quoted = 0, plain = false) {
+  // #594 -- braces that hold commands close where the commands end, quoted or not
+  if (funsubAt(word, i)) return closeFunsub(word, i, quoted);
   const open = [dq ? IN_QUOTED_BRACE : IN_BRACE];
   for (; i < word.length; i++) {
     const c = word[i];
@@ -1458,6 +1588,7 @@ function closeBrace(word, i, dq = false, quoted = 0, plain = false) {
     if (c === "\\") i++;
     else if (c === "`") i = closeTick(word, i + 1);
     else if (c === "$" && n === "(") i = closeParen(word, i + 2, quoted + 1);
+    else if (c === "$" && n === "{" && funsubAt(word, i + 2)) i = closeFunsub(word, i + 2, quoted + 1);
     else if (c === "$" && n === "{") {
       open.push(at === IN_BRACE ? IN_BRACE : IN_QUOTED_BRACE);
       i++;
@@ -1545,7 +1676,8 @@ function expansions(word, spans) {
       i = end;
     } else if (n === "{") {
       const end = closeBrace(word, i + 2, dq);
-      const ref = braceRef(word.slice(i + 2, end));
+      // #594 -- braces that hold commands are a substitution, like `$(...)`
+      const ref = funsubAt(word, i + 2) ? { kind: "sub" } : braceRef(word.slice(i + 2, end));
       if (ref) out.push({ start: i, end: end + 1, dq, ...ref });
       i = end;
     } else if (n !== undefined && /[0-9@*]/.test(n)) {

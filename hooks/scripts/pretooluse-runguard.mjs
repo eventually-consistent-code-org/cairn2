@@ -352,7 +352,16 @@
  *   inside arithmetic -- or the whole `$((...))`, when a shell can't parse
  *   it as arithmetic and runs it as a subshell -- so `diff <(git reset
  *   --hard) x`, `$(( $(git reset --hard) ))` and `$((git reset --hard))`
- *   are read as the reset they are (#320). A heredoc body is data (#322):
+ *   are read as the reset they are (#320). So do braces that hold commands
+ *   (#594): bash 5.3's `${ cmd; }` and `${| cmd; }` run cmd in the shell
+ *   itself, so a `${` followed by a space, a tab, a newline or a `|` is a
+ *   command substitution, its body judged like a `$(...)`, quoted or not,
+ *   and one left open at the end of the line is refused unread. A `${`
+ *   followed by anything else is the parameter expansion it was (`${VAR}`,
+ *   `${VAR: -1}`). Asserted by runguard-guards.test.ts "(#594)", and against
+ *   bash 5.3.20 by shell-words.test.ts "(#594)", with seeded lines. A claim,
+ *   dated 2026-11-16, checked on this machine: bash 3.2 and zsh 5.9 call
+ *   the form a bad substitution and run nothing of the line. A heredoc body is data (#322):
  *   its lines are never commands, so a README written through `cat
  *   <<'EOF'` may say never to hard reset -- but the $(...) or backtick an
  *   unquoted body runs is read as a line of its own, and a heredoc fed to
