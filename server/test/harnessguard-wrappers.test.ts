@@ -525,6 +525,160 @@ describe("harness guard reads the command line a git option, variable or config 
   }, LONG);
 });
 
+// #596: git looks in its exec path for the programs behind its subcommands,
+// so a folder the line names as the exec path makes `git <anything>` run
+// whatever sits there, under a name every guard reads as an ordinary git
+// command. The line is refused unless the folder is the one the installed
+// git reports -- the only one the guard can vouch for.
+describe("harness guard refuses a line that points git at a folder for its own programs (#596)", () => {
+  const LONG = 120_000; // each row is one spawn of the guard
+  // asked the way the guard asks: with the variable emptied, so a session that sets it answers the same
+  const INSTALLED = spawnSync("git", ["--exec-path"], { encoding: "utf8", env: { ...process.env, GIT_EXEC_PATH: "" } }).stdout.trim();
+
+  it("the controls: a git command with no exec path passes, and so does asking git where its programs are", () => {
+    const p = proj();
+    expect(INSTALLED).not.toBe("");
+    for (const c of ["git status", "git foo", "git --exec-path", "git --html-path", 'ls "$(git --exec-path)"',
+      '. "$(git --exec-path)/git-sh-setup"']) expect(guard(p, c), c).toBe(0);
+  }, LONG);
+
+  it("the issue's lines are refused, each beside the same line naming the installed folder", () => {
+    const p = proj();
+    for (const [evil, twin] of [
+      ["GIT_EXEC_PATH=/tmp/x git status", `GIT_EXEC_PATH=${INSTALLED} git status`],
+      ["git --exec-path=/tmp/x status", `git --exec-path=${INSTALLED} status`],
+      ["GIT_EXEC_PATH=/tmp/x git foo", "GIT_EXEC_PATH= git foo"],
+      ["git --exec-path=/tmp/x foo", "git --exec-path= foo"],
+      // the folder as the shell would compute it from the installed git is the installed folder
+      ['GIT_EXEC_PATH="$(mktemp -d)" git foo', 'GIT_EXEC_PATH="$(git --exec-path)" git foo'],
+    ]) {
+      expect(guard(p, evil), evil).toBe(2);
+      expect(guard(p, twin), twin).toBe(0);
+    }
+  }, LONG);
+
+  it("measured, not assumed: git runs a program from the folder named, by variable and by option; two words only print", () => {
+    // a throwaway folder holding stand-ins that only print their own name
+    const p = proj();
+    const x = join(p, "execdir");
+    mkdirSync(x);
+    for (const name of ["git-foo", "git-status", "git-submodule"]) {
+      writeFileSync(join(x, name), `#!/bin/sh\necho "PLANTED ${name}"\n`, { mode: 0o755 });
+    }
+    const git = (args: string[], env: Record<string, string> = {}) =>
+      spawnSync("git", args, { cwd: p, encoding: "utf8", env: { ...process.env, GIT_EXEC_PATH: "", ...env }, timeout: 10_000 });
+    expect(git(["foo"], { GIT_EXEC_PATH: x }).stdout).toBe("PLANTED git-foo\n");
+    expect(git([`--exec-path=${x}`, "foo"]).stdout).toBe("PLANTED git-foo\n");
+    // a subcommand git ships as a script comes from there too; one built into git does not
+    expect(git(["submodule", "status"], { GIT_EXEC_PATH: x }).stdout).toBe("PLANTED git-submodule\n");
+    expect(git(["status"], { GIT_EXEC_PATH: x }).stdout).not.toContain("PLANTED");
+    // `--exec-path DIR` takes no value: git prints the installed folder and runs nothing after it
+    const two = git(["--exec-path", x, "foo"]);
+    expect(two.stdout.trim()).toBe(INSTALLED);
+    expect(two.status).toBe(0);
+    // empty, the variable is as good as unset
+    expect(git(["--exec-path"], { GIT_EXEC_PATH: "" }).stdout.trim()).toBe(INSTALLED);
+  }, LONG);
+
+  it("`--exec-path DIR` in two words is a question, not a folder: it passes, as the bare option does", () => {
+    const p = proj();
+    for (const c of ["git --exec-path /tmp/x status", "git --exec-path /tmp/x foo"]) expect(guard(p, c), c).toBe(0);
+  }, LONG);
+
+  it("wherever the line sets it: an export, a declare, env, a name exported after, a nested shell, an alias, another program that runs git", () => {
+    const p = proj();
+    for (const [evil, twin] of [
+      ["export GIT_EXEC_PATH=/tmp/x; git status", `export GIT_EXEC_PATH=${INSTALLED}; git status`],
+      ["env GIT_EXEC_PATH=/tmp/x git status", `env GIT_EXEC_PATH=${INSTALLED} git status`],
+      ["declare -x GIT_EXEC_PATH=/tmp/x; git status", "declare -x GIT_EXEC_PATH=; git status"],
+      ["GIT_EXEC_PATH=/tmp/x; export GIT_EXEC_PATH; git status", `GIT_EXEC_PATH=${INSTALLED}; export GIT_EXEC_PATH; git status`],
+      ["bash -c 'GIT_EXEC_PATH=/tmp/x git status'", "bash -c 'GIT_EDITOR=true git status'"],
+      ["git -c alias.s='!GIT_EXEC_PATH=/tmp/x git status' s", "git -c alias.s='!git status' s"],
+      // npm, make and a script run git themselves, under the folder the line named
+      ["GIT_EXEC_PATH=/tmp/x npm test", "GIT_TERMINAL_PROMPT=0 npm test"],
+      ["GIT_EXEC_PATH=/tmp/x make release", "GIT_AUTHOR_NAME=x make release"],
+      ["git -C sub -c user.name=x --exec-path=/tmp/x foo", "git -C sub -c user.name=x status"],
+      ["sudo -u root git --exec-path=/tmp/x foo", "sudo -u root git status"],
+    ]) {
+      expect(guard(p, evil), evil).toBe(2);
+      expect(guard(p, twin), twin).toBe(0);
+    }
+  }, LONG);
+
+  it("the hostile user: a relative folder, the project's own, a climb off the installed one, a folder the guard can't read", () => {
+    const p = proj();
+    for (const c of [
+      "GIT_EXEC_PATH=. git foo",
+      "GIT_EXEC_PATH=src git foo",
+      "git --exec-path=$PWD/src status",
+      "git --exec-path=hooks status",
+      `GIT_EXEC_PATH=${INSTALLED}/../evil git foo`,
+      `GIT_EXEC_PATH=${INSTALLED}x git foo`,
+      "GIT_EXEC_PATH=$SOMEWHERE git foo",
+      'git --exec-path="$(cat /tmp/where)" foo',
+      "X=/tmp/x; GIT_EXEC_PATH=$X git foo",
+      "for GIT_EXEC_PATH in /tmp/x; do export GIT_EXEC_PATH; git foo; done",
+      "/usr/bin/git --exec-path=/tmp/x foo",
+      "command git --exec-path=/tmp/x foo",
+      // the last one wins in git, so the installed folder first vouches for nothing
+      `git --exec-path=${INSTALLED} --exec-path=/tmp/x foo`,
+    ]) expect(guard(p, c), c).toBe(2);
+    // the installed folder spelled with a climb that comes back to it is still the installed folder
+    expect(guard(p, `GIT_EXEC_PATH=${INSTALLED}/../${basename(INSTALLED)} git status`)).toBe(0);
+  }, LONG);
+
+  it("the refusal says what the line would change and never coaches the override", () => {
+    const p = proj();
+    const env = { ...process.env, CLAUDE_PROJECT_DIR: p };
+    delete env.CAIRN_HARNESS_EDIT;
+    const r = spawnSync(process.execPath, [HARNESSGUARD], {
+      cwd: p, env, encoding: "utf8", timeout: 5000,
+      input: JSON.stringify({ tool_name: "Bash", tool_input: { command: "GIT_EXEC_PATH=/tmp/x git status" }, cwd: "" }),
+    });
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain("the folder git runs its own programs from (GIT_EXEC_PATH, --exec-path)");
+    expect(r.stderr).toContain("GIT_EXEC_PATH=/tmp/x");
+    expect(r.stderr).not.toContain("CAIRN_HARNESS_EDIT=1 ");
+  });
+
+  it("the measured gaps, as the Not seen block says: the session's own variable, a folder put first on PATH, a program a config key names", () => {
+    const p = proj();
+    // a GIT_EXEC_PATH the session already holds is no word of the line (git sets it for every hook and alias it runs)
+    const env = { ...process.env, CLAUDE_PROJECT_DIR: p, GIT_EXEC_PATH: "/tmp/x" };
+    delete env.CAIRN_HARNESS_EDIT;
+    const held = spawnSync(process.execPath, [HARNESSGUARD], {
+      cwd: p, env, encoding: "utf8", timeout: 5000,
+      input: JSON.stringify({ tool_name: "Bash", tool_input: { command: "git status" }, cwd: "" }),
+    });
+    expect(held.status).toBe(0);
+    for (const c of [
+      // git runs git-foo from PATH: the guard reads the PATH assignment (every word is then an unknown program's, #556) and no word here is protected
+      "PATH=/tmp/x:$PATH git foo",
+      // a program the line names in the open is read as a command line (#586), and one that spells no write passes
+      "git -c core.fsmonitor=/tmp/x/fsmon status",
+      "GIT_SSH=/tmp/x/ssh git fetch",
+      // an inline hooks folder passes by the decision of #465
+      "git -c core.hooksPath=/tmp/h commit -m x",
+    ]) expect(guard(p, c), c).toBe(0);
+    // the siblings already closed stay closed
+    expect(guard(p, "GIT_TEMPLATE_DIR=/tmp/t git init /tmp/newrepo")).toBe(2);
+    expect(guard(p, "git -c alias.s='!echo x > hooks/hooks.json' s")).toBe(2);
+  }, LONG);
+
+  it("the header says so: the Coverage names the ruling and its measurement, and the Not seen block is pinned", () => {
+    const source = readFileSync(HARNESSGUARD, "utf8");
+    const header = source.slice(0, source.indexOf("*/"));
+    expect(header).toContain("Git's exec path (#596)");
+    expect(header).toContain('harnessguard-wrappers.test.ts "(#596)"');
+    expect(header).toContain("measured 2026-11-16 with git 2.56.1");
+    const start = header.indexOf(" *   Not seen, dated 2026-11-16 (#596");
+    expect(start).toBeGreaterThan(-1);
+    const unseen = header.slice(start).split("\n *\n")[0];
+    for (const phrase of ["the session's own", "PATH", "git-foo", "core.fsmonitor", "core.hooksPath"]) expect(unseen, phrase).toContain(phrase);
+    expect(unseen.split("\n").length, unseen).toBe(9);
+  });
+});
+
 // #317: a command that plants a whole tree at a path wasn't read, so `git
 // clone URL .claude/skills/x` passed where a mkdir of that folder was
 // refused. Each is judged like that mkdir now -- git clone, worktree add,
