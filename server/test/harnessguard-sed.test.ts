@@ -468,8 +468,24 @@ describe("the text of a\\, i\\ and c\\ ends where its -e piece ends (#631)", () 
     const header = source.slice(0, source.indexOf(" */")).replace(/\n \*\s+/g, " ");
     expect(header).toContain("(#631)");
     expect(header).toContain('harnessguard-sed.test.ts "(#631)"');
-    expect(header).toMatch(/GNU sed[^.]*manual[^.]*2026-11-18/);
+    expect(header).toMatch(/in GNU sed the backslash carries the text on[^.]*a claim from its manual of 2026-11-18/);
+    expect(header).toMatch(/In BSD sed it ends with its piece.{0,160}\(measured 2026-11-18 with \/usr\/bin\/sed/);
+    expect(header).toContain("Over-refused, by decision, dated 2026-11-18: text handed as a piece of its own");
+    expect(header).toContain('Not seen, dated 2026-11-18 (#631, by the decision of #556; pinned by harnessguard-sed.test.ts "(#631)", the BOUNDARY rows marked unseen)');
+    expect(header).toContain("GNU sed at an -e boundary was read from its manual and not run");
   });
+
+  it("over-refused by decision: text in a piece of its own that reads as no command, on a protected file", async () => {
+    const f = fixture();
+    // BSD sed stops on these (the piece after `1i\\` is a command to it), GNU sed prints: neither writes
+    const refused = ["sed -e '1i\\' -e 'header text' hooks/hooks.json", "sed -e 'a\\' -e 'new line' .claude/settings.json"];
+    expect(await wrong(f, refused, 2)).toEqual([]);
+    expect(wrote(f, refused)).toEqual([]);
+    // the same lines on an ordinary file pass, and so does text with no w and no e in it on a protected one
+    const passing = ["sed -e '1i\\' -e 'header text' f", "sed -e 'a\\' -e 'new line' notes.txt", "sed -e '1i\\' -e '----' hooks/hooks.json"];
+    expect(await wrong(f, passing, 0)).toEqual([]);
+    expect(wrote(f, passing)).toEqual([]);
+  }, 60_000);
 });
 
 describe("sed's own write command is read by sed's grammar (#619)", () => {
