@@ -395,8 +395,10 @@
  *   harnessguard-configkeys.test.ts "Not seen (#618)"): a command-carrying
  *   or file-naming key in text written into a git config file -- only the
  *   pointer words are read there (#465, #617), since judging every
- *   `editor =` line would refuse daily configuration; and a key git's own
- *   list does not print and no documentation read so far names.
+ *   `editor =` line would refuse daily configuration; and a key in one of
+ *   git's own sections that its list does not print and no documentation
+ *   read so far names. A key in any other section is another tool's, and
+ *   its value is read as a command line (#635).
  *
  *   A remote address that runs a command (#632, #633): git's ext transport
  *   runs the program an address names, `ext::<command> <arguments>`, and
@@ -436,6 +438,49 @@
  *   spelling its address, where the refused switch is what stands; the
  *   program an ext address names when it spells no write (#586);
  *   remote.<name>.vcs, which names a helper by a key (#626).
+ *
+ *   A git tool that is not git's own (#634): any program on PATH named
+ *   git-<tool> is a git subcommand, and what it writes no word of the line
+ *   says -- `git lfs install --force` replaces the ship gate's pre-push hook
+ *   with its own. The class is open, so the rule is not a row per tool: a
+ *   subcommand the installed git does not ship (asked of it, `git
+ *   --list-cmds=main`, for a name this guard's own lists don't hold) is
+ *   refused where the project has a git hooks folder or a ship gate to
+ *   protect, as the owner's to run, unless it is a reviewed
+ *   subcommand-and-verb pair (REVIEWED_TOOLS: git-lfs's track, untrack,
+ *   ls-files, status, env, pull, fetch, checkout, prune, logs, version and
+ *   pointer, a claim from its manual dated 2026-11-18, measured by the test
+ *   wherever git-lfs is installed). An alias does not stand in for such a
+ *   program: git runs the one on PATH first, so the name typed is judged.
+ *   With no git to ask, no name is git's own. A name no program answers
+ *   to passes -- git refuses the word itself and runs nothing -- unless the
+ *   call spells git-<tool>, when an earlier step may be what installs it,
+ *   or sets a PATH the guard can't read. In a project that is no
+ *   repository the lines pass: there is no hooks folder for the tool to
+ *   write. Of git's own subcommands, `maintenance start` is refused: it
+ *   installs a job the system's scheduler runs under the owner's name (its
+ *   manual, never run here); init again, worktree add, a submodule,
+ *   maintenance register and gc were measured to leave the hooks folder as
+ *   it was, and pass. Asserted: harnessguard-gittools.test.ts "(#634)".
+ *   A key of such a tool (#635): `git help --config` prints no lfs key, so
+ *   the walk of git's list never asked about `lfs.extension.<name>.clean`.
+ *   A key in a section that is not one of git's own (git-effects.mjs
+ *   OWN_SECTIONS, held to the installed git's list) has its value read as a
+ *   command line wherever it is set -- -c, --config-env, GIT_CONFIG_COUNT,
+ *   `git config` -- by this guard and the run guard, exactly as a
+ *   COMMAND_KEYS key's is: a write or a reset it spells is refused, and
+ *   `true`, a URL or a number passes. The rule is the section's, whatever
+ *   the key is called. Asserted: harnessguard-configkeys.test.ts "(#635)".
+ *
+ *   Not seen, dated 2026-11-18 (#634, #635, by the decision of #289; pinned
+ *   by harnessguard-gittools.test.ts "the header says"): a tool run by its
+ *   own name (`git-lfs install --force`), which is a program like any
+ *   other; a program that is not git's at all and writes git's hooks
+ *   (`scalar register`, husky, pre-commit); a tool run in a project that is
+ *   no repository; a tool installed by a step the call does not spell
+ *   (`make tools && git x`); a reviewed verb that does more in a release nobody has
+ *   read; a tool's key that names a program without spelling its write
+ *   (`lfs.customtransfer.<name>.path /tmp/x`, #586, #627).
  *
  *   Not seen, dated 2026-11-14 (#586, by the decision of #289; pinned by
  *   harnessguard-wrappers.test.ts "(#586)"): a program a carrier names
@@ -897,7 +942,7 @@ import {
 } from "./shell-words.mjs";
 // #593 -- what a shell reads as its script, by every way the line feeds it
 import { fedStdin, movesStdin, scriptLines } from "./shell-words.mjs";
-import { SHELL_ALIAS, aliasWords, carriedCommands, envConfig, extArgv, EXT_SERVICES, helperRuns, addressHelper, longNames, parseInvocation, remoteAddresses, resolveAlias, runsCommand, urlBase } from "./git-effects.mjs";
+import { SHELL_ALIAS, aliasWords, carriedCommands, envConfig, extArgv, EXT_SERVICES, helperRuns, addressHelper, longNames, parseInvocation, readAsCommand, remoteAddresses, resolveAlias, urlBase } from "./git-effects.mjs";
 // #618 -- the config keys whose value names a file git writes
 import { writtenConfigs, writtenKey } from "./git-effects.mjs";
 import { projectRoots } from "./lib.mjs";
@@ -1061,6 +1106,26 @@ const EXT_ALLOW_VAR = "GIT_ALLOW_PROTOCOL";
 // a subcommand, git-remote-<helper> for an address. What it writes is its own
 // business, and git's hooks and config are where such a tool works.
 const TOOL_WHAT = "git's hooks and config, at the hands of a git tool that is not git's own (a git-<name> program found on PATH)";
+// #634 -- the subcommand-and-verb pairs of a tool that is not git's own that
+// were read and judged to leave git's hooks and config alone, so they pass
+// where any other word of that tool is refused. git-lfs: its manual pages,
+// read 2026-11-18, a dated claim -- no git-lfs was installed where this was
+// written, and harnessguard-gittools.test.ts runs every verb here against a
+// gate-layout repository wherever one is. Measured by the round-5 audit with
+// git-lfs 3.8.1, and off this list: `install --force` and `update --force`
+// replace the pre-push hook; `uninstall` removes hooks; `install` and
+// `update` without --force stop at a hook they did not write.
+const REVIEWED_TOOLS = new Map([
+  ["lfs", new Set(["track", "untrack", "ls-files", "status", "env", "pull", "fetch", "checkout", "prune", "logs", "version", "pointer"])],
+]);
+// The words that only ask a tool what it is.
+const TOOL_ASKS = new Set(["--version", "--help", "-h"]);
+// #634 -- git's own subcommand that installs a scheduled job: `maintenance
+// start` registers an hourly `git maintenance run` with the system's
+// scheduler (launchctl, systemd, cron, schtasks), under the owner's name and
+// outside every guard. A claim from git-maintenance's manual, read
+// 2026-11-18: never run here, since the job would be real.
+const SCHEDULE_WHAT = "a scheduled job that runs git under your name, outside every guard (git maintenance start)";
 // The variables that name the repository git reads a saved core.worktree from (#585).
 const GIT_REPO_VARS = ["GIT_DIR", "GIT_COMMON_DIR"];
 
@@ -1560,6 +1625,10 @@ let GIT_CONFIGS = [];
 let GIT_CONFIG_WHAT = HOOKS_PATH_WHAT;
 // Where the installed git says its own programs are (#596), asked once a run; "" when there is no git to ask.
 let GIT_EXEC = null;
+// The subcommands the installed git ships (#634), asked once a run and only for a name the guard's own lists don't hold.
+let GIT_MAIN = null;
+// What this call spells, folded (#634): a line that names git-<tool> may be the one that puts the program there.
+let CALL_TEXT = "";
 
 // Paths
 
@@ -3694,7 +3763,8 @@ function gitConfigTargets(rest, seg, ctx, add, out) {
     else gitTargets(aliasWords(keyed[1]), seg, ctx, add, out);
   }
   // #586 -- a key whose value git runs as a command, saved: judged as that command, the way a saved alias is
-  if (runsCommand(key) && keyed[1] !== undefined && !section) {
+  // #635 -- and a key in a section that is not git's own: another tool's, read the same way
+  if (readAsCommand(key) && keyed[1] !== undefined && !section) {
     gather(out, shellAliasTargets(keyed[1].replace(/^!/, ""), ctx.dir, ctx));
   }
   // #618 -- a key whose value names a file git writes, saved: judged as that write
@@ -3825,6 +3895,67 @@ function remoteHits(inv, rest, ctx) {
     if (v === UNREADABLE || /[$`]/.test(v) || v.split(":").includes("ext")) out.push({ raw: `${EXT_ALLOW_VAR}=${v === UNREADABLE ? "..." : v}`, what: EXT_ALLOW_WHAT });
   }
   return out;
+}
+
+/**
+ * True for a subcommand the installed git ships (#634): one this guard knows
+ * by name (each held to the installed git by harnessguard-gittools.test.ts),
+ * else one `git --list-cmds=main` prints -- git's builtins and the programs
+ * in its own folder, never one from PATH. No git to ask, and no name is
+ * git's own: the line is judged as a tool's.
+ */
+function ownCommand(name) {
+  if (GIT_BUILTINS.has(name) || GIT_READS.has(name) || GIT_OWN.has(name)) return true;
+  GIT_MAIN ??= new Set(askGit(["--list-cmds=main"]).split("\n").filter(Boolean));
+  return GIT_MAIN.has(name);
+}
+
+/**
+ * True when a program of this name may be there for git to run (#634): it
+ * stands in a folder of the PATH the command runs under -- the line's own,
+ * `$PATH` in it read as the session's, a relative folder from where the
+ * command stands -- or the call itself spells the program's name, so an
+ * earlier step of the same line may be what installs it. A PATH the guard
+ * can't read may hold any program.
+ */
+function onPath(program, ctx) {
+  if (CALL_TEXT.includes(fold(program))) return true;
+  const held = heldEnv("PATH", ctx).map((v) => (v === UNREADABLE ? v : v.replace(/\$\{PATH\}|\$PATH\b/g, process.env.PATH ?? "")));
+  if (held.some((v) => v === UNREADABLE || /[$`]/.test(v))) return true;
+  return (held.at(-1) ?? "").split(":").some((folder) => {
+    try {
+      return folder !== "" && statSync(resolve(ctx.dir, folder, program)).isFile();
+    } catch {
+      return false;
+    }
+  });
+}
+
+/**
+ * The git tool one command runs that is not git's own (#634), as { name,
+ * args }, or null. A subcommand the installed git does not ship is a program
+ * named git-<name> from PATH; and so is the name first typed when an alias
+ * stood in for it, where such a program exists: git runs the program ahead
+ * of the alias (measured, git 2.56.1). Null for one of git's own, for a
+ * reviewed subcommand-and-verb pair (REVIEWED_TOOLS, the verb the first
+ * word), for a tool only asked what it is, and for a name no program
+ * answers to (onPath): git refuses that word itself and runs nothing
+ * (measured, same git).
+ */
+function gitTool(words, inv, ctx) {
+  let name = inv.sub;
+  let args = inv.args;
+  if (inv.alias !== undefined) {
+    if (ownCommand(inv.alias) || !onPath(`git-${inv.alias}`, ctx)) return null;
+    const typed = parseInvocation(["git", ...words], { aliases: false });
+    name = typed.sub;
+    args = typed.args;
+  }
+  if (!name) return null;
+  const reviewed = REVIEWED_TOOLS.get(name);
+  if (reviewed && (reviewed.has(args[0]) || args.every((a) => TOOL_ASKS.has(a)))) return null;
+  if (inv.alias === undefined && (ownCommand(name) || !onPath(`git-${name}`, ctx))) return null;
+  return { name, args };
 }
 
 /** The hit for an exec path the guard can't vouch for (#596), named as the line spelled it. */
@@ -4045,6 +4176,14 @@ function gitTargets(args, seg, ctx, add, out) {
   for (const { value, row } of writtenConfigs(inv)) for (const v of keyPaths(row, value)) add(v, "write", dir);
   // #632, #633 -- a remote address that runs a program, and the switch that lets one run
   out.push(...remoteHits(inv, rest, ctx));
+  // #634 -- a subcommand that is not git's own is a program from PATH, and
+  // what it writes no word of the line says: where the project has hooks to
+  // protect, it is the owner's to run. Its words are still judged below.
+  const tool = hooksGuarded() ? gitTool(words, inv, ctx) : null;
+  if (tool) out.push({ raw: `git ${tool.name} (git-${tool.name}, a program found on PATH)`, what: TOOL_WHAT });
+  if (sub === "maintenance" && rest.find((a) => !a.startsWith("-")) === "start") {
+    out.push({ raw: "git maintenance start (a job the system's scheduler runs every hour)", what: SCHEDULE_WHAT });
+  }
   if (sub === SHELL_ALIAS) {
     // git hands a shell alias the words typed after it, and runs it from the top of the tree it writes into
     out.push(...shellAliasTargets([inv.shell, ...rest.map(quoteWord)].join(" "), dir, ctx, [], tree().tops.filter((t) => !isLost(t))));
@@ -5632,6 +5771,7 @@ try {
   // so a folder called hookspath makes no edit of .git/config a pointer: a
   // user.name line into .git/config stays ordinary work.
   const spelled = fold(JSON.stringify(withoutPaths(toolInput)));
+  CALL_TEXT = spelled;
   if (POINTER_WORDS.test(spelled)) {
     GIT_CONFIGS = gitConfigFiles();
     GIT_CONFIG_WHAT = HOOKS_POINTER_WORDS.test(spelled) ? HOOKS_PATH_WHAT

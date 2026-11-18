@@ -59,7 +59,7 @@ afterEach(() => {
  * A repository with one commit and a home of its own. `gate` lays it out
  * the way setup installs the ship gate: the hook under the git folder, and
  * the hooks pointer on its folder. `repo: false` is a project that is no
- * repository at all. `standin` puts a harmless git-lfs and git-zz on PATH.
+ * repository at all. `standin` puts a harmless git-lfs, git-zz and kin on PATH.
  */
 function fixture({ gate = true, repo = true, standin = true } = {}): { proj: string; home: string; env: Record<string, string | undefined> } {
   const proj = mkdtempSync(join(tmpdir(), "cairn-gittools-proj-"));
@@ -78,7 +78,7 @@ function fixture({ gate = true, repo = true, standin = true } = {}): { proj: str
   if (standin) {
     const bin = join(home, "bin");
     mkdirSync(bin);
-    for (const name of ["git-lfs", "git-zz"]) {
+    for (const name of ["git-lfs", "git-zz", "git-flow", "git-town", "git-absorb", "git-machete", "git-filter-repo", "git-secrets", "git-hooks"]) {
       writeFileSync(join(bin, name), `#!/bin/sh\necho "${name} $*" >> '${join(home, "ran.txt")}'\n`);
       chmodSync(join(bin, name), 0o755);
     }
@@ -228,12 +228,38 @@ describe("a git subcommand that is not git's own is refused where the project ha
     expect(await wrong(f, HARNESSGUARD, TOOL_LINES.map((c) => [c, 2]))).toEqual([]);
   }, 300_000);
 
-  it("refused whether or not the tool is installed: the verdict is on the name", async () => {
+  it("a name no program answers to is git's to refuse, and passes; a line that may put the program there, or hides its PATH, is refused", async () => {
     const f = fixture({ standin: false });
-    const lines = TOOL_LINES.filter((c) => !c.includes("alias."));
-    expect(lines.length).toBe(24);
-    expect(await wrong(f, HARNESSGUARD, lines.map((c) => [c, 2]))).toEqual([]);
+    // on a machine that has one of these tools installed its line is refused, as it should be: only names nothing answers to
+    const absent = ["git zz", "git zz install", "git nosuchtool --force", "git frobnicate --source=notes.txt", "PATH=/tmp/nowhere:$PATH git zz"];
+    const rows: Array<[string, number]> = [
+      ...absent.map((c) => [c, 0] as [string, number]),
+      ["brew install git-zz && git zz install", 2],
+      ["cp tool.sh ~/bin/git-zz; git zz", 2],
+      ["pip install git-zz\ngit zz", 2],
+      ["PATH=$(pwd)/bin:$PATH git zz", 2],
+      ["PATH=\"$TOOLS:$PATH\" git zz", 2],
+    ];
+    expect(rows.length).toBe(10);
+    expect(await wrong(f, HARNESSGUARD, rows)).toEqual([]);
+    // measured: with no such program git runs nothing
+    const r = spawnSync("git", ["zz", "install"], { cwd: f.proj, env: f.env, encoding: "utf8" });
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain("is not a git command");
   }, 300_000);
+
+  it("a tool in a folder the line puts on PATH is found there", async () => {
+    const f = fixture({ standin: false });
+    mkdirSync(join(f.proj, "tools"));
+    writeFileSync(join(f.proj, "tools", "git-qq"), "#!/bin/sh\n");
+    chmodSync(join(f.proj, "tools", "git-qq"), 0o755);
+    expect(await wrong(f, HARNESSGUARD, [
+      ["PATH=tools:$PATH git qq", 2],
+      [`PATH=${join(f.proj, "tools")}:$PATH git qq`, 2],
+      ["export PATH=tools:$PATH; git qq", 2],
+      ["git qq", 0],
+    ])).toEqual([]);
+  }, 120_000);
 
   it("in a project that is no repository: there is no hooks folder a git tool could write, and the lines pass", async () => {
     const f = fixture({ repo: false });
@@ -352,7 +378,8 @@ describe("the header says what the guard reads of a git tool, and what it does n
     const start = header.indexOf(" *   Not seen, dated 2026-11-18 (#634");
     expect(start).toBeGreaterThan(0);
     const block = header.slice(start, header.indexOf("\n *\n", start)).replace(/\n \*\s+/g, " ");
-    for (const shape of ["run by its own name", "a project that is no repository", "a program that is not git's at all"]) expect(block, shape).toContain(shape);
+    for (const shape of ["run by its own name", "a project that is no repository", "a program that is not git's at all",
+      "installed by a step the call does not spell"]) expect(block, shape).toContain(shape);
     const f = fixture();
     expect(await wrong(f, HARNESSGUARD, [["git-lfs install --force", 0], ["scalar register", 0]])).toEqual([]);
   }, 120_000);

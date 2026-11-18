@@ -1036,6 +1036,41 @@ export const COMMAND_KEYS = Object.freeze([
   /^trailer\..+\.(?:command|cmd)$/,
 ]);
 
+/**
+ * The sections of git's own config (#635), in lower case: every section
+ * `git help --config` documents (git 2.56.1, read 2026-11-18). A key in any
+ * other section belongs to another tool -- git-lfs, git-flow, whatever
+ * git-<tool> on PATH reads -- and that set is open: nobody can list the keys
+ * such a tool runs. So the rule is the section's and not a key's: the value
+ * of a key outside these sections is read as a command line wherever it is
+ * set, as a COMMAND_KEYS key's is, and an ordinary value (`true`, a URL, a
+ * number) read that way writes nothing and passes. A section git reads but
+ * does not document (svn, a tool git ships as a script) is read the same,
+ * which costs a reading and never a miss. Held to the installed git by
+ * harnessguard-configkeys.test.ts "(#635)": a section a newer git documents
+ * fails the test until it is added here.
+ */
+export const OWN_SECTIONS = Object.freeze(["add", "advice", "alias", "am", "apply", "attr", "author", "bitmappseudomerge",
+  "blame", "branch", "browser", "bundle", "checkout", "clean", "clone", "color", "column", "commit", "commitgraph",
+  "committer", "completion", "core", "credential", "credentialcache", "credentialstore", "diff", "difftool",
+  "extensions", "fastimport", "feature", "fetch", "filter", "format", "fsck", "fsmonitor", "gc", "gitcvs", "gitweb",
+  "gpg", "grep", "gui", "guitool", "help", "hook", "http", "i18n", "imap", "include", "includeif", "index", "init",
+  "instaweb", "interactive", "log", "lsrefs", "mailinfo", "mailmap", "maintenance", "man", "merge", "mergetool",
+  "notes", "pack", "pager", "pretty", "promisor", "protocol", "pull", "push", "rebase", "receive", "reftable",
+  "remote", "remotes", "repack", "replay", "rerere", "revert", "safe", "sendemail", "sequence", "showbranch",
+  "sideband", "sparse", "splitindex", "ssh", "stash", "status", "submodule", "tag", "tar", "trace2", "trailer",
+  "transfer", "uploadarchive", "uploadpack", "uploadpackfilter", "url", "user", "versionsort", "web", "worktree"]);
+
+/** True for a config key in a section that is not git's own (#635), in any letter case; a word with no section is no key. */
+export function foreignKey(key) {
+  const k = String(key);
+  const dot = k.indexOf(".");
+  return dot > 0 && !OWN_SECTIONS.includes(k.slice(0, dot).toLowerCase());
+}
+
+/** True for a config key whose value is read as a command line: one git runs (#586), or any key of another tool's section (#635). */
+export const readAsCommand = (key) => runsCommand(key) || foreignKey(key);
+
 /** True for a config key whose value git runs as a command (#586), in any letter case. */
 export function runsCommand(key) {
   const k = String(key).toLowerCase();
@@ -1121,7 +1156,8 @@ function carriedValues(args, { longs = [], letter = "", valued = "", joined = fa
  * COMMAND_KEYS: an option's value on the subcommand git runs, the words
  * after `bisect run` or `submodule foreach`, the value of a program-naming
  * key in `configs` (so -c, --config-env and GIT_CONFIG_COUNT alike, a `!` in
- * front taken off), and the command an `ext::` remote names. A value is
+ * front taken off) and of any key in a section that is not git's own (#635),
+ * and the command an `ext::` remote names. A value is
  * handed back whatever it holds: the reader judges it, and `true` or `npm
  * test` is judged harmless.
  */
@@ -1141,7 +1177,7 @@ export function carriedCommands(inv) {
   }
   for (const c of inv.configs) {
     const eq = c.indexOf("=");
-    if (eq > 0 && runsCommand(c.slice(0, eq))) out.push({ line: c.slice(eq + 1).replace(/^!/, "") });
+    if (eq > 0 && readAsCommand(c.slice(0, eq))) out.push({ line: c.slice(eq + 1).replace(/^!/, "") });
   }
   // #632, #633 -- the command an ext:: address names, wherever the invocation
   // spells one: as the transport splits it, and as typed, the reading before #632

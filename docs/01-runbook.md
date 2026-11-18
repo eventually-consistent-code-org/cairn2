@@ -2408,7 +2408,16 @@ passes; `find -delete` or `-exec` over them; paths piped into
 passes and one that spells a protected write is refused — the list of
 such keys is checked against the installed git's own (`git help
 --config`), so a key shaped like a command that nobody has classified
-fails `harnessguard-configkeys.test.ts` (#618); a config key whose value
+fails `harnessguard-configkeys.test.ts` (#618), and a key in a section
+that is not git's own (another tool's, such as `lfs.*`) has its value
+read the same way (#635); a remote address that runs a command — an
+`ext::` address, split the way git's transport splits it, a
+`url.<base>.insteadOf` rewrite onto one, and the setting that switches
+that transport on (#632, #633, asserted by
+`harnessguard-remotes.test.ts`); a git subcommand that is not git's own
+(`git lfs install`, any `git-<tool>` on PATH), which is yours to run
+where the project has git hooks to protect, save a short reviewed list
+of verbs (#634, asserted by `harnessguard-gittools.test.ts`); a config key whose value
 names a file git writes (a `trace2` target, `gc.repackFilterTo`), judged
 as that write; the file
 sed's own script writes (`w file`, the `w` flag of `s`), read by sed's
