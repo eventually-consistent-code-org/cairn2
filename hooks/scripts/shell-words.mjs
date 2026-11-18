@@ -228,6 +228,9 @@ const PARTED = {
   after: "has a `#` right after a character that is a space under one locale and part of the word under another",
   delim: "ends a heredoc's delimiter with a character that is a space under one locale and part of the word under another",
   nul: "holds a NUL character, which one shell drops and another cuts a word at",
+  // #616 -- a line a shell rejects: what bash runs after it is no reading the reader makes
+  target: "has a redirect with no file after it, which a shell rejects",
+  list: "has an operator or a parenthesis inside a list assignment (`name=( ... )`), which bash rejects before it runs the next line",
 };
 
 /**
@@ -765,6 +768,29 @@ function ansiQuoted(body, stop = "'") {
  * runner's guess is not marked. Asserted by shell-words.test.ts "(#533)": against
  * every installed bash, against zsh for the forms bash and zsh part over, and
  * against bash under kk_KZ.PT154 where that locale is installed.
+ *
+ * A line a shell rejects is marked unread the same way (#616), by two more PARTED
+ * sentences. A redirect with no target ends with its command, at a newline, an
+ * operator, a group's end or the line's: its target is never the first word of the
+ * next command, and the line is marked. Before, `a=( >` held "the next word is my
+ * target" over the newline, so the `git` of `git reset --hard` under it was read as
+ * a file name. Arithmetic, a `[[ ]]`, `$[ ]` and a pattern's parentheses are not
+ * marked for it: a `<` or `>` there is no redirect to the shell (`(( a < (b) ))`).
+ * Nor is zsh's `>!` with nothing after it, which to bash is a `>` and its target, a
+ * file named `!` (`plainBang`; runguard-guards.test.ts "(#591)" "hostile: zsh's").
+ * And an operator or a parenthesis inside a list assignment (`;` `&` `|` `<` `>`
+ * `(` after a word ending in `=` and its `(`, up to the `)` that closes it) marks
+ * the line: bash takes only words there, and at anything else reports a syntax
+ * error, drops the rest of that line as typed and runs the next one, so a heredoc
+ * opened there has no body and a backslash at its end joins nothing. No reading of
+ * the tail is the one bash makes, and the line is refused rather than bash's
+ * recovery modelled. A `$(...)`, `<(...)` or `>(...)` in a list is a word. A
+ * runner's guess is not marked. Asserted against bash 3.2 and 5.3, under `-c` and
+ * `eval`, by shell-words.test.ts "(#616)", the last with seeded lines. A dated
+ * claim, measured 2026-11-18 on bash 3.2.57 and 5.3.20 under `-c`, `eval` and a
+ * script on stdin: a redirect with no target outside a list assignment and outside
+ * a substitution ends the script, and bash runs nothing after it; zsh 5.9 runs
+ * nothing of a script holding `a=( >` or `echo x >`, and takes `a=( x ; y )` whole.
  */
 export function shellSegments(command, read = {}, depth = 0) {
   const budget = read.budget ?? null;
@@ -798,6 +824,7 @@ export function shellSegments(command, read = {}, depth = 0) {
   let fd = null; // the descriptor in front of the `<` being read: null for stdin, else its key (#593)
   let onto0 = false; // the `>` being read has a 0 in front of it: `0>&3` (#593)
   let whole = null; // a process substitution that is the whole of the word being read, as typed (#593)
+  let bangs = false; // the `>` being read took a `!` as zsh takes it; to bash that `!` is its target (#591, #616)
 
   // #593 -- what one redirect read from: onto stdin it feeds the command, onto
   // any other descriptor it is kept for the `<&N` or /dev/fd/N that reads it later
@@ -849,6 +876,7 @@ export function shellSegments(command, read = {}, depth = 0) {
     fd = null;
     onto0 = false;
     whole = null;
+    bangs = false;
   };
   // `text` joins the word being read, its quoting noted
   const addQuoted = (text, kind) => {
@@ -858,6 +886,23 @@ export function shellSegments(command, read = {}, depth = 0) {
   };
   const endSeg = (op = null) => {
     pushWord();
+    // #616 -- a redirect whose target never came ends here with its command: the word
+    // after a newline or an operator is a command's, never the file this one writes.
+    // Before, `a=( >` held "the next word is my target" over the newline, and the `git`
+    // of the next line was read as a file name. A shell rejects the line, so it is
+    // marked unread as well -- but for arithmetic, a `[[ ]]` and a pattern, where a
+    // `<` or `>` is no redirect to the shell and a `(` may follow it (`(( a < (b) ))`),
+    // and for zsh's `>!`, which to bash is a `>` with its target, a file named `!`.
+    if (next !== "word") {
+      if (!bangs && !read.arith && !cond && !brackets && !groups.includes(true)) part(PARTED.target);
+      next = "word";
+      strip = false;
+      quoted = false;
+      fd = null;
+      onto0 = false;
+      whole = null;
+      bangs = false;
+    }
     const at = commandStart(words);
     if (words.length || redirects.length) {
       segs.push({ words: words.slice(at), quotes: quotes.slice(at), reserved: words.slice(0, at), redirects, heredocs,
@@ -905,6 +950,8 @@ export function shellSegments(command, read = {}, depth = 0) {
   const groups = [];
   let cond = false;
   let brackets = 0;
+  // #616 -- the list assignments still open (`a=( ...`), each by how many `(` were open before its own
+  const lists = [];
   // True for a `(` at `i` that some shell reads as no subshell: glued to another `(`
   // or to a word (`((`, `@(`, `x(`, but for an array's `=(`), inside `[[ ]]`, after a
   // command's first word, or where a `case` pattern stands (after `in`, `;;`, `;&`, `;|`).
@@ -1195,6 +1242,13 @@ export function shellSegments(command, read = {}, depth = 0) {
       continue;
     }
 
+    // #616 -- inside a list assignment bash takes words and nothing else. At an operator
+    // or a parenthesis there it reports a syntax error, drops the rest of that line as
+    // typed, and runs the next one: no reading of the tail is the one bash makes (a
+    // heredoc opened there has no body, a wrapped line is not joined), so the line is
+    // refused unread. A `$(...)`, `<(...)` or `>(...)` is a word, and was read above.
+    if (lists.length && ";&|<>(".includes(c)) part(PARTED.list);
+
     if (read.redirects && (c === ">" || (c === "&" && n === ">"))) {
       // a bare number right before `>` is the descriptor, not a word
       // (a number that is the word of the redirect before it is that redirect's: `<&3>&2`, #593)
@@ -1205,6 +1259,7 @@ export function shellSegments(command, read = {}, depth = 0) {
       if (name) named = true;
       if (name || (cur !== null && next === "word" && /^\d+$/.test(cur))) { cur = null; spans = []; } else pushWord();
       onto0 = zero;
+      bangs = false;
       let j = i + (c === "&" ? 2 : 1);
       // #591 -- zsh's `!` is the operator's; to bash it opens the target, a file named
       // `!`, and the word after it is still the command's. Read zsh's way here, and
@@ -1212,6 +1267,7 @@ export function shellSegments(command, read = {}, depth = 0) {
       const bang = () => {
         if (command[j] !== "!" || read.plainBang) return false;
         banged = true;
+        bangs = true;
         return true;
       };
       if (command[j] === ">") j++;
@@ -1265,8 +1321,14 @@ export function shellSegments(command, read = {}, depth = 0) {
     }
 
     // #533 -- which parentheses are open, and whether a shell reads each as a subshell
-    if (c === "(") groups.push(patternParen());
-    else if (c === ")") groups.pop();
+    if (c === "(") {
+      // a `(` glued to a word that ends in `=` opens a list: `a=(`, `a+=(`, `a[0]=(`
+      if (cur !== null && cur.endsWith("=")) lists.push(groups.length);
+      groups.push(patternParen());
+    } else if (c === ")") {
+      groups.pop();
+      if (lists.length && groups.length <= lists.at(-1)) lists.pop();
+    }
 
     if (breaks.includes(c)) {
       // name the operator, and take both characters of `||` `&&` `|&`

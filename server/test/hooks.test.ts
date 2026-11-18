@@ -9532,7 +9532,7 @@ describe("harness guard: a protected write under a line bash rejects and steps p
         const r = lateCloseJudge(p, line, cwd);
         expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(2);
         expect(r.stderr, line).toContain("this line has an operator or a parenthesis inside a list assignment (`name=( ... )`), which bash rejects before "
-          + "it runs the next line, and zsh runs nothing, so what runs inside it can't be judged.");
+          + "it runs the next line, so what runs inside it can't be judged.");
       }
     }
     expect(LINES("").length).toBe(5);

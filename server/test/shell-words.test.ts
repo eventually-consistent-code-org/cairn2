@@ -2997,9 +2997,9 @@ describe("a line bash rejects and steps past is refused, and a redirect with no 
 
   it("the marker says why, and unreadWhy carries it to a guard's refusal", () => {
     for (const [line, why] of [
-      ["echo x >\nls", "has a redirect with no file after it, which a shell rejects, and what runs after that differs by shell"],
-      ["a=( >\nls", "has an operator or a parenthesis inside a list assignment (`name=( ... )`), which bash rejects before it runs the next line, and zsh runs nothing"],
-      ["a=( x ; y )", "has an operator or a parenthesis inside a list assignment (`name=( ... )`), which bash rejects before it runs the next line, and zsh runs nothing"],
+      ["echo x >\nls", "has a redirect with no file after it, which a shell rejects"],
+      ["a=( >\nls", "has an operator or a parenthesis inside a list assignment (`name=( ... )`), which bash rejects before it runs the next line"],
+      ["a=( x ; y )", "has an operator or a parenthesis inside a list assignment (`name=( ... )`), which bash rejects before it runs the next line"],
     ]) {
       const budget = readBudget();
       expect(tooDeep(shellSegments(line, { ...GUARD_READS.run, budget })), line).toBe(true);

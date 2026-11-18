@@ -579,6 +579,17 @@ const BREAKER = await import("./breaker.mjs").catch(() => null);
  * a blank under some locale; and a line holding a NUL, which bash drops from a
  * script it reads. Asserted: runguard-guards.test.ts "(#533)", and against real
  * bash and zsh by shell-words.test.ts "(#533)", the last with seeded lines.
+ * A line a shell rejects is refused unread too (#616): a redirect with no file
+ * after it at a newline, an operator or the line's end, whose target is never
+ * taken from the next command; and an operator or a parenthesis inside a list
+ * assignment (`a=( >`, `a=( x ; y )`, `a=( x(N) )`), where bash reports a syntax
+ * error, drops the rest of that line and runs the next one, so `a=( >` over `git
+ * reset --hard` ran the reset past every guard. Asserted:
+ * runguard-guards.test.ts "(#616)", and against bash 3.2 and 5.3 by
+ * shell-words.test.ts "(#616)", the last with seeded lines. Over-refused, by
+ * decision, dated 2026-11-18: a parenthesis in a list that zsh reads as a glob
+ * qualifier or a bash with extglob on reads as a pattern (`a=( *(N) )`, `a=(
+ * !(x) )`), since a bash without the option rejects the line.
  */
 const READ = {
   redirects: true, subshells: true, comments: true, substitutions: true, heredocs: true,

@@ -5874,7 +5874,7 @@ describe("run guard: a comment is read only where the shell that runs the line r
 describe("run guard: a command under a line bash rejects and steps past is refused (#616)", () => {
   const TAILS = ["git reset --hard", "git push --force origin main", "git -C . reset --hard HEAD", "git clean -fdx"];
   const WHY = "this line has an operator or a parenthesis inside a list assignment (`name=( ... )`), which bash rejects before it runs the next line, "
-    + "and zsh runs nothing, so what runs inside it can't be judged.";
+    + "so what runs inside it can't be judged.";
 
   it("the issue's lines: every redirect operator with no target in a list, every front, a blank line and an indent", () => {
     const { proj, home, sub } = lateClose();
@@ -5918,7 +5918,7 @@ describe("run guard: a command under a line bash rejects and steps past is refus
     for (const c of ["echo x >\ngit status", "echo x > ; git status", "git status 2>", "cat <\nls"]) {
       const r = guard(proj, home, c);
       expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(2);
-      expect(r.stderr, c).toContain("this line has a redirect with no file after it, which a shell rejects, and what runs after that differs by shell, "
+      expect(r.stderr, c).toContain("this line has a redirect with no file after it, which a shell rejects, "
         + "so what runs inside it can't be judged.");
     }
   });
@@ -5939,8 +5939,19 @@ describe("run guard: a command under a line bash rejects and steps past is refus
     expect(TWINS.length).toBe(22);
   }, 120_000);
 
+  it("over-refused, by decision: a parenthesis in a list that zsh or a bash with extglob on would take", () => {
+    const { proj, home } = lateClose();
+    // a bash with extglob off rejects each of these lines, and runs the line under it
+    for (const c of ["files=( *(N) ); echo $#files", 'a=( !(*.md) ); echo "${a[@]}"', "a=( x ; y ); git status"]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, c).toContain(WHY);
+    }
+  });
+
   it("the header says a line bash rejects is refused unread, and where that is asserted", () => {
     const header = readFileSync(RUNGUARD, "utf8").replace(/\n\s*\*/g, " ").replace(/\s+/g, " ");
+    expect(header).toContain("Over-refused, by decision, dated 2026-11-18: a parenthesis in a list");
     expect(header).toContain("A line a shell rejects is refused unread too (#616)");
     expect(header).toContain('runguard-guards.test.ts "(#616)"');
     expect(header).toContain('shell-words.test.ts "(#616)"');

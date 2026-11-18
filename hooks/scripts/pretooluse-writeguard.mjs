@@ -75,12 +75,16 @@
  *   closes, #584), a line its shells read differently (#533: a `#` at a word
  *   start inside the parentheses of `(( ))`, `[[ ]]`, a pattern or a case arm,
  *   or inside `$[ ]`; a `#` or the end of a heredoc's delimiter right after a
- *   character past ASCII that a locale makes a blank; a NUL), and tee fed by
+ *   character past ASCII that a locale makes a blank; a NUL; and a line a
+ *   shell rejects, #616: a redirect with no file after it, and an operator or
+ *   a parenthesis inside a list assignment, `a=( <`, after which bash still
+ *   runs the next line), and tee fed by
  *   xargs. A word is read both ways, broken at every whitespace character and
  *   whole as bash holds it, and a `#` after a carriage return is text, as bash
  *   reads it (#533). Asserted: writeguard.test.ts, "a
  *   redirect inside a nested shell", "(#584)" for the open line and "(#533)"
- *   for the last two sentences. A script
+ *   for the last two sentences, and writeguard.test.ts "(#616)" for the
+ *   rejected line. A script
  *   a shell reads through a descriptor the line opened (`exec 3<<< '...'; sh
  *   <&3`, `0>&3`) or from the redirect of a group or a function call around
  *   it (`{ sh; } <<< '...'`) is read like a here-string of its own (#593,

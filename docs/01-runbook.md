@@ -2090,7 +2090,14 @@ or a pattern's parentheses, a `#` right after a character that is a
 blank under some locale, and a NUL. An ordinary line ending in a
 carriage return (`git status`, `ls`) still passes (asserted by
 `shell-words.test.ts`, `runguard-guards.test.ts`, `writeguard.test.ts`
-and `hooks.test.ts`, "(#533)", the first against real bash and zsh). A guard
+and `hooks.test.ts`, "(#533)", the first against real bash and zsh). So
+is a line a shell rejects (#616): a redirect with no file after it, and
+an operator or a parenthesis inside a list assignment, such as `a=( >`,
+where bash reports a syntax error and then runs the line under it. An
+everyday list (`a=(x y)`, `files=( $(ls) )`) passes; a list holding a
+zsh glob qualifier or an extglob pattern (`a=( *(N) )`) is refused with
+it, by decision (asserted by the same four suites, "(#616)", the first
+against bash 3.2 and 5.3). A guard
 that breaks lets the command through rather than blocking work.
 
 It judges git by **effect**, not by a list of spellings. Every git
