@@ -3108,3 +3108,137 @@ describe("seeded lines: a destructive command bash ran under a line it rejected 
     expect(rejected).toBeGreaterThan(5);
   }, 240_000);
 });
+
+/**
+ * #539 -- the reader's half of "a command word the line itself makes": spellWords
+ * says how a word it can't spell came to be (`made`, from a value the line gave;
+ * `args`, a positional), keeps the values a name was spelled with beside a later
+ * substitution (`kept`), reads zsh's split and glob marks as operators on a name,
+ * and reads a shell alias into the segment it stands in (aliasReadings). The run
+ * guard's verdicts are in runguard-guards.test.ts "(#539)", against real bash.
+ */
+describe("a word the line itself makes: how it came to be, and the aliases it stands for (#539)", () => {
+  const RUN = GUARD_READS.run;
+  type Reading = { words: string[]; wild: Set<string>; open: Set<string>; made: Set<string>; args: Set<string> };
+  /** The last command's readings, spelled through everything the line assigned before it. */
+  const lastRead = (line: string, opts: Record<string, unknown> = {}): Reading[] => {
+    const segs = shellSegments(line, RUN) as Seg[];
+    // a substitution's body is read after the line's own commands: the last of those is the one wanted
+    const top = (shellSegments(line, { ...RUN, substitutions: false }) as Seg[]).length;
+    let vars = seedVars(segs, new Map(), { read: RUN });
+    for (const seg of segs.slice(0, top - 1)) vars = lineVars(seg, vars, { read: RUN });
+    return spellWords(segs[top - 1], vars, opts) as Reading[];
+  };
+  const SPELL = (READER as unknown as Record<string, (...a: never[]) => unknown>);
+
+  it("`made` marks a word built from what the line assigned and the reader can't spell", () => {
+    const MADE: Array<[string, string]> = [
+      ["C='git reset --hard'; ${C:-x}", "${C:-x}"], ["C=git; C+=' reset --hard'; $C", "$C"], ["C=x; ${C#x}", "${C#x}"], ["C=x; ${C:1}", "${C:1}"],
+      ["C=x; ${C/x/y}", "${C/x/y}"], ["C=D; D=x; ${!C}", "${!C}"], ["a=(x y); \"${a[@]}\"", "${a[@]}"], ["read C; $C", "$C"],
+      ["printf -v C x; $C", "$C"], ["C=x; ${=C}", "${=C}"], ["C=x; $=C", "$=C"], ["C=x; ${(z)C}", "${(z)C}"], ["C=x; $~C", "$~C"], ["C=x; ${^C}", "${^C}"],
+    ];
+    for (const [line, word] of MADE) {
+      const [r] = lastRead(line);
+      expect(r.words, line).toEqual([word]);
+      expect([...r.made], line).toEqual([word]);
+      expect(r.wild.has(word), line).toBe(true);
+    }
+    expect(MADE.length).toBe(14);
+  });
+
+  it("a word from outside the line is not `made`: a name never assigned, a substitution, a name set from one", () => {
+    for (const line of ["$GIT reset --hard", "$(which git) reset --hard", "C=$(which git); $C reset --hard", "${GIT:-git} status", "${=GIT} status",
+      "C=$(x); ${C:-y} status", "CMD=ls; $CMD", "for c in a b; do :; done; $c"]) {
+      const readings = lastRead(line);
+      expect(readings.length, line).toBeGreaterThan(0);
+      for (const r of readings) expect([...r.made], line).toEqual([]);
+    }
+  });
+
+  it("a `${NAME:=word}` assigns NAME for the commands after it, unless the line already did", () => {
+    expect(lastRead(": ${D:=git}; $D reset --hard").map((r) => r.words)).toEqual([["git", "reset", "--hard"]]);
+    expect(lastRead(": ${D=git}; $D status").map((r) => r.words)).toEqual([["git", "status"]]);
+    expect(lastRead("D=ls; : ${D:=git}; $D").map((r) => r.words)).toEqual([["ls"]]);
+    expect(lastRead("C=git; : ${D:=$C}; $D x").map((r) => r.words)).toEqual([["git", "x"]]);
+    // `:-` gives the word and assigns nothing: the name is still the session's
+    expect(lastRead(": ${D:-git}; $D x").map((r) => r.words[0])).toContain("$D");
+  });
+
+  it("`args` marks a positional, and nothing else", () => {
+    for (const [line, word] of [['"$@"', "$@"], ["$*", "$*"], ["$1 reset --hard", "$1"], ["${1} x", "${1}"], ['"${@}"', "${@}"]] as const) {
+      const [r] = lastRead(line);
+      expect([...r.args], line).toEqual([word]);
+      expect([...r.made], line).toEqual([]);
+    }
+    for (const line of ["$C x", "C=a; $C", "echo x"]) expect([...lastRead(line)[0].args], line).toEqual([]);
+  });
+
+  it("under `kept`, a name set from a substitution is read with each value the line spelled for it as well", () => {
+    const line = "C='git reset --hard'; false && C=$(true); $C";
+    // as before for every other caller: the word as typed, wild
+    expect(lastRead(line).map((r) => r.words)).toEqual([["$C"]]);
+    expect(lastRead(line, { kept: true }).map((r) => r.words)).toEqual([["$C"], ["git", "reset", "--hard"]]);
+    // a name only ever set from a substitution has nothing kept
+    expect(lastRead("C=$(which git); $C reset --hard", { kept: true }).map((r) => r.words)).toEqual([["$C", "reset", "--hard"]]);
+    // quoted, a kept value stays one word
+    expect(lastRead('D=a\\ b; D=$(pwd); cat "$D"', { kept: true }).map((r) => r.words)).toEqual([["cat", "$D"], ["cat", "a b"]]);
+  });
+
+  it("setsArgs: a `set` that gives the shell its arguments, and never its options alone", () => {
+    const setsArgs = SPELL.setsArgs as unknown as (w: string[]) => boolean;
+    for (const yes of [["set", "--", "a"], ["set", "--"], ["set", "a", "b"], ["set", "-e", "--", "a"], ["set", "-o", "pipefail", "a"], ["set", "-", "a"]]) {
+      expect(setsArgs(yes), yes.join(" ")).toBe(true);
+    }
+    for (const no of [["set"], ["set", "-e"], ["set", "-euo", "pipefail"], ["set", "+x"], ["set", "-o", "pipefail"], ["echo", "--", "a"]]) {
+      expect(setsArgs(no), no.join(" ")).toBe(false);
+    }
+  });
+
+  it("aliasDefs: the names an `alias` defines, and an option that puts one where no command word shows", () => {
+    const aliasDefs = SPELL.aliasDefs as unknown as (w: string[]) => { defs: string[][]; odd: boolean };
+    expect(aliasDefs(["alias", "g=git", "x=git reset"])).toEqual({ defs: [["g", "git"], ["x", "git reset"]], odd: false });
+    expect(aliasDefs(["alias", "--", "g=git"])).toEqual({ defs: [["g", "git"]], odd: false });
+    expect(aliasDefs(["alias", "-p"])).toEqual({ defs: [], odd: false });
+    expect(aliasDefs(["alias", "ll"])).toEqual({ defs: [], odd: false });
+    expect(aliasDefs(["alias", "-g", "H=--hard"])).toEqual({ defs: [["H", "--hard"]], odd: true });
+    expect(aliasDefs(["alias", "-s", "txt=cat"]).odd).toBe(true);
+  });
+
+  it("aliasReadings: a bare command word that is an alias reads as its value too, with what the value carries", () => {
+    type Out = { segs: Array<Seg & { heredocs: Array<{ body: string }>; redirects: string[] }>; unread: string | null; word: string | null };
+    const aliasReadings = SPELL.aliasReadings as unknown as (seg: Seg, aliases: Map<string, string[]>, read: Record<string, boolean>) => Out;
+    const read = (line: string, aliases: Record<string, string[]>): Out => {
+      const [seg] = shellSegments(line, RUN) as Seg[];
+      return aliasReadings(seg, new Map(Object.entries(aliases)), RUN);
+    };
+    const words = (o: Out) => o.segs.map((s) => s.words.join(" "));
+    expect(words(read("g reset --hard", { g: ["git"] }))).toEqual(["git reset --hard"]);
+    expect(words(read("x --hard", { x: ["git reset"] }))).toEqual(["git reset --hard"]);
+    // after assignments, and after a wrapper (bash looks a word up after `time`)
+    expect(words(read("X=1 g reset --hard", { g: ["git"] }))).toEqual(["X=1 git reset --hard"]);
+    expect(words(read("time g reset --hard", { g: ["git"] }))).toEqual(["time git reset --hard"]);
+    // every value a name was given, a value whose first word is an alias, never the same name twice
+    expect(words(read("g x", { g: ["echo", "git"] }))).toEqual(["echo x", "git x"]);
+    expect(words(read("a reset", { a: ["b"], b: ["git"] }))).toEqual(["b reset", "git reset"]);
+    expect(words(read("git status", { git: ["git --no-pager"] }))).toEqual(["git --no-pager status"]);
+    // a value that ends in a blank has the next word looked up too
+    expect(words(read("e g reset", { e: ["env "], g: ["git"] }))).toContain("env git reset");
+    expect(words(read("e g reset", { e: ["env"], g: ["git"] }))).toEqual(["env g reset", "env git reset"]);
+    // the value's redirect and the segment's heredoc both stay on the reading
+    const fed = read("b <<EOF\ngit reset --hard\nEOF", { b: ["bash 2>/dev/null"] });
+    expect(fed.segs[0].words).toEqual(["bash"]);
+    expect(fed.segs[0].redirects).toEqual(["/dev/null"]);
+    expect(fed.segs[0].heredocs[0].body).toBe("git reset --hard\n");
+    // no alias: a quoted or escaped name, a name in argument position, a name a variable holds
+    for (const line of ["'g' reset", "\\g reset", "echo g reset", "$G reset", "gg reset"]) expect(read(line, { g: ["git"] }).segs, line).toEqual([]);
+    // `word` is the bare command word an alias defined later could stand at
+    expect(read("g reset", {}).word).toBe("g");
+    expect(read("'g' reset", {}).word).toBeNull();
+    // unread: a value that is more than one plain command, or leaves a quote open; and a chain with no end
+    for (const value of ["true; git reset", "git reset --hard;", "a | b", "echo '", "if true", "echo $(x)"]) {
+      expect(read("q x", { q: [value] }).unread, value).toBe("q");
+    }
+    const many = Object.fromEntries(Array.from({ length: 12 }, (_, k) => [`a${k}`, [`a${k + 1}`]]));
+    expect(read("a0 x", many).unread).not.toBeNull();
+  });
+});
