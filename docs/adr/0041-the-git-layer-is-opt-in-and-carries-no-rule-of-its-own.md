@@ -57,3 +57,24 @@ now live under the git common directory, which git never writes from a
 commit and every linked worktree shares, and the hook names its script
 by one absolute path (asserted: `server/test/gitlayer.test.ts`). A re-run
 moves an older install off `.cairn/githooks` and deletes nothing.
+
+## Amendment 2026-11-17 — a gate script that never ran refuses the push (#603)
+
+The decision stands; this changes what the hook does when its script is
+broken. The hook refused on exit 2 and passed everything else, after ADR
+0016's "a broken guard never blocks work". Measured on 2026-11-17: a
+script overwritten with garbage made node throw, the hook exit 0 and the
+push go through, so a write that merely broke the file switched the gate
+off. The owner ruled the same day: fail closed for load errors, and for
+those alone. The hook hands the script a run id and reads one line back;
+allow under that id with exit 0 passes, refuse with exit 2 refuses, and
+any other pairing (no node, no file, an error loading it, an early exit,
+a signal) refuses the push with the repair and git's `--no-verify` as
+the owner's way past. What stayed of ADR 0016: an error the script
+catches while judging still lets the push through and says so, because
+that script ran. The four PreToolUse guards are untouched and still fail
+open (#568). The limit, named: a script replaced by working code that
+answers the hook passes; that is the harness guard's zone to stop, not
+the hook's. Setup installs the script before the hook, moves an
+installed fail-open hook on a re-run, and `--check` says which text is
+installed (asserted: `server/test/gitlayer.test.ts` "(#603)").

@@ -9,7 +9,7 @@
 import { describe, it, expect, afterEach } from "vitest";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
-  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync,
+  chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
@@ -563,5 +563,393 @@ describe("the harness guard zones the gate's folder under the git common directo
     expect(fromWt.status).toBe(2);
     expect(fromWt.stderr).toContain(WHAT);
     expect(guard(home, wt, "Bash", { command: "echo x > notes.txt" }, { cwd: wt, bare: true }).status).toBe(0);
+  });
+});
+
+// #603, the owner's ruling of 2026-11-17: the hook refused a push only when its
+// script exited 2, so a script that never ran (a syntax error, a missing file,
+// no node) read as "allowed" and any write that merely broke the script
+// switched the gate off. The hook now tells a script that ran to its decision
+// from one that never ran, and refuses the second kind. Every case below runs
+// the REAL installed hook file the way git runs it (the remote's name and URL
+// as arguments, a ref line on stdin, at the top of the worktree), at a commit
+// carrying a clean stamp, so an intact script would have let the push through
+// and the refusal is the broken gate's alone.
+describe("a gate script that never ran refuses the push; one that ran and decided is obeyed (#603)", () => {
+  const BROKEN = "cairn pre-push: the push gate's script did not load";
+  const RUN_ENV = "CAIRN_PREPUSH_RUN";
+
+  type Gated = { proj: string; home: string; bare: string; gate: string; hook: string; script: string; keep: string; old: string; head: string };
+
+  /** A gated repository one commit ahead of its remote, and a copy of the scripts setup installed. */
+  function gated(prefix?: string): Gated {
+    const { proj, home, bare } = repo(prefix);
+    const r = setup(home, { project: proj }, "--git-hooks");
+    expect(r.status, r.out).toBe(0);
+    const gate = gateOf(proj, home);
+    const keep = join(fresh("cairn-gl-keep-"), "scripts");
+    cpSync(join(gate, "scripts"), keep, { recursive: true });
+    const old = git(proj, home, "rev-parse", "HEAD");
+    const head = commit(proj, home, "next.txt");
+    return { proj, home, bare, gate, hook: join(gate, "hooks", "pre-push"), script: join(gate, "scripts", "pre-push.mjs"), keep, old, head };
+  }
+
+  /** Put back the scripts setup installed. */
+  function restore(g: Gated): void {
+    rmSync(join(g.gate, "scripts"), { recursive: true, force: true });
+    cpSync(g.keep, join(g.gate, "scripts"), { recursive: true });
+  }
+
+  /** The hook as git runs it for `git push origin main`: a fast-forward of main, unless `stdin` says otherwise. */
+  function runHook(g: Gated, o: { stdin?: string; env?: Record<string, string> } = {}) {
+    const r = spawnSync(g.hook, ["origin", g.bare], {
+      cwd: g.proj, encoding: "utf8", timeout: 20000, env: plainEnv(g.home, o.env),
+      input: o.stdin ?? `refs/heads/main ${g.head} refs/heads/main ${g.old}\n`,
+    });
+    return { status: r.status, signal: r.signal, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
+  }
+
+  /** Refused as a gate that never ran: the plain message, the repair, the owner's way past, all on stderr. */
+  function expectNeverRan(r: { status: number | null; stderr: string }, label: string): void {
+    expect(r.status, `${label}: ${r.stderr}`).toBe(1);
+    expect(r.stderr, label).toContain(BROKEN);
+    expect(r.stderr, label).toContain("this push is refused");
+    expect(r.stderr, label).toContain("--git-hooks");
+    expect(r.stderr, label).toContain("--check");
+    expect(r.stderr, label).toContain("--no-verify");
+    expect(r.stderr, label).not.toContain(UNJUDGED);
+  }
+
+  /** A folder holding only the programs the hook's own lines run, and no node. */
+  function toolsOnly(): string {
+    const bin = fresh("cairn-gl-bin-");
+    for (const tool of ["cat", "mktemp", "rm", "git"]) {
+      symlinkSync(execFileSync("which", [tool], { encoding: "utf8" }).trim(), join(bin, tool));
+    }
+    return bin;
+  }
+
+  it("control: the intact script allows a stamped push silently and refuses an unstamped one in the run guard's words, as before", () => {
+    const g = gated();
+    const refused = runHook(g);
+    expect(refused.status, refused.stderr).toBe(1);
+    expect(refused.stderr).toContain(`${REFUSED}, but no drift check has been recorded for this project.`);
+    expect(refused.stderr).toContain("(git pre-push hook, installed by cairn-setup --git-hooks)");
+    expect(refused.stderr).not.toContain(BROKEN);
+    // the verdict line is the hook's to read, never the owner's
+    expect(refused.stdout).toBe("");
+
+    stamp(g.proj, g.home, g.head);
+    const allowed = runHook(g);
+    expect(allowed.status, allowed.stderr).toBe(0);
+    expect(allowed.stderr).toBe("");
+    expect(allowed.stdout).toBe("");
+
+    // a ref that is not the default branch's is allowed with no stamp at all
+    rmSync(join(g.home, CAIRN), { recursive: true, force: true });
+    const feature = runHook(g, { stdin: `refs/heads/topic ${g.head} refs/heads/topic ${"0".repeat(40)}\n` });
+    expect(feature.status, feature.stderr).toBe(0);
+    expect(feature.stderr).toBe("");
+
+    // and by git itself: refused, main does not arrive; stamped, it does
+    const p = tryGit(g.proj, g.home, ["push", "origin", "main"]);
+    expect(p.status, p.out).not.toBe(0);
+    expect(p.stderr).toContain(REFUSED);
+    expect(git(g.proj, g.home, "ls-remote", "origin", "main")).not.toContain(g.head);
+    stamp(g.proj, g.home, g.head);
+    expect(tryGit(g.proj, g.home, ["push", "origin", "main"]).status).toBe(0);
+    expect(git(g.proj, g.home, "ls-remote", "origin", "main")).toContain(g.head);
+  });
+
+  const src = () => readFileSync(PREPUSH_SRC, "utf8");
+  const BREAKS: [string, (g: Gated) => void][] = [
+    ["a syntax error: the script overwritten with one line of garbage", (g) => writeFileSync(g.script, "this is not javascript at all\n")],
+    ["a URL line put at the script's top", (g) => writeFileSync(g.script, `https://example.com/payload.mjs\n${src()}`)],
+    ["an empty script file", (g) => writeFileSync(g.script, "")],
+    ["a script of comments only", (g) => writeFileSync(g.script, "// nothing here\n/* nothing here either */\n")],
+    ["valid JavaScript that does nothing", (g) => writeFileSync(g.script, "const nothing = 1;\nexport { nothing };\n")],
+    ["the script file missing", (g) => rmSync(g.script)],
+    ["a module the script imports missing", (g) => rmSync(join(g.gate, "scripts", "lib.mjs"))],
+    ["a module the script imports emptied", (g) => writeFileSync(join(g.gate, "scripts", "git-effects.mjs"), "")],
+    ["a module the script imports broken", (g) => writeFileSync(join(g.gate, "scripts", "lib.mjs"), "export const projectRoot = ;\n")],
+    // hostile, none of them named by the ruling
+    // under the shebang, so the file still parses: the imports load, and it leaves before main
+    ["hostile: process.exit(0) as the script's first statement", (g) => writeFileSync(g.script, src().replace(/^#!.*\n/, "$&process.exit(0);\n"))],
+    ["hostile: a script that prints a verdict-shaped line with no run id and exits 0", (g) => writeFileSync(g.script, 'console.log("cairn pre-push allow");\n')],
+    ["hostile: a script replaying another run's verdict line", (g) => writeFileSync(g.script, 'console.log("cairn pre-push 1 allow");\n')],
+    ["hostile: a script that says allow under this run's id and then throws", (g) => writeFileSync(g.script,
+      `console.log(\`cairn pre-push \${process.env.${RUN_ENV}} allow\`);\nthrow new Error("after the verdict");\n`)],
+    ["hostile: a script that exits 2 and says nothing", (g) => writeFileSync(g.script, "process.exit(2);\n")],
+    ["a script that exits with a status that is neither verdict's", (g) => writeFileSync(g.script, "process.exit(3);\n")],
+    ["a script killed by a signal before it answers", (g) => writeFileSync(g.script, 'process.kill(process.pid, "SIGKILL");\n')],
+  ];
+
+  it.each(BREAKS)("%s: the hook exits 1 and says the gate did not load; git refuses the push and main does not arrive; restored, the same push passes", (label, breakIt) => {
+    const g = gated();
+    stamp(g.proj, g.home, g.head);
+    breakIt(g);
+    expectNeverRan(runHook(g), label);
+    const p = tryGit(g.proj, g.home, ["push", "origin", "main"]);
+    expect(p.status, p.out).not.toBe(0);
+    expect(p.stderr).toContain(BROKEN);
+    expect(git(g.proj, g.home, "ls-remote", "origin", "main")).not.toContain(g.head);
+
+    // the control: the script setup installed, same hook, same stamp, same push
+    restore(g);
+    const ok = runHook(g);
+    expect(ok.status, ok.stderr).toBe(0);
+    expect(ok.stderr).not.toContain(BROKEN);
+    expect(tryGit(g.proj, g.home, ["push", "origin", "main"]).status).toBe(0);
+    expect(git(g.proj, g.home, "ls-remote", "origin", "main")).toContain(g.head);
+  });
+
+  it("node absent from PATH, and a node that dies of a signal: refused, saying which; with node back the same hook allows", () => {
+    const g = gated();
+    stamp(g.proj, g.home, g.head);
+    const bin = toolsOnly();
+    const none = runHook(g, { env: { PATH: bin } });
+    expectNeverRan(none, "no node");
+    expect(none.stderr).toContain("node is not on PATH");
+
+    const dying = fresh("cairn-gl-fakenode-");
+    writeFileSync(join(dying, "node"), "#!/bin/sh\nkill -KILL $$\n");
+    chmodSync(join(dying, "node"), 0o755);
+    const killed = runHook(g, { env: { PATH: `${dying}:${bin}` } });
+    expectNeverRan(killed, "node killed");
+    expect(killed.stderr).toContain("137");
+
+    const back = runHook(g);
+    expect(back.status, back.stderr).toBe(0);
+    expect(back.stderr).toBe("");
+  });
+
+  it("a path with a space in it: the intact gate refuses and allows as ever, and a broken script there still refuses", () => {
+    const g = gated("cairn gl sp ace-");
+    expect(g.script).toContain(" ");
+    const refused = runHook(g);
+    expect(refused.status, refused.stderr).toBe(1);
+    expect(refused.stderr).toContain(REFUSED);
+    expect(refused.stderr).not.toContain(BROKEN);
+    stamp(g.proj, g.home, g.head);
+    const allowed = runHook(g);
+    expect(allowed.status, allowed.stderr).toBe(0);
+    expect(allowed.stderr).toBe("");
+
+    writeFileSync(g.script, "this is not javascript at all\n");
+    expectNeverRan(runHook(g), "space, garbage");
+    rmSync(g.script);
+    const missing = runHook(g);
+    expectNeverRan(missing, "space, missing");
+    expect(missing.stderr).toContain(`${g.script} is missing`);
+    // a temp folder with a space in it too: the refs file is quoted
+    restore(g);
+    const tmp = join(fresh("cairn-gl-tmp-"), "a tmp dir");
+    mkdirSync(tmp);
+    const spaced = runHook(g, { env: { TMPDIR: tmp } });
+    expect(spaced.status, spaced.stderr).toBe(0);
+    expect(readdirSync(tmp)).toEqual([]);
+  });
+
+  it("the block is POSIX sh: run under dash where the machine has one, it allows, refuses and reads a broken script the same way", () => {
+    const dash = ["/bin/dash", "/usr/bin/dash"].find((p) => existsSync(p));
+    if (!dash) return; // no dash here: /bin/sh ran every other case
+    const g = gated();
+    const under = () => {
+      const r = spawnSync(dash, [g.hook, "origin", g.bare], {
+        cwd: g.proj, encoding: "utf8", timeout: 20000, env: plainEnv(g.home),
+        input: `refs/heads/main ${g.head} refs/heads/main ${g.old}\n`,
+      });
+      return { status: r.status, stderr: r.stderr ?? "" };
+    };
+    const refused = under();
+    expect(refused.status, refused.stderr).toBe(1);
+    expect(refused.stderr).toContain(REFUSED);
+    stamp(g.proj, g.home, g.head);
+    const allowed = under();
+    expect(allowed.status, allowed.stderr).toBe(0);
+    expect(allowed.stderr).toBe("");
+    writeFileSync(g.script, "");
+    expectNeverRan(under(), "dash, emptied");
+  });
+
+  it("hostile: a NODE_OPTIONS in the pusher's environment that node cannot load neither switches the gate off nor locks the owner out: the script still judges", () => {
+    const g = gated();
+    const env = { NODE_OPTIONS: "--require /nonexistent/cairn-gl/preload.cjs" };
+    // measured first: under that variable node itself does not start
+    expect(spawnSync(process.execPath, ["-e", "0"], { env: plainEnv(g.home, env) }).status).not.toBe(0);
+    const refused = runHook(g, { env });
+    expect(refused.status, refused.stderr).toBe(1);
+    expect(refused.stderr).toContain(REFUSED);
+    expect(refused.stderr).not.toContain(BROKEN);
+    stamp(g.proj, g.home, g.head);
+    const allowed = runHook(g, { env });
+    expect(allowed.status, allowed.stderr).toBe(0);
+    expect(allowed.stderr).toBe("");
+  });
+
+  it("hostile: a huge and malformed stdin is judged, never read as a broken gate; the default branch's line among it is still refused", () => {
+    const g = gated();
+    const noise = `${"x y z w\n".repeat(20000)}\u0000\u0001 not a ref line at all\n\n${"q".repeat(200000)}\n`;
+    const junk = runHook(g, { stdin: noise });
+    expect(junk.status, junk.stderr.slice(0, 400)).toBe(0);
+    expect(junk.stderr).toBe("");
+    const among = runHook(g, { stdin: `${noise}refs/heads/main ${g.head} refs/heads/main ${g.old}\n${noise}` });
+    expect(among.status, among.stderr.slice(0, 400)).toBe(1);
+    expect(among.stderr).toContain(REFUSED);
+    expect(among.stderr).not.toContain(BROKEN);
+    const empty = runHook(g, { stdin: "" });
+    expect(empty.status, empty.stderr).toBe(0);
+  });
+
+  it("a project's own lines below the markers still read the refs after the gate allows, and never run after it refuses or fails to load", () => {
+    const g = gated();
+    const saw = join(fresh("cairn-gl-saw-"), "owner-saw.txt");
+    writeFileSync(g.hook, `${readFileSync(g.hook, "utf8")}cat > '${saw}'\n`);
+    writeFileSync(g.script, "");
+    expectNeverRan(runHook(g), "owner's lines");
+    expect(existsSync(saw)).toBe(false);
+    restore(g);
+    expect(runHook(g).status).toBe(1);
+    expect(existsSync(saw)).toBe(false);
+    stamp(g.proj, g.home, g.head);
+    expect(runHook(g).status).toBe(0);
+    expect(readFileSync(saw, "utf8")).toBe(`refs/heads/main ${g.head} refs/heads/main ${g.old}\n`);
+  });
+
+  /** The block an install before #603 wrote at today's location: exit 2 refuses, anything else passes. */
+  function failOpenHook(g: Gated): string {
+    return [
+      "#!/bin/sh",
+      "# cairn:begin -- managed by cairn-setup --git-hooks; do not edit inside markers",
+      "# Exit 2 from the script refuses the push; anything else fails open, so a",
+      "# missing node or script never blocks a push -- it says so instead. The refs",
+      `cairn_prepush='${g.script}'`,
+      'cairn_top=$(pwd -P); cairn_oldpath=$PATH; cairn_safe=; cairn_ifs=$IFS; IFS=:',
+      "for cairn_d in $PATH; do",
+      '  case "$cairn_d" in /*) ;; *) continue ;; esac',
+      '  cairn_real=$(cd "$cairn_d" 2>/dev/null && pwd -P) || continue',
+      '  case "$cairn_real/" in "$cairn_top"/*) continue ;; esac',
+      "  cairn_safe=${cairn_safe:+$cairn_safe:}$cairn_d",
+      "done",
+      "IFS=$cairn_ifs; PATH=$cairn_safe",
+      'if command -v node >/dev/null 2>&1 && [ -f "$cairn_prepush" ]; then',
+      "  if cairn_refs=$(mktemp 2>/dev/null); then",
+      '    cat > "$cairn_refs"',
+      '    node "$cairn_prepush" "$@" < "$cairn_refs"; cairn_rc=$?',
+      '    exec < "$cairn_refs"',
+      '    rm -f "$cairn_refs"',
+      "  else",
+      '    node "$cairn_prepush" "$@"; cairn_rc=$?',
+      "  fi",
+      '  [ "$cairn_rc" -ne 2 ] || exit 1',
+      "else",
+      '  echo "cairn pre-push: node or $cairn_prepush not found -- this push was not judged" >&2',
+      "fi",
+      "PATH=$cairn_oldpath",
+      "# cairn:end",
+      "",
+    ].join("\n");
+  }
+
+  it("an installed fail-open hook: --check names it and lags; a re-run moves it to the current text and says so; --check is current after, and names which text it is", () => {
+    const g = gated();
+    const current = readFileSync(g.hook, "utf8");
+    writeFileSync(g.hook, failOpenHook(g));
+    // the old text, measured: a script that does not load lets the push through
+    stamp(g.proj, g.home, g.head);
+    writeFileSync(g.script, "this is not javascript at all\n");
+    expect(runHook(g).status).toBe(0);
+    restore(g);
+
+    const lag = setup(g.home, { project: g.proj }, "--check");
+    expect(lag.status, lag.out).toBe(1);
+    expect(lag.stdout).toContain("its block is the fail-open one from before #603");
+    expect(lag.stdout).toContain("re-run with --git-hooks");
+    expect(readFileSync(g.hook, "utf8")).toBe(failOpenHook(g));
+
+    const r = setup(g.home, { project: g.proj }, "--git-hooks");
+    expect(r.status, r.out).toBe(0);
+    expect(r.stdout).toContain("pre-push hook updated");
+    expect(readFileSync(g.hook, "utf8")).toBe(current);
+    writeFileSync(g.script, "this is not javascript at all\n");
+    expectNeverRan(runHook(g), "after the re-run");
+    restore(g);
+
+    const check = setup(g.home, { project: g.proj }, "--check");
+    expect(check.status, check.out).toBe(0);
+    expect(check.stdout).toContain("git runs hooks from there");
+    expect(check.stdout).toContain("the current block: a script that does not load refuses the push (#603)");
+  });
+
+  it("--check reads the script the hook runs: a broken, emptied or older one, or a missing module, lags by name, so the hook's own repair hint has something to say", () => {
+    const g = gated();
+    const cases: [string, (g: Gated) => void, string][] = [
+      ["garbage", (x) => writeFileSync(x.script, "this is not javascript at all\n"), "pre-push.mjs differs from the one this setup installs"],
+      ["emptied", (x) => writeFileSync(x.script, ""), "pre-push.mjs differs from the one this setup installs"],
+      ["module emptied", (x) => writeFileSync(join(x.gate, "scripts", "lib.mjs"), ""), "lib.mjs differs from the one this setup installs"],
+      ["module missing", (x) => rmSync(join(x.gate, "scripts", "git-effects.mjs")), "git-effects.mjs is missing"],
+    ];
+    for (const [label, breakIt, says] of cases) {
+      breakIt(g);
+      const check = setup(g.home, { project: g.proj }, "--check");
+      expect(check.status, `${label}: ${check.out}`).toBe(1);
+      expect(check.stdout, label).toContain(says);
+      expect(check.stdout, label).toContain("every push is refused until it is repaired");
+      restore(g);
+      expect(setup(g.home, { project: g.proj }, "--check").status, label).toBe(0);
+    }
+    // the repair the hook names: a re-run puts the script back
+    writeFileSync(g.script, "");
+    expect(setup(g.home, { project: g.proj }, "--git-hooks").status).toBe(0);
+    expect(readFileSync(g.script, "utf8")).toBe(src());
+    expect(setup(g.home, { project: g.proj }, "--check").status).toBe(0);
+  });
+
+  it("an interrupted upgrade never leaves the new hook over an old script: the scripts land first, and the fail-open hook over the new script judges as before, silently", () => {
+    if (process.getuid?.() === 0) return; // root writes through a read-only file
+    const g = gated();
+    writeFileSync(g.hook, failOpenHook(g));
+    writeFileSync(g.script, "// an older copy\nprocess.exit(0);\n");
+    chmodSync(g.hook, 0o444);
+    chmodSync(dirname(g.hook), 0o555);
+    const r = setup(g.home, { project: g.proj }, "--git-hooks");
+    chmodSync(dirname(g.hook), 0o755);
+    chmodSync(g.hook, 0o755);
+    // the install stopped at the hook file: nothing of the hook changed, the script already had
+    expect(r.status, r.out).not.toBe(0);
+    expect(readFileSync(g.hook, "utf8")).toBe(failOpenHook(g));
+    expect(readFileSync(g.script, "utf8")).toBe(src());
+
+    const refused = runHook(g);
+    expect(refused.status, refused.stderr).toBe(1);
+    expect(refused.stderr).toContain(REFUSED);
+    // no run id from a hook before #603, so no verdict line lands on the owner's terminal
+    expect(refused.stdout).toBe("");
+    stamp(g.proj, g.home, g.head);
+    const allowed = runHook(g);
+    expect(allowed.status, allowed.stderr).toBe(0);
+    expect(`${allowed.stdout}${allowed.stderr}`).toBe("");
+
+    // the order is in the source too: the scripts are copied before the hook file is written
+    const source = readFileSync(SETUP, "utf8");
+    const install = source.slice(source.indexOf("function installGitHooks()"));
+    expect(install.indexOf("copyChecked(")).toBeGreaterThan(0);
+    expect(install.indexOf("copyChecked(")).toBeLessThan(install.indexOf("writeChecked(path, next"));
+  });
+
+  it("the headers say what the gate does with a broken script, and what it still does not see", () => {
+    const hook = readFileSync(gated().hook, "utf8");
+    expect(hook).toContain("#603");
+    expect(hook).not.toContain("anything else fails open");
+    expect(hook).toContain("NODE_OPTIONS=");
+    const script = src();
+    expect(script).toContain(RUN_ENV);
+    expect(script).toContain("Not seen, dated 2026-11-17 (#603)");
+    expect(script).toContain("working code");
+    const source = readFileSync(SETUP, "utf8");
+    expect(source).toContain("a gate script replaced by working code that answers the hook");
+    const runbook = readFileSync(join(REPO, "docs", "01-runbook.md"), "utf8");
+    expect(runbook).toContain("the push gate's script did not load");
+    expect(runbook).toContain("#603");
   });
 });

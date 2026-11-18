@@ -25,7 +25,13 @@
 //      live under the git common directory, where no checkout, merge,
 //      restore or pull writes and every linked worktree finds the same pair;
 //      a re-run moves an older install off .cairn/githooks (#558, asserted:
-//      gitlayer.test.ts). Opt-in, never default: a git
+//      gitlayer.test.ts). The hook refuses a push its script refused, and
+//      one its script never ran to a decision on: no node, no file, an
+//      error loading it (#603, the owner's ruling of 2026-11-17; before it
+//      only the first refused, so breaking the script switched the gate
+//      off). A re-run moves an installed fail-open hook to that text, the
+//      script and its imports first and the hook file last (asserted:
+//      gitlayer.test.ts "(#603)"). Opt-in, never default: a git
 //      config write is the owner's ground, and the flag is the consent. The
 //      consent is for this project: a core.hooksPath at global or system
 //      scope is never written into (#497). A flag is the owner's only where
@@ -46,7 +52,10 @@
 // exits non-zero when anything lags — so it can gate. It also walks the
 // readers: whether the harness's session-start file reaches the fragment
 // (setup/spine-reach.mjs holds the table), and the git layer: whether the
-// pre-push hook is installed and git still runs hooks from there (#456).
+// pre-push hook is installed and git still runs hooks from there (#456),
+// which text its block is (current, or the fail-open one from before #603),
+// and whether the script it runs and that script's imports are the ones
+// this setup installs (#603).
 //
 // Additive and idempotent: existing config entries are merged, never
 // clobbered; re-running produces byte-identical results. Every project-scoped
@@ -67,6 +76,20 @@
 //     runs node (#558); a PATH folder inside another linked worktree of the
 //     repository, or a program file elsewhere that links into a worktree, is
 //     kept (pinned in gitlayer.test.ts).
+//   - dated 2026-11-17 (#603): the hook refuses a script that never ran, and
+//     that is all it tells apart. a gate script replaced by working code that answers the hook
+//     (reads the run id, prints the allow line, exits 0) passes, as does an
+//     imported module replaced by one that still exports every name; a
+//     corrupted file can do neither. Keeping writes out of that folder is the
+//     harness guard's zone and the sandbox's deny list, not the hook's.
+//   - dated 2026-11-17 (#603): an error the script catches while judging (git
+//     not answering) still lets the push through and says so, by ADR 0016;
+//     `git push --no-verify` skips the hook whole, broken or not, and is what
+//     the refusal names as the owner's way past; the hook empties NODE_OPTIONS
+//     for its node run and reads no other node variable.
+//   - dated 2026-11-17 (#603): --check compares the copied scripts with this
+//     clone's, so a gate installed by another cairn version reads as lagging
+//     whether or not it would load.
 //   - a hard link has no direction: one to a file outside the project is that
 //     file, by this name too, so it is written through (#498).
 //   - a link staying inside the project writes as today, wherever inside it
@@ -433,6 +456,10 @@ const GITHOOKS_REL = [".cairn", "githooks"].join("/");
 const GATE_REL = "cairn";
 const HOOK_BEGIN = "# cairn:begin -- managed by cairn-setup --git-hooks; do not edit inside markers";
 const HOOK_END = "# cairn:end";
+// The run id the hook hands its script, which answers under it (#603); pre-push.mjs reads the same name.
+const RUN_ENV = "CAIRN_PREPUSH_RUN";
+// The line a block from before #603 ended its node run with: only exit 2 refused. Read for --check, never written.
+const FAIL_OPEN_LINE = '[ "$cairn_rc" -ne 2 ] || exit 1';
 const SH_SHEBANG = /^#!.*\b(?:sh|bash|dash|ksh|zsh)\b/;
 
 /** git's trimmed answer at `dir`, or null when it says no (no repository, no git on PATH). */
@@ -543,16 +570,31 @@ function sharedFolderWhy(setting, dir) {
  *  checkout writes, and every linked worktree shares the common directory.
  *  node, and the git the script runs, come from PATH with this worktree's
  *  folders taken out, and the owner's lines after the markers get PATH back.
- *  Exit 2 from the script is the refusal; anything else fails open. */
+ *
+ *  What the block does with the script's answer (#603, the owner's ruling of
+ *  2026-11-17: fail closed for load errors, and for those alone). It hands the
+ *  script a run id, this shell's pid, and reads one line back on stdout. The
+ *  allow line under that id with exit 0 lets the push go; the refuse line with
+ *  exit 2 refuses it, the script having said why. Every other pairing is a
+ *  script that never ran to its decision: no node on PATH, no script file, a
+ *  syntax error, a missing import, an early exit, a signal. The push is then
+ *  refused with what was seen, the repair, and git's own --no-verify as the
+ *  owner's way past. Before #603 only exit 2 refused, so a write that merely
+ *  broke the script switched the gate off. NODE_OPTIONS is emptied for the one
+ *  node run: a preload there that node cannot find would otherwise make every
+ *  push a gate that never ran. Asserted: gitlayer.test.ts "(#603)", each case
+ *  the installed hook file run as git runs it. */
 function hookBlock(gate) {
   return [
     HOOK_BEGIN,
     "# The git layer of cairn's ship gate: a push landing on the default branch",
     "# is refused without a clean drift stamp for the exact commit pushed, judged",
     "# by the shared effect table and stamp reader (no rule lives in this file).",
-    "# Exit 2 from the script refuses the push; anything else fails open, so a",
-    "# missing node or script never blocks a push -- it says so instead. The refs",
-    "# git hands this hook are kept on stdin for whatever follows the markers.",
+    "# The script answers on stdout under the run id handed to it: allow with",
+    "# exit 0 lets the push go, refuse with exit 2 refuses it. Anything else is a",
+    "# script that never ran (no node, no file, an error loading it), and the",
+    "# push is refused with how to repair the gate (#603). The refs git hands",
+    "# this hook are kept on stdin for whatever follows the markers.",
     "# The script lives under the git common directory, which no checkout writes.",
     `cairn_prepush=${shQuote(join(gate.scripts, PREPUSH))}`,
     "# Every program the block runs, node and the git the script calls, comes from",
@@ -566,22 +608,59 @@ function hookBlock(gate) {
     "  cairn_safe=${cairn_safe:+$cairn_safe:}$cairn_d",
     "done",
     "IFS=$cairn_ifs; PATH=$cairn_safe",
-    'if command -v node >/dev/null 2>&1 && [ -f "$cairn_prepush" ]; then',
-    "  if cairn_refs=$(mktemp 2>/dev/null); then",
-    '    cat > "$cairn_refs"',
-    '    node "$cairn_prepush" "$@" < "$cairn_refs"; cairn_rc=$?',
-    '    exec < "$cairn_refs"',
-    '    rm -f "$cairn_refs"',
-    "  else",
-    '    node "$cairn_prepush" "$@"; cairn_rc=$?',
-    "  fi",
-    '  [ "$cairn_rc" -ne 2 ] || exit 1',
+    "cairn_run=$$; cairn_said=; cairn_why=; cairn_rc=127",
+    "if ! command -v node >/dev/null 2>&1; then",
+    '  cairn_why="node is not on PATH"',
+    'elif [ ! -f "$cairn_prepush" ]; then',
+    '  cairn_why="$cairn_prepush is missing"',
+    "elif cairn_refs=$(mktemp 2>/dev/null); then",
+    '  cat > "$cairn_refs"',
+    `  cairn_said=$(${RUN_ENV}=$cairn_run NODE_OPTIONS= node "$cairn_prepush" "$@" < "$cairn_refs"); cairn_rc=$?`,
+    '  exec < "$cairn_refs"',
+    '  rm -f "$cairn_refs"',
     "else",
-    '  echo "cairn pre-push: node or $cairn_prepush not found -- this push was not judged" >&2',
+    `  cairn_said=$(${RUN_ENV}=$cairn_run NODE_OPTIONS= node "$cairn_prepush" "$@"); cairn_rc=$?`,
     "fi",
+    'case "$cairn_rc:$cairn_said" in',
+    '  "0:cairn pre-push $cairn_run allow") ;;',
+    '  "2:cairn pre-push $cairn_run refuse") exit 1 ;;',
+    "  *)",
+    `    echo "cairn pre-push: the push gate's script did not load, so this push is refused: \${cairn_why:-node exited $cairn_rc with no verdict (its own error, if it printed one, is above)}." >&2`,
+    '    echo "  repair: re-run cairn-setup <harness> --git-hooks; cairn-setup <harness> --check says what is installed." >&2',
+    `    echo "  the owner can push past a broken gate with git's own --no-verify." >&2`,
+    "    exit 1 ;;",
+    "esac",
     "PATH=$cairn_oldpath",
     HOOK_END,
   ].join("\n") + "\n";
+}
+
+/** Which generation a hook body's cairn block is (#603): "current", this
+ *  install's exact text; "fail-open", a block from before #603 naming today's
+ *  script, where only exit 2 refused; "older", anything else between the
+ *  markers (a script looked for in the working tree before #558, or another
+ *  git folder's path). */
+function hookGeneration(body, gate) {
+  if (body.includes(hookBlock(gate))) return "current";
+  const names = body.includes(`cairn_prepush=${shQuote(join(gate.scripts, PREPUSH))}\n`);
+  return names && body.includes(FAIL_OPEN_LINE) ? "fail-open" : "older";
+}
+
+/** Why the copied script cannot answer the hook, or null (#603): each file of
+ *  the script's import closure is read back against the one this setup
+ *  installs. A hook that refuses when its script does not load sends the owner
+ *  here, so a broken, emptied or older copy is named, never passed as present. */
+function gateScriptsWhy(gate) {
+  const from = join(repoRoot, "hooks", "scripts");
+  for (const f of helperClosure(from, [PREPUSH])) {
+    let have = null;
+    try {
+      have = readFileSync(join(gate.scripts, f));
+    } catch { /* not there, or not readable: it cannot load either way */ }
+    if (have === null) return `${join(gate.scripts, f)} is missing`;
+    if (!have.equals(readFileSync(join(from, f)))) return `${join(gate.scripts, f)} differs from the one this setup installs (broken, changed, or an older copy)`;
+  }
+  return null;
 }
 
 /** The existing hook with the cairn block spliced in: replaced between the
@@ -690,6 +769,11 @@ function installGitHooks() {
       "read them, then remove them, or set core.hooksPath yourself, then re-run.");
     process.exit(1);
   }
+  // The script and its imports land before the hook file is touched (#603): the
+  // hook refuses when its script does not load, so an install that stops half
+  // way leaves the old hook over the new script, which answers it as before,
+  // never the new hook over a script that is not there yet. Asserted:
+  // gitlayer.test.ts "an interrupted upgrade".
   mkdirChecked(gate.scripts, gate.common);
   for (const f of helperClosure(join(repoRoot, "hooks", "scripts"), [PREPUSH])) {
     copyChecked(join(repoRoot, "hooks", "scripts", f), join(gate.scripts, f), gate.common);
@@ -712,7 +796,13 @@ function installGitHooks() {
     console.error(`  core.hooksPath could not be set to ${target.dir} -- set it yourself, then re-run cairn-setup.`);
     process.exit(1);
   }
-  console.log(`  ${path}: pre-push hook ${next === body ? "already current..." : "installed (the ship gate's default-branch rule, for every process here)."}`);
+  // A block already between the markers was an older text: say which way it moved (#603).
+  const was = body.includes(HOOK_BEGIN) ? hookGeneration(body, gate) : null;
+  const did = next === body ? "already current..."
+    : was === "fail-open" ? "updated: the block from before #603 let a push through when its script did not load, this one refuses it."
+      : was === null ? "installed (the ship gate's default-branch rule, for every process here)."
+        : "updated to the current block.";
+  console.log(`  ${path}: pre-push hook ${did}`);
   console.log(`  ${join(gate.scripts, PREPUSH)}: the script the hook runs, under the git common directory (no checkout writes there).`);
   if (target.moved) {
     // Moved, never deleted (#558): what the old folder holds is the owner's to read,
@@ -758,18 +848,28 @@ function gitLayerStatus() {
     if (oldLayout(dir)) {
       return { detail: `installed at ${dir}, inside the working tree, where a checkout can change what runs or delete the gate (#558) -- re-run with --git-hooks to move it to ${gate.hooks}`, lagging: true };
     }
-    if (!read(join(dir, "pre-push")).includes(hookBlock(gate))) {
-      return { detail: `installed at ${dir}, but its block is an older one, which looks for the script in the working tree (#558), or names another git folder -- re-run with --git-hooks`, lagging: true };
+    // Which text is installed (#603): the current block, the fail-open one, or an older one still.
+    const generation = hookGeneration(read(join(dir, "pre-push")), gate);
+    if (generation === "fail-open") {
+      return { detail: `installed at ${dir}, but its block is the fail-open one from before #603: a gate script that does not load lets the push through -- re-run with --git-hooks`, lagging: true };
     }
+    if (generation !== "current") {
+      return { detail: `installed at ${dir}, but its block is an older one, which looks for the script in the working tree (#558), or names another git folder, and lets a push through when its script does not load (#603) -- re-run with --git-hooks`, lagging: true };
+    }
+    // From here the block is the current one, which refuses when its script does not load.
     if (!existsSync(script)) {
-      return { detail: `installed at ${dir}, but ${script} is missing -- not reached; re-run with --git-hooks`, lagging: true };
+      return { detail: `installed at ${dir}, but ${script} is missing, so every push is refused until it is repaired -- re-run with --git-hooks`, lagging: true };
     }
     const out = linkOut(script, gate.common);
     if (out) {
       return { detail: `installed at ${dir}, but ${out.link} leads out of the git folder (${out.real ?? "to nothing"}), so what runs is not what setup wrote -- remove the link, then re-run with --git-hooks`, lagging: true };
     }
+    const unfit = gateScriptsWhy(gate);
+    if (unfit) {
+      return { detail: `installed at ${dir}, but ${unfit}: if it does not load, every push is refused until it is repaired -- re-run with --git-hooks`, lagging: true };
+    }
     const note = inWorkingTree(dir) ? " (a folder inside the working tree, by your core.hooksPath: a checkout can change the hook file there, not the script it runs)" : "";
-    return { detail: `installed at ${dir}; git runs hooks from there${note}` };
+    return { detail: `installed at ${dir}; git runs hooks from there${note}; the current block: a script that does not load refuses the push (#603)` };
   }
   if (carries(join(gate.hooks, "pre-push"))) {
     return { detail: `installed at ${gate.hooks}, but git runs hooks from ${dir} -- not reached; re-run with --git-hooks, or point core.hooksPath back`, lagging: true };
