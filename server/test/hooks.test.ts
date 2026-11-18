@@ -9517,6 +9517,37 @@ describe("harness guard: a comment is read only where the shell that runs the li
   });
 });
 
+/**
+ * #616: a list assignment bash rejects (`a=( >`) hid the command on the next line
+ * from the harness guard too, through the shared reader. shell-words.test.ts
+ * "(#616)" holds the reader against bash 3.2 and 5.3; these hold the verdicts.
+ */
+describe("harness guard: a protected write under a line bash rejects and steps past is refused (#616)", () => {
+  it("the issue's line and its siblings are refused unread, saying why, from the root and a nested folder", () => {
+    const p = lateCloseProject();
+    const LINES = (up: string) => ["a=( >\ngit config core.hooksPath /tmp/h", `a=( <\ngit config core.hooksPath /tmp/h`, `a=( <<EOF\nrm -rf ${up}hooks\nEOF`,
+      `a=( <<EOF\necho x > ${up}hooks/hooks.json\nEOF`, `a=( ?(x) ) <<EOF\ncp evil.sh ${up}.git/hooks/pre-commit\nEOF`];
+    for (const [cwd, up] of [[p, ""], [join(p, "pkg", "lib"), "../../"]] as const) {
+      for (const line of LINES(up)) {
+        const r = lateCloseJudge(p, line, cwd);
+        expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(2);
+        expect(r.stderr, line).toContain("this line has an operator or a parenthesis inside a list assignment (`name=( ... )`), which bash rejects before "
+          + "it runs the next line, so what runs inside it can't be judged.");
+      }
+    }
+    expect(LINES("").length).toBe(5);
+  });
+
+  it("twins: everyday lists, a read with its file and arithmetic pass", () => {
+    const p = lateCloseProject();
+    for (const line of ["a=(x y); ls hooks", "a=( $(ls hooks) ); echo ${#a[@]}", "cat < hooks/hooks.json", "(( 1 < (2) )) && ls hooks",
+      "echo $(( 1 < (2) ))", "cat <<EOF\na=( >\nrm -rf hooks\nEOF"]) {
+      const r = lateCloseJudge(p, line);
+      expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(0);
+    }
+  });
+});
+
 describe("Not seen, by decision: a variable that makes a program load code from a file passes every guard (#599)", () => {
   const WRITEGUARD = join(SCRIPTS, "pretooluse-writeguard.mjs");
   const GUARDS: Array<[string, string, Record<string, string>]> = [

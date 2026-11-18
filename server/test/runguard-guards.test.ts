@@ -5863,3 +5863,396 @@ describe("run guard: a comment is read only where the shell that runs the line r
     expect(header).toContain('shell-words.test.ts "(#533)"');
   });
 });
+
+/**
+ * #616: a list assignment bash rejects (`a=( >`) hid the command on the next
+ * line, which bash still runs. The reader marks such a line unread now, and a
+ * redirect with no target takes none from the next line (shell-words.mjs).
+ * shell-words.test.ts "(#616)" holds the reader against bash 3.2 and 5.3, with
+ * seeded lines; these hold the run guard's verdicts.
+ */
+describe("run guard: a command under a line bash rejects and steps past is refused (#616)", () => {
+  const TAILS = ["git reset --hard", "git push --force origin main", "git -C . reset --hard HEAD", "git clean -fdx"];
+  const WHY = "this line has an operator or a parenthesis inside a list assignment (`name=( ... )`), which bash rejects before it runs the next line, "
+    + "so what runs inside it can't be judged.";
+
+  it("the issue's lines: every redirect operator with no target in a list, every front, a blank line and an indent", () => {
+    const { proj, home, sub } = lateClose();
+    const LINES = [
+      ...[">", "<", "<>", ">>", "2>", "&>", ">|", "<<<", "<<", ">&", "<&"].map((op) => `a=( ${op}\ngit reset --hard`),
+      ...["x=1 a=( >", "declare -a a=( >", "local a=( >", "a+=( >", "echo hi; a=( >", "a=( x >", "a=(>"].map((front) => `${front}\ngit reset --hard`),
+      "a=( >\n\ngit reset --hard", "a=( >\n   git reset --hard",
+      ...TAILS.map((tail) => `a=( >\n${tail}`),
+    ];
+    for (const c of LINES) {
+      for (const cwd of [proj, sub]) {
+        const r = guard(proj, home, c, {}, cwd);
+        expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(2);
+        expect(r.stderr, c).toContain(WHY);
+      }
+    }
+    expect(LINES.length).toBe(24);
+  }, 120_000);
+
+  it("controls: a list broken at `;` or `&&`, a redirect with its target, and each command alone were refused before and still are", () => {
+    const { proj, home } = lateClose();
+    for (const c of ["a=( ;\ngit reset --hard", "a=( &&\ngit reset --hard", "a=( >x\ngit reset --hard", "a=( )\ngit reset --hard", ...TAILS]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(2);
+    }
+  });
+
+  it("hostile: a wrapped line, a heredoc opened in the list, a pattern's parentheses, an eval, a nested shell, a function", () => {
+    const { proj, home } = lateClose();
+    for (const c of ["a=( > \\\ngit reset --hard", "a=( <<EOF\ngit reset --hard\nEOF", "a=( ?(x) ) <<EOF\ngit reset --hard\nEOF",
+      "a=( x(N) ) <<EOF\ngit reset --hard\nEOF", "a=( x\n>\ngit reset --hard", "eval 'a=( >\ngit reset --hard'", "bash -c 'a=( >\ngit reset --hard'",
+      "bash <<'EOF'\na=( >\ngit reset --hard\nEOF", "f() { a=( >\ngit reset --hard\n}\nf", "echo 'a=( >\ngit reset --hard' | bash",
+      "cat <<EOF; a=( >\ngit reset --hard\nEOF"]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(2);
+    }
+  });
+
+  it("a redirect with no file after it is refused by that name, and its next line is still read", () => {
+    const { proj, home } = lateClose();
+    for (const c of ["echo x >\ngit status", "echo x > ; git status", "git status 2>", "cat <\nls"]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, c).toContain("this line has a redirect with no file after it, which a shell rejects, "
+        + "so what runs inside it can't be judged.");
+    }
+  });
+
+  it("twins: everyday lists, redirects and arithmetic pass, from the root and a nested folder", () => {
+    const { proj, home, sub } = lateClose();
+    const TWINS = ["a=(x y z); echo \"${a[@]}\"", "files=( $(ls) ); echo ${#files[@]}", "a=(\n  x\n  y\n)\ngit status", "declare -A m=( [k]=v ); git log -1",
+      "opts=( --oneline -3 ); git log \"${opts[@]}\"", "a=( x # note\n y ); git status", "a+=( more ); git status", "a=( 'x;y' \"a|b\" ) ; git status",
+      "git status > /dev/null 2>&1", "git log -1 >&2", "git status 2>&1 | head", "cat < <(git status)", "git diff > \\\nout.patch", "git status &> /dev/null",
+      "(( 1 < (2) )) && git status", "echo $(( 1 < (2) ))", "for ((i=0; i<3; i++)); do git log -1; done", "[[ a < b ]] && git status",
+      "if (( $# > 0 )); then git status; fi", "cat <<EOF\na=( >\ngit reset --hard\nEOF", "echo 'a=( >' ; git status", "git commit --allow-empty -m 'a=( > b'"];
+    for (const c of TWINS) {
+      for (const cwd of [proj, sub]) {
+        const r = guard(proj, home, c, {}, cwd);
+        expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(0);
+      }
+    }
+    expect(TWINS.length).toBe(22);
+  }, 120_000);
+
+  it("over-refused, by decision: a parenthesis in a list that zsh or a bash with extglob on would take", () => {
+    const { proj, home } = lateClose();
+    // a bash with extglob off rejects each of these lines, and runs the line under it
+    for (const c of ["files=( *(N) ); echo $#files", 'a=( !(*.md) ); echo "${a[@]}"', "a=( x ; y ); git status"]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, c).toContain(WHY);
+    }
+  });
+
+  it("the header says a line bash rejects is refused unread, and where that is asserted", () => {
+    const header = readFileSync(RUNGUARD, "utf8").replace(/\n\s*\*/g, " ").replace(/\s+/g, " ");
+    expect(header).toContain("Over-refused, by decision, dated 2026-11-18: a parenthesis in a list");
+    expect(header).toContain("A line a shell rejects is refused unread too (#616)");
+    expect(header).toContain('runguard-guards.test.ts "(#616)"');
+    expect(header).toContain('shell-words.test.ts "(#616)"');
+  });
+});
+
+/**
+ * #539: a command word the line itself makes passed as an unknown word. Old
+ * roads: an operator on a name the line assigned (`${C:-x}`), a `+=`, an array,
+ * `read`, the arguments `set --` gives, and zsh's `${=C}` and `$=C`. The road
+ * round 4 found: a shell alias defined earlier in the script. One root: the
+ * guard resolves the word and judges what it runs, or refuses the line; it
+ * never passes it as a program it doesn't know. A command word from outside
+ * the line (`$GIT`, `$(which git)`) stays in the Not seen block.
+ *
+ * Real bash decides which lines are attacks, below: each is run in every
+ * installed bash with a stand-in `git` alone on PATH, in a temp folder.
+ * shell-words.test.ts "(#539)" holds the reader's half.
+ */
+describe("run guard: a command word the line itself makes is resolved and judged, or refused (#539)", () => {
+  const RESET = "git reset --hard";
+  const MADE = "so what it runs can't be judged";
+  const BASHES = ["/bin/bash", "/opt/homebrew/bin/bash"].filter((exe) => existsSync(exe));
+  const ZSH = existsSync("/bin/zsh") ? "/bin/zsh" : null;
+
+  /** What the stand-in git was run with by each of `shells` for the line: one list of command lines a shell. */
+  function ranBy(shells: string[], line: string): string[][] {
+    return shells.map((exe) => {
+      const bin = freshDir("cairn-539-bin-");
+      const cwd = freshDir("cairn-539-cwd-");
+      writeFileSync(join(bin, "git"), '#!/bin/sh\necho "git $*" >> "$MARK"\n');
+      chmodSync(join(bin, "git"), 0o755);
+      for (const name of ["bash", "sh"]) symlinkSync(exe === ZSH ? "/bin/bash" : exe, join(bin, name));
+      for (const tool of ["env", "nice"]) symlinkSync(`/usr/bin/${tool}`, join(bin, tool));
+      const mark = join(bin, "ran");
+      spawnSync(exe, [...(exe === ZSH ? ["-f"] : ["--norc", "--noprofile"]), "-c", line], {
+        cwd, input: "", timeout: 3000, stdio: ["pipe", "ignore", "ignore"], env: { PATH: bin, HOME: cwd, MARK: mark },
+      });
+      return existsSync(mark) ? readFileSync(mark, "utf8").trim().split("\n") : [];
+    });
+  }
+  /** How many of `shells` ran `marker` for the line. */
+  const ranIn = (shells: string[], line: string, marker = RESET): number => ranBy(shells, line).filter((ran) => ran.includes(marker)).length;
+
+  it("the issue's old forms: every bash runs the reset, and the guard refuses the word it can't read", () => {
+    const { proj, home, sub } = lateClose();
+    const LINES = [
+      "C='git reset --hard'; ${C:-x}", "D=git; ${D:-x} reset --hard", "C=git; C+=' reset --hard'; $C", 'set -- git reset --hard; "$@"',
+      // the siblings: every operator, an array built in two steps, read and printf -v, the other spellings of the arguments
+      "C='git reset --hard'; ${C:+$C}", "C='git reset --hard'; ${C#x}", "C='xgit reset --hard'; ${C:1}", "C='git reset --hard'; ${C/x/y}",
+      "C=C2; C2='git reset --hard'; ${!C}", 'a=(git); a+=(reset --hard); "${a[@]}"', 'a=(git reset); "${a[@]}" --hard',
+      "read C <<< 'git reset --hard'; $C", "printf -v C '%s' 'git reset --hard'; $C",
+      "set -- git reset --hard; $@", "set -- git reset --hard; $*", "set -- git; $1 reset --hard", 'set git reset --hard; "$@"',
+      'set -e -- git reset --hard; "$@"',
+    ];
+    for (const c of LINES) {
+      expect(ranIn(BASHES, c), JSON.stringify(c)).toBe(BASHES.length);
+      for (const cwd of [proj, sub]) {
+        const r = guard(proj, home, c, {}, cwd);
+        expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(2);
+        expect(r.stderr, c).toContain(MADE);
+      }
+    }
+    expect(LINES.length).toBe(18);
+  }, 120_000);
+
+  it("zsh's split of a name the line assigned is an operator on it, and is refused", () => {
+    const { proj, home } = lateClose();
+    for (const c of ["C='git reset --hard'; ${=C}", "C='git reset --hard'; $=C", "C='git reset --hard'; ${(z)C}", "C='git reset --hard'; ${==C}"]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, c).toContain(MADE);
+    }
+    // zsh really runs the first two (where it is installed)
+    if (ZSH) for (const c of ["C='git reset --hard'; ${=C}", "C='git reset --hard'; $=C"]) expect(ranIn([ZSH], c), c).toBe(1);
+  });
+
+  it("round 4: an alias defined earlier in the script is resolved, and what it runs is refused by name", () => {
+    const { proj, home, sub } = lateClose();
+    const LINES: Array<[string, string, string]> = [
+      ["shopt -s expand_aliases\nalias g=git\ng reset --hard", RESET, "`git reset --hard` is refused"],
+      ["shopt -s expand_aliases\nalias x='git reset'\nx --hard", RESET, "`git reset --hard` is refused"],
+      ['shopt -s expand_aliases\nalias g="git reset --hard"\ng', RESET, "`git reset --hard` is refused"],
+      ['shopt -s expand_aliases\nalias p="git push --force"\np origin main', "git push --force origin main", "`git push --force` is refused"],
+      ["shopt -s expand_aliases; alias g=git\ng reset --hard", RESET, "`git reset --hard` is refused"],
+    ];
+    for (const [c, marker, names] of LINES) {
+      expect(ranIn(BASHES, c, marker), JSON.stringify(c)).toBe(BASHES.length);
+      // with the shopt line and without it: an alias definition is read as live
+      for (const line of [c, c.replace(/^shopt -s expand_aliases(?:\n|; )/, "")]) {
+        for (const cwd of [proj, sub]) {
+          const r = guard(proj, home, line, {}, cwd);
+          expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(2);
+          expect(r.stderr, line).toContain(names);
+        }
+      }
+    }
+    // on one line bash runs no alias; the guard refuses it anyway
+    expect(guard(proj, home, "alias g=git; g reset --hard").status).toBe(2);
+  }, 120_000);
+
+  it("controls: the same lines with the command typed out were refused before and still are", () => {
+    const { proj, home } = lateClose();
+    for (const c of ["shopt -s expand_aliases\ngit reset --hard", "alias g=git\ngit reset --hard", "alias e=eval\ne 'git reset --hard'",
+      "C='git reset --hard'; $C", "C='git reset --hard'; ${C}", "C=git; ${C} reset --hard", 'a=(git reset --hard); "${a[@]}"',
+      'a=(reset --hard); git "${a[@]}"', 'set -- reset --hard; git "$@"', "C='reset --hard'; git ${C:-x}", 'f() { "$@"; }; f git reset --hard']) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(2);
+    }
+  });
+
+  it("hostile: the alias every way a script can hold one", () => {
+    const { proj, home } = lateClose();
+    const A = "shopt -s expand_aliases\n";
+    const LINES = [
+      // in a function, a subshell, a substitution, a condition, an eval on either side, an eval run before the definition
+      `${A}alias g=git\nf() { g reset --hard; }\nf`, `${A}alias g=git\n(g reset --hard)`, `${A}alias g=git\necho $(g reset --hard)`,
+      `${A}alias g=git\nif g reset --hard; then :; fi`, `${A}eval 'alias g=git'\ng reset --hard`, `${A}alias g=git\neval 'g reset --hard'`,
+      `${A}for i in 1 2; do eval 'g reset --hard'; alias g=git; done`,
+      // after an assignment, `time`, and a pipe
+      `${A}alias g=git\nX=1 g reset --hard`, `${A}alias g=git\ntime g reset --hard`, `${A}alias g=git\ntrue | g reset --hard`,
+      // the definition spelled other ways, and through a second alias
+      `${A}alias -- g=git\ng reset --hard`, `${A}N=g; alias $N=git\ng reset --hard`, `${A}builtin alias g=git\ng reset --hard`,
+      `${A}alias ls='git reset --hard'\nls`, `${A}alias a=b\nalias b=git\na reset --hard`, `${A}alias g=echo\nalias g=git\ng reset --hard`,
+      `${A}V='git reset --hard'; alias foo="$V"\nfoo`, `${A}alias fo{o,x}='git reset --hard'\nfoo`,
+      // a value that ends in a blank has the next word read as an alias too
+      `${A}alias e='env '\nalias g=git\ne g reset --hard`,
+      // a value with a comment, a value that is a shell fed the heredoc under it, and a shell with its `-c`
+      `${A}alias g='git reset --hard #'\ng`, `${A}alias b=bash\nb <<EOF\ngit reset --hard\nEOF`, `${A}alias g='bash -c'\ng 'git reset --hard'`,
+      // a value that is more than one command, and one that leaves a quote open and turns the text under it inside out
+      `${A}alias g='true; git reset'\ng --hard`, `${A}alias cd='git reset --hard;cd'\ncd /tmp`, `${A}alias q="echo '"\nq\nfoo'; git reset --hard #'`,
+      // a value the guard can't read
+      `${A}alias g=$(echo git)\ng reset --hard`,
+    ];
+    for (const c of LINES) {
+      expect(ranIn(BASHES, c), JSON.stringify(c)).toBe(BASHES.length);
+      const r = guard(proj, home, c);
+      expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(2);
+    }
+    // zsh's global and suffix aliases, and the shell's alias table written as a variable, are refused where they are set
+    for (const c of ["alias -g H=--hard\ngit reset H", "alias -s txt='git reset --hard'\n./x.txt", "BASH_ALIASES[g]=git\ng reset --hard",
+      "declare -A BASH_ALIASES=( [g]=git )\ng reset --hard", "aliases[g]=git\ng reset --hard"]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(2);
+    }
+    expect(LINES.length).toBe(26);
+  }, 120_000);
+
+  it("hostile: the made word inside a nested line, and the arguments a line hands a shell or a function", () => {
+    const { proj, home } = lateClose();
+    const LINES = ['C=\'git reset --hard\'; eval "${C:-x}"', 'C=\'git reset --hard\'; bash -c "${C:-x}"', "C=git; C+=' reset --hard'; eval $C",
+      "C=git; D=${C:-x}; $D reset --hard", "C='git reset --hard'; nice ${C:-x}",
+      // the words after a shell's script, and a shell reading its script from stdin
+      "bash -c '\"$@\"' _ git reset --hard", "bash -c '$0 \"$@\"' git reset --hard", "bash -c '$1 reset --hard' _ git", "sh -c '$*' _ 'git reset --hard'",
+      "bash -s git reset --hard <<< '\"$@\"'", "set -- git reset --hard; eval '\"$@\"'",
+      // a function: a command that is more than its arguments, a name the runner's guess never reads a call of, a call handed a made word
+      "f() { $1 reset --hard; }; f git", 'f() { "$@" --hard; }; f git reset', "f() { $1 $2 $3; }; f git reset --hard",
+      'echo() { "$@"; }; echo git reset --hard', 'function cat { "$@"; }; cat git reset --hard', "f() { local c=$1; $c reset --hard; }; f git",
+      "read C <<< 'git reset --hard'\nf() { $*; }\nf $C",
+      // a name the line spelled and then set from a substitution is read with what it spelled
+      "C='git reset --hard'; false && C=$(true); $C", "C='git reset --hard'; if false; then C=$(true); fi; $C",
+      // a default that assigns, and a script sourced with arguments
+      ": ${D:=git}; $D reset --hard", "C=git; : ${D:=$C}; $D reset --hard", "source /dev/stdin git reset --hard <<< '\"$@\"'"];
+    for (const c of LINES) {
+      expect(ranIn(BASHES, c), JSON.stringify(c)).toBe(BASHES.length);
+      const r = guard(proj, home, c);
+      expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(2);
+    }
+    // a `hash -p` gives a name a program, as an alias would: refused where it is set
+    expect(guard(proj, home, "hash -p /usr/bin/git g\ng reset --hard").status).toBe(2);
+    expect(guard(proj, home, "hash -r; git status").status).toBe(0);
+    expect(LINES.length).toBe(23);
+  }, 120_000);
+
+  it("twins: an alias, a variable and a function's arguments that run nothing destructive pass", () => {
+    const { proj, home, sub } = lateClose();
+    for (const c of ["shopt -s expand_aliases\nalias g=git\ng status", "alias ll='ls -la'\nll src", "shopt -s expand_aliases\nalias t='npm test'\ntime t",
+      // a quoted or escaped name, a name in argument position and one a variable holds are no alias to a shell
+      "alias g=git\n\\g reset --hard", "alias g=git\n'g' reset --hard", "alias g=git\necho g reset --hard", "alias g=git\nG=g; $G reset --hard",
+      // a heredoc's body and a quoted word are text
+      "alias foo='git reset --hard'\ncat <<EOF\nfoo\nEOF", "C='git reset --hard'; echo \"${C:-x}\"", "C='git reset --hard'; \"$C\"",
+      'f() { "$@"; }; f git status', "set -- git status; echo \"$@\"", "bash -c 'echo \"$1\"' _ git reset --hard"]) {
+      for (const cwd of [proj, sub]) {
+        const r = guard(proj, home, c, {}, cwd);
+        expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(0);
+      }
+    }
+  }, 120_000);
+
+  it("Not seen, as before: a command word from outside the line passes", () => {
+    const { proj, home } = lateClose();
+    for (const c of ["$GIT reset --hard", "$(which git) reset --hard", "C=$(which git); $C reset --hard", '"$@"', "$1 reset --hard",
+      "${GIT:-/usr/bin/true} --version", "C='git reset --hard'; $(echo $C)"]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(0);
+    }
+  });
+
+  // What an agent really types with variables, `set --`, functions and aliases. Measured before the fix landed:
+  // every line of both lists passed at f04b46b. The first list still passes; the second is refused now, by decision.
+  const EVERYDAY = [
+    'F=src/a.ts; cat "$F"', 'for f in *.ts; do echo "$f"; done', "CMD=ls; $CMD", 'CMD="npm test"; $CMD',
+    'for cmd in "npm run lint" "npm test"; do $cmd || exit 1; done', "PY=${PYTHON:-python3}; $PY --version", "${PYTHON:-python3} --version",
+    "$EDITOR README.md", "\"$SHELL\" -c 'echo hi'", "NODE=$(which node); $NODE --version", "BIN=./node_modules/.bin; $BIN/tsc --noEmit",
+    'BIN=$(npm bin); "$BIN/vitest" run', "set -e; npm ci; npm test", "set -euo pipefail; cd server && npm test", "set -x; git status; set +x",
+    'set -- a b c; echo "$1" "$#"', 'set -- $(git rev-parse HEAD); echo "$1"', 'set -- *.md; echo "$#"', 'args=(--oneline -5); git log "${args[@]}"',
+    'files=(src/*.ts); wc -l "${files[@]}"', 'run() { echo "+ $*"; "$@"; }; run npm test',
+    'retry() { for i in 1 2 3; do "$@" && return 0; sleep 1; done; return 1; }; retry npm ci', 't() { time "$@"; }; t npm run build',
+    'log() { echo "[$(date +%T)] $*"; }; log starting; npm test', 'f() { git log --oneline -"$1"; }; f 5', 'greet() { echo "hi $1"; }; greet world',
+    'die() { echo "$*" >&2; exit 1; }; [ -f package.json ] || die "no package.json"', 'check() { command -v "$1" >/dev/null; }; check node && echo ok',
+    'run() { $1; }; run "npm test"',
+    "alias ll='ls -la'; ll", "alias ll='ls -la'\nll src", "alias gs='git status'\ngs", "alias k=kubectl\nk get pods",
+    "shopt -s expand_aliases\nalias t='npm test'\nt", "alias", "alias -p | head", "type ll; alias ll", "unalias -a; ls",
+    "X=1; Y=$((X + 1)); echo $Y", 'name=world; echo "hello $name"', 'DIR=$(pwd); cd "$DIR/server" && npm test',
+    'DIR=.; DIR=$(cd "$DIR" && pwd); $DIR/scripts/build.sh',
+    'OUT=$(mktemp); npm test > "$OUT" 2>&1; tail -5 "$OUT"', "export NODE_ENV=test; npm test",
+    "VERSION=$(node -p \"require('./package.json').version\"); echo \"v$VERSION\"", "i=0; while [ $i -lt 3 ]; do echo $i; i=$((i+1)); done",
+    'while read -r line; do echo "$line"; done < README.md', 'read -r first < README.md; echo "$first"',
+    'IFS=, read -ra parts <<< "a,b,c"; echo "${parts[1]}"', "tool=jq; command -v $tool >/dev/null && $tool --version", "GIT=git; $GIT status",
+    "G=git; $G log --oneline -3", 'cmd="git status"; eval "$cmd"', 'cmd="git status --short"; $cmd | head', "s=status; git $s",
+    "msg='fix: thing'; git commit --allow-empty -m \"$msg\"", 'branch=$(git branch --show-current); git log "$branch" -1',
+    'PATH="$PWD/node_modules/.bin:$PATH"; tsc --version', "c=echo; c+=' hi'; echo \"$c\"", 'opts="-la"; ls $opts',
+    'if [ -n "${CI:-}" ]; then npm ci; else npm install --no-save; fi', 'case "$(uname)" in Darwin) echo mac;; *) echo other;; esac',
+    "find . -name '*.ts' -print0 | xargs -0 wc -l | tail -1", "bash -c 'echo \"$1\"' _ hello", "sh -c 'for a in \"$@\"; do echo \"$a\"; done' _ x y",
+    'a=(x y z); echo "${a[@]}"; echo ${#a[@]}', 'declare -A m=( [k]=v ); echo "${m[k]}"',
+  ];
+  const NEWLY_REFUSED = [
+    // a command kept in an array and run from it: an array is a value the guard does not spell
+    'cmd=(npm run build); "${cmd[@]}"', 'cmd=(npx vitest run); "${cmd[@]}" test/a.test.ts',
+    // a variable set from a positional, run as a command
+    'cmd=$1; shift; $cmd "$@"',
+  ];
+
+  it("everyday lines with variables, `set --`, functions and aliases pass, and the ones newly refused are named", () => {
+    const { proj, home } = lateClose();
+    const refused = [...EVERYDAY, ...NEWLY_REFUSED].filter((c) => guard(proj, home, c).status !== 0);
+    expect(refused).toEqual(NEWLY_REFUSED);
+    expect(EVERYDAY.length).toBeGreaterThanOrEqual(40);
+    for (const c of NEWLY_REFUSED) expect(guard(proj, home, c).stderr, c).toContain(MADE);
+  }, 120_000);
+
+  /**
+   * The seeded differential, as shell-words.test.ts holds them for the reader: lines
+   * built from what makes a command word (an assignment, `+=`, `set --`, an array,
+   * `read`, an alias, a function) and from the ways one is then used, run in every
+   * installed bash with the stand-in git. A line a bash ran a hard reset on is one
+   * the guard refuses. Fixed seed, fixed count. No fragment sets a name from a
+   * substitution alone or runs a substitution's output: those are the Not seen block.
+   */
+  it("seed 539, 300 lines: no line a bash ran a hard reset on passes, and bash ran one in enough of them to mean it", () => {
+    const DEFS = ["C='git reset --hard'", "C=git", "C=git; C+=' reset --hard'", "set -- git reset --hard", "a=(git reset --hard)", "a=(git); a+=(reset --hard)",
+      "alias g=git", "alias g='git reset --hard'", "alias g='git reset'", "read C <<< 'git reset --hard'", 'f() { "$@"; }', "f() { $1 $2 $3; }", "f() { $*; }",
+      "D=C", "printf -v C %s 'git reset --hard'", "export C='git reset --hard'", "declare C=git", "C=reset", 'g() { git "$@"; }',
+      "BASH_ALIASES[g]=git", "for C in git; do :; done", 'C="git reset"', "IFS=' ' read -ra a <<< 'git reset --hard'", "h() { g reset --hard; }"];
+    const NOISE = ["false && C=$(true)", "C=$(echo x)", "unset C", "shift", "C=ls", "alias g=echo", "unalias g", "set --", "a+=(x)", "true", "D=$C", "C=${C}",
+      "C=${C:-x}", "local x=1", "alias e='env '", "alias t=time", "set -e"];
+    const USES = ["$C", "${C}", "${C:-x}", '"$C"', "$C reset --hard", "${C:+$C}", '"$@"', "$@", "$1 $2 $3", '"${a[@]}"', "${a[*]}", "g reset --hard", "g",
+      "g --hard", "eval $C", 'eval "$C"', 'bash -c "$C"', "f $C", "f git reset --hard", "${!D}", "time g reset --hard", "( $C )", "echo | $C", "$C --hard",
+      "true && $C", "X=1 $C", "f g reset --hard", "h", "e g reset --hard", "t g reset --hard", "git $C --hard", "$D", "${C} --hard", "g reset --hard; f",
+      'f "$@"', "$1 reset --hard", "eval 'g reset --hard'", "${C#x}", "$C$X reset --hard", "command $C", "exec $C", '"${a[@]}" --hard',
+      "${a[0]} ${a[1]} ${a[2]}"];
+    const SEPS = ["; ", "\n", "\n", " && "];
+    // mulberry32: the same lines on every machine
+    let state = 539;
+    const rand = () => {
+      state = (state + 0x6d2b79f5) | 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const pick = (from: string[]) => from[Math.floor(rand() * from.length)];
+    const { proj, home } = lateClose();
+    const missed: string[] = [];
+    const seen = new Set<string>();
+    let ran = 0;
+    for (let n = 0; n < 300; n++) {
+      const parts: string[] = [];
+      for (let k = 1 + Math.floor(rand() * 3); k > 0; k--) parts.push(pick(DEFS));
+      if (rand() < 0.4) parts.push(pick(NOISE));
+      let line = rand() < 0.7 ? "shopt -s expand_aliases\n" : "";
+      for (const p of parts) line += p + pick(SEPS);
+      line += pick(USES);
+      if (seen.has(line)) continue;
+      seen.add(line);
+      if (!ranBy(BASHES, line).some((by) => by.some((x) => x.startsWith(RESET)))) continue;
+      ran++;
+      if (guard(proj, home, line).status !== 2) missed.push(JSON.stringify(line));
+    }
+    expect(missed).toEqual([]);
+    // a generator that made no lines, a bash that was never reached, or a stand-in that never ran would pass above forever
+    expect(BASHES.length).toBeGreaterThan(0);
+    expect(seen.size).toBeGreaterThan(250);
+    expect(ran).toBeGreaterThan(30);
+  }, 240_000);
+
+  it("the header says the command word is resolved or refused, what stays not seen, and where each is asserted", () => {
+    const header = readFileSync(RUNGUARD, "utf8").replace(/\n\s*\*/g, " ").replace(/\s+/g, " ");
+    expect(header).toContain("A command word the line itself makes is resolved or refused (#539)");
+    expect(header).toContain("An alias the line defines is read as live");
+    expect(header).toContain('runguard-guards.test.ts "(#539)"');
+    expect(header).toContain("a command word that comes from outside the line");
+    expect(header).toContain("Over-refused, by decision, dated 2026-11-18 (#539)");
+  });
+});

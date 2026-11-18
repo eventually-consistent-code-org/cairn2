@@ -441,6 +441,43 @@
  *   log $x`, `git stash push -m "$MSG"`). Asserted by runguard-guards.test.ts
  *   (#494), whose last rows hold the spelling against what bash really runs.
  *
+ *   A command word the line itself makes is resolved or refused (#539), never
+ *   passed as a program the guard doesn't know. Resolved, and judged as what
+ *   it runs: a shell alias. An alias the line defines is read as live, with
+ *   `shopt -s expand_aliases` or without, from where it is defined on: a bare
+ *   command word of that name is read as the alias's value as well, through
+ *   every value the name was given, a second alias, the word after `time` or
+ *   another wrapper, and the next word after a value that ends in a blank
+ *   (shell-words.mjs aliasReadings), so `alias g=git` over `g reset --hard`
+ *   is the hard reset, refused by name. The words as typed are judged too: a
+ *   shell with expansion off runs those. And a name the line spelled and
+ *   later set from a substitution is read with each value it spelled
+ *   (`C='git reset --hard'; false && C=$(true); $C`), and a name a default
+ *   that assigns gave a word is read with that word (`: ${D:=git}; $D reset
+ *   --hard`). Refused, since the
+ *   guard can't say what runs: a command word built from an operator on a
+ *   name the line assigned (`${C:-x}`, `${C#x}`, `${!C}`, zsh's `${=C}` and
+ *   `$=C`), from a `+=`, an array, a `read`, a `printf -v` or a `mapfile`; a
+ *   positional as the command word where the line sets the arguments (`set
+ *   -- ...`, the words after a `sh -c` script or a sourced file, a function's call, unless the
+ *   command is the arguments and nothing else, `"$@"` or `$1`, which the
+ *   runner's guess reads off the call, and the function's name is one a
+ *   guess is made for); a made word handed to a function the line defines;
+ *   an alias whose value is more than one plain command or leaves a quote
+ *   open, one the guard can't read (`alias g=$(...)`, a brace list in the
+ *   name, zsh's `-g` and `-s`), a `hash -p`, which gives a name a program as
+ *   an alias would, and the shell's alias table written as a
+ *   variable any way but `BASH_ALIASES[name]=value`. Asserted by
+ *   runguard-guards.test.ts "(#539)", against bash 3.2 and 5.3 with a
+ *   stand-in git and with seeded lines, and by shell-words.test.ts "(#539)".
+ *   A claim, measured 2026-11-18 on this machine: the Bash tool's own shell
+ *   (bash 5.3.20, the line run through `eval`) has expand_aliases on, so an
+ *   alias is live on the line after it with no `shopt`; zsh 5.9 `-c` expands
+ *   no alias a line of the same script defined. Over-refused, by decision,
+ *   dated 2026-11-18 (#539): a command kept in an array and run from it
+ *   (`cmd=(npm test); "${cmd[@]}"`), and a variable set from a positional run
+ *   as a command (`cmd=$1; $cmd`).
+ *
  *   Not seen, dated 2026-11-05 (#494; the guard reads what a line spells, and
  *   each line below is pinned by runguard-guards.test.ts (#494) "Not seen"):
  *   the value of a variable the line never assigns -- the session's
@@ -452,7 +489,11 @@
  *   since with no value it is a bare push (runguard-sidedoors.test.ts #501).
  *   a command word only the shell can work out (`C=$(which git); $C reset
  *   --hard`, `$GIT reset --hard`), which is the substitution-output line
- *   above: there is no command to read the row from.
+ *   above: there is no command to read the row from. That is a command word
+ *   that comes from outside the line -- the environment, a substitution's
+ *   output (`$(echo $C)` too), a top-level `"$@"` -- and one the line itself
+ *   makes is resolved or refused (#539, above). Pinned by
+ *   runguard-guards.test.ts "(#539)" "Not seen".
  *   dated 2026-11-05 (#521, pinned by runguard-guards.test.ts "(#521)"): a
  *   command more than three runner guesses in, past eight bare words each
  *   (`foo w1 ... w30 git reset --hard`), since a guess is no nest and refusing
@@ -521,7 +562,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { defaultBranches, projectKey, readShipGateStamp, shipGateMismatch, worktreeKey } from "./lib.mjs";
 import {
-  MAX_NEST, RUNNER_HOPS, SHELLS, UNREADABLE, argCommands, assignVars, commandName, evalCommandString, freshGuess,
+  ARG_SAFE, MAX_NEST, RUNNER_HOPS, SHELLS, UNREADABLE, WRAPPERS, aliasDefs, aliasReadings, argCommands, assignVars, commandName, evalCommandString, freshGuess, setsArgs,
   fedStdin, holdsBraceList, leftOpen, lineVars, movesStdin, overBudget, pagerCommands, partedOver, printedText, quoteWord, readBudget, runnerCommands,
   scriptLines, scriptSource, seedVars, shellCommandString, shellSegments, spellWords, tooDeep, toolCommandLines, unreadWhy, unwrap,
 } from "./shell-words.mjs";
@@ -579,6 +620,17 @@ const BREAKER = await import("./breaker.mjs").catch(() => null);
  * a blank under some locale; and a line holding a NUL, which bash drops from a
  * script it reads. Asserted: runguard-guards.test.ts "(#533)", and against real
  * bash and zsh by shell-words.test.ts "(#533)", the last with seeded lines.
+ * A line a shell rejects is refused unread too (#616): a redirect with no file
+ * after it at a newline, an operator or the line's end, whose target is never
+ * taken from the next command; and an operator or a parenthesis inside a list
+ * assignment (`a=( >`, `a=( x ; y )`, `a=( x(N) )`), where bash reports a syntax
+ * error, drops the rest of that line and runs the next one, so `a=( >` over `git
+ * reset --hard` ran the reset past every guard. Asserted:
+ * runguard-guards.test.ts "(#616)", and against bash 3.2 and 5.3 by
+ * shell-words.test.ts "(#616)", the last with seeded lines. Over-refused, by
+ * decision, dated 2026-11-18: a parenthesis in a list that zsh reads as a glob
+ * qualifier or a bash with extglob on reads as a pattern (`a=( *(N) )`, `a=(
+ * !(x) )`), since a bash without the option rejects the line.
  */
 const READ = {
   redirects: true, subshells: true, comments: true, substitutions: true, heredocs: true,
@@ -592,6 +644,10 @@ const GUESS = { ...READ, guess: true };
 // stay as typed: pathWord and wholeTree read them per folder the command may
 // stand in.
 const SPELL = { read: READ };
+
+// And how this guard spells a command's own words (#539): with every value the line
+// spelled for a name it later set from a substitution, each judged as a reading.
+const SPELL_WORDS = { kept: true };
 
 // Why a line a shell is fed goes unread (#530), for refuseUnread.
 const FEED_UNREAD = "feeds a shell text another command makes, which the guard can't read";
@@ -692,6 +748,23 @@ const REPEATS = new Set(["while", "until", "for", "select", "repeat", "function"
 // A lone word before `(`: `name () { ...; }` defines a function.
 const FUNC_NAME = /^[A-Za-z_][\w.:-]*$/;
 
+// A word that is the shell's arguments, one of them, or the run from one on, and nothing else (#539): `$@`, `$*`, `$1`, `${@}`, `${@:2}`, quoted or not.
+const ONE_ARG = /^\$(?:[@*1-9]|\{(?:[@*](?::[0-9]+)?|[1-9][0-9]*)\})$/;
+
+// Names a call to which is not read by the runner's guess (#539): a function the line defines under one keeps no `"$@"` readable.
+const unguessed = (name) => HARMLESS.has(name) || ARG_SAFE.has(name) || WRAPPERS.has(name) || SHELLS.has(name)
+  || /^(?:git|gh|curl|wget|eval|source|\.|alias|osascript)$/.test(name);
+
+// The builtins whose words are assignments too (#539).
+const DECLARES = /^(?:declare|typeset|local|export|readonly)$/;
+
+// Why a command word the line itself makes can't be read (#539), for refuseMade.
+const MADE_BY = Object.freeze({
+  value: "is built from a variable this line sets in a way the guard can't spell (an operator on it, `+=`, an array, `read`)",
+  args: "is one of the arguments this line sets (`set --`, the words after a shell's script, a function's call)",
+  alias: "is a shell alias this line defines in a way the guard can't follow",
+});
+
 // Variables
 
 // The call being judged -- its payload and project -- for the breaker's row (#358). Set once, in Main.
@@ -716,9 +789,21 @@ let CALL = { payload: null, projectDir: process.cwd() };
  * the CDPATH and GIT_ENV values the line sets (undefined: unset).
  * Recurses into `sh -c '<script>'` style wrappers.
  */
-function readLine(line) {
+function readLine(line, known = null) {
   const out = { invs: [], steps: [], unordered: /\$\(|`/.test(line), moves: [], repeats: false,
-    cdpaths: [], envSets: Object.fromEntries(GIT_ENV.map((k) => [k, []])), deep: false, ghAliases: new Map() };
+    cdpaths: [], envSets: Object.fromEntries(GIT_ENV.map((k) => [k, []])), deep: false, ghAliases: new Map(),
+    // #539 -- what the line itself makes a command word from: its shell aliases, each
+    // name with every value it was given (`known`: the ones a first read found), the
+    // bare command words read before any alias had that name, whether it sets the
+    // shell's arguments or defines a function, the positionals standing as a command
+    // word, and `made`, the first command word the guard can't resolve
+    aliases: new Map([...(known ?? [])].map(([name, values]) => [name, [...values]])), unaliased: new Set(), reread: false,
+    setsArgs: false, defines: [], argWords: [], made: null };
+  const defineAlias = (name, value) => {
+    if (!out.aliases.has(name)) out.aliases.set(name, []);
+    if (!out.aliases.get(name).includes(value)) out.aliases.get(name).push(value);
+    if (out.unaliased.has(name)) out.reread = true;
+  };
   const walk = (text, depth, inherit) => {
     if (out.deep) return; // nothing more is read of a line the reader gave up on (#321)
     // #315 -- a pager variable's value (PAGER=, GIT_PAGER= ...) runs once the
@@ -752,6 +837,16 @@ function readLine(line) {
         out.unordered = true;
         out.repeats = true;
       }
+      // #539 -- a function's body runs with the arguments of each call the line makes
+      const defined = seg.op === "(" && seg.words.length === 1 && FUNC_NAME.test(seg.words[0]) ? seg.words[0]
+        : seg.reserved.includes("function") ? seg.reserved[seg.reserved.indexOf("function") + 1] ?? "" : null;
+      if (defined !== null) out.defines.push(commandName(defined));
+      // #539 -- the segment as typed, and as each alias the line has defined so far makes
+      // it: an alias is read as live whether or not the line turns expansion on, and the
+      // typed words are judged too, since a shell with expansion off runs those
+      const aliased = aliasReadings(seg, out.aliases, READ);
+      if (aliased.unread) out.made ??= { word: aliased.unread, how: "alias" };
+      if (aliased.word && !out.aliases.has(aliased.word)) out.unaliased.add(aliased.word);
 
       // #494 -- the words spelled through what the line assigned before anything
       // reads them, one reading per value a loop gave a word; what can't be spelled
@@ -761,16 +856,57 @@ function readLine(line) {
       const stepsRead = [];
       const foldSteps = () => out.steps.splice(firstStep).forEach((moves, k) => { stepsRead[k] ||= moves; });
       // (#597: a `{name}` before a redirect is read both ways by the reader, which hands on a line of segments for each)
-      for (const { words: spelled, wild, open } of spellWords(seg, vars, { wild: inherit.wild })) {
+      const readings = [seg, ...aliased.segs].flatMap((form) => spellWords(form, vars, { ...SPELL_WORDS, wild: inherit.wild }).map((r) => ({ ...r, form })));
+      for (const { words: spelled, wild, open, made, args, form } of readings) {
         foldSteps();
         // Assignments and wrappers come off the front, flag values and all, so
         // `/usr/bin/sudo -u root git reset --hard` is still git (#270) -- and
         // in any letter case: a Mac runs `GIT` and `/usr/bin/Git` as git (#300)
         const { words, assigns, wrappers, dirs: wrapDirs } = unwrap(spelled, READ);
         const cmd = commandName(words[0]);
+        // #539 -- a command word the line itself makes and the reader can't spell is no
+        // unknown program: an operator on a name the line assigned, a `+=`, an array, a
+        // `read`; and a positional, where the line sets the arguments (`set --`, the
+        // words after a `sh -c` script, a function's call), which is settled once the
+        // whole line is read
+        // (`command -v "$1"` looks a name up and runs nothing)
+        const looksUp = wrappers.some((x) => x.name === "command" && x.args.some((a) => /^-[A-Za-z]*[vV]/.test(a)));
+        if (looksUp || !words.length) {
+          // no command word to make
+        } else if (made.has(words[0])) out.made ??= { word: words[0], how: "value" };
+        else if (args.has(words[0])) {
+          if (inherit.args) out.made ??= { word: words[0], how: "args" };
+          else out.argWords.push({ word: words[0], whole: words.length === 1 && ONE_ARG.test(words[0]) });
+        }
+        // and a call to a function the line defines hands it its words: one the reader
+        // can't spell there is one the function's `"$@"` runs unread
+        const handed = out.defines.includes(cmd) ? words.slice(1).find((w) => made.has(w)) : undefined;
+        if (handed !== undefined) out.made ??= { word: handed, how: "value" };
+        if (cmd === "set" && setsArgs(words)) out.setsArgs = true;
+        if (assigns.some((a) => /^argv(?:\[.*\])?\+?=/.test(a))) out.setsArgs = true;
+        // #539 -- an alias the line defines, kept for every command after it; one the
+        // guard can't read (a value only the shell works out, zsh's `-g` and `-s`, which
+        // no command word shows) is refused where it is defined
+        if (cmd === "alias") {
+          const { defs, odd } = aliasDefs(words);
+          for (const [name, value] of defs) {
+            // (a name holding a brace list or a pattern is several names, or another one)
+            if (odd || wild.has(`${name}=${value}`) || /[{}*?[\]$`"'\\]/.test(name)) out.made ??= { word: `alias ${name}=${value}`, how: "alias" };
+            else defineAlias(name, value);
+          }
+        }
+        // a `hash -p PATH NAME` makes NAME run the program at PATH, as an alias would
+        if (cmd === "hash" && words.slice(1).some((w) => /^-[A-Za-z]*p/.test(w))) out.made ??= { word: words.join(" "), how: "alias" };
+        // and the shell's alias table written as a variable: bash's BASH_ALIASES, zsh's aliases
+        for (const a of [...assigns, ...(DECLARES.test(cmd) ? words.slice(1) : [])]) {
+          const table = /^(BASH_ALIASES|aliases|galiases|saliases)(?:\[([^\]]+)\]=([^]*)|\+?=[^]*|\[[^]*)$/.exec(a);
+          if (!table) continue;
+          if (table[2] !== undefined && !/^[gs]/.test(table[1]) && !wild.has(a)) defineAlias(table[2], table[3]);
+          else out.made ??= { word: a, how: "alias" };
+        }
         // git's own env -C applies to it alone (see invTargets); anything
         // else's -- a `bash -c` -- is where its commands run
-        noteFolders(out, seg, words, assigns, cmd === "git" ? [] : wrapDirs);
+        noteFolders(out, form, words, assigns, cmd === "git" ? [] : wrapDirs);
         // every prefix assignment rides along (#467: a `HR=... bash -c 'git
         // --config-env=alias.hr=HR hr'` reads HR); envChoices picks the GIT_ENV ones
         const env = {
@@ -781,15 +917,17 @@ function readLine(line) {
           wild: new Set([...inherit.wild, ...wild]),
           // #530 -- what this command reads on stdin is a pipe or text, so a shell it
           // runs that reads stdin is fed what this line can't show it (`... | sh -c sh`)
-          fed: Boolean(inherit.fed || out.moved || piped || pipedBefore || fedStdin(seg)),
+          fed: Boolean(inherit.fed || out.moved || piped || pipedBefore || fedStdin(form)),
           // #592 -- the folders of the git commands this line is carried by, outermost
           // first, and the carried lines being read around it
           gitDirs: inherit.gitDirs ?? [],
           carrying: inherit.carrying ?? new Set(),
+          // #539 -- the line gave this shell its arguments: an eval keeps its shell's
+          args: Boolean(inherit.args),
         };
         // #593 -- an `exec` with a feed and no command re-points the line's own stdin:
         // a shell reading stdin anywhere after it reads that, and is refused unread
-        if (movesStdin(seg, words, wrappers)) out.moved = true;
+        if (movesStdin(form, words, wrappers)) out.moved = true;
         // #521 -- one depth with every guard, and a line past it is refused unread:
         // before this, a shell string past the depth was never read, and passed
         const nested = pagerCommands(assigns, words);
@@ -810,12 +948,17 @@ function readLine(line) {
           // #593 -- and so is what it reads through a process substitution on stdin, a
           // descriptor the line opened, or a group's redirect (scriptLines)
           const docs = script ? []
-            : scriptLines(from, seg, piped ? fedBy(piped, vars, inherit) : pipedBefore || inherit.fed || out.moved ? null : [],
+            : scriptLines(from, form, piped ? fedBy(piped, vars, inherit) : pipedBefore || inherit.fed || out.moved ? null : [],
               (body) => substitutionText(body, vars, inherit));
           if (docs === null) { out.deep = true; out.why = FEED_UNREAD; return; }
           if ((script || docs.length) && depth >= MAX_NEST) { out.deep = true; return; }
-          if (script) walk(script, depth + 1, env);
-          else if (docs.length) for (const doc of docs) walk(doc, depth + 1, { ...env, fed: false });
+          // #539 -- the words after a `-c` script, and the bare words of a shell reading
+          // stdin, are the arguments its script runs with: the line's own
+          const at = script ? words.indexOf(script, 1) : -1;
+          const given = script ? at < 0 || at + 1 < words.length
+            : SHELLS.has(cmd) ? words.slice(1).some((w) => !/^[-+]/.test(w)) : words.length > 2; // `source FILE ARG`
+          if (script) walk(script, depth + 1, { ...env, args: given });
+          else if (docs.length) for (const doc of docs) walk(doc, depth + 1, { ...env, fed: false, args: given });
           else out.steps.push(true); // a script file, or stdin the guard can't see: anything at all
           continue;
         }
@@ -864,7 +1007,7 @@ function readLine(line) {
             const fresh = inner.filter((line) => freshGuess(family, line, hops));
             for (const line of fresh) walk(line, depth + 1, { ...env, hops: hops + 1, family });
           }
-          out.steps.push(alias ? writesFile(seg) : !HARMLESS.has(cmd) || writesFile(seg));
+          out.steps.push(alias ? writesFile(form) : !HARMLESS.has(cmd) || writesFile(form));
           continue;
         }
 
@@ -896,7 +1039,7 @@ function readLine(line) {
           open,
         };
         resolveAlias(inv);
-        out.steps.push(movesRefs(inv) || writesFile(seg));
+        out.steps.push(movesRefs(inv) || writesFile(form));
         out.invs.push(inv);
         // #592 -- the command lines this one carries, off the tables the harness
         // guard reads (git-effects.mjs carriedCommands): an option's value git runs
@@ -925,6 +1068,16 @@ function readLine(line) {
     flush();
   };
   walk(line, 0, { assigns: [], cleared: false, vars: new Map(), wild: new Set() });
+  // #539 -- an alias defined after a command word of its name was read (an eval in a
+  // loop runs the later line first): the line is read once more, every alias known
+  if (out.reread && !known && !out.deep) return readLine(line, out.aliases);
+  // #539 -- a positional as the command word is the line's own where the line sets the
+  // arguments. A function's call is read by the runner's guess, whole and word by word,
+  // so in a function only a command that is more than its arguments is unread
+  // (`f() { $1 reset --hard; }; f git`); `"$@"` alone is the call the guess reads.
+  const read = out.defines.length > 0 && !out.defines.some(unguessed);
+  const own = out.argWords.find((a) => out.setsArgs || (out.defines.length > 0 && !(read && a.whole)));
+  if (own) out.made ??= { word: own.word, how: "args" };
   // #522 -- spent on the last command, unwrap stopped with words unread and nothing has looked since
   if (overBudget(READ.budget)) out.deep = true;
   return out;
@@ -2128,6 +2281,19 @@ function refuseUnread(why) {
 }
 
 /**
+ * The refusal for a command word the line itself makes and the guard can't
+ * resolve (#539): `made` is readLine's, the word and how it came to be. No
+ * session escape: the guard never learned what the word runs.
+ */
+function refuseMade({ word, how }) {
+  const shown = word.length > 80 ? `${word.slice(0, 77)}...` : word;
+  refuse([
+    `cairn run guard: the command \`${shown}\` ${MADE_BY[how]}, so what it runs can't be judged.`,
+    "  write the command out where it runs, and the guard can judge it.",
+  ], undefined, { effect: "unread", reason: "a command word the line itself makes" });
+}
+
+/**
  * Judges one command line (a readLine result) that starts in the folder
  * `start`, and exits 2 on the first refusal: every git invocation in it,
  * at every place it may act (#306), against each rule in turn. `ctx`
@@ -2143,6 +2309,8 @@ function judgeLine(line, start, ctx) {
   // #321, #522 -- a line past what the reader reads holds commands the guard
   // never saw; fail closed rather than let the unread part run
   if (line.deep) refuseUnread(line.why);
+  // #539 -- a command word the line made and the guard could not resolve is no unknown program
+  if (line.made) refuseMade(line.made);
   // #306 -- where each git command may run: every folder the line can cd
   // to, and every GIT_DIR / GIT_WORK_TREE / GIT_COMMON_DIR it can set
   const places = line.invs.length ? linePlaces(where, start) : [];
