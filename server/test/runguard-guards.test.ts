@@ -6340,7 +6340,7 @@ describe("run guard: a command kept as text that the shell reads again as code i
     "node -e 'const s = \"`a`\"; console.log(s.replace(/`/g, \"\"))'", "jq -r '.scripts | to_entries[] | \"\\(.key): `\\(.value)`\"' package.json", "awk -F'`' '{print $2}' README.md",
     "tmux send-keys 'echo $(date)' Enter", "x='$(date)'; echo \"${#x}\"", "trap 'echo \"done at $(date)\"' EXIT", "export PS1='\\u@\\h $(git branch --show-current) \\$ '",
     "echo 'price: 5$'", "grep -n 'foo$' f", "printf -v msg '%s' 'use $(pwd)'; echo \"$msg\"", "sed -n '/^```/,/^```/p' README.md", "git commit -m 'chore: bump `foo` to 1.2.3'",
-    "echo 'never run $(git reset --hard) by hand'", "echo 'export PATH=\"$(brew --prefix)/bin:$PATH\"' >> setup.sh", "read -p 'Continue? [y/N] $ ' ans",
+    "echo 'never run $(git reset --hard) by hand'", "git commit -m 'docs: `git reset --hard` kept as text is refused in a value'", "echo 'export PATH=\"$(brew --prefix)/bin:$PATH\"' >> setup.sh", "read -p 'Continue? [y/N] $ ' ans",
     "find . -regex '.*\\.ts$' -newer f", "git log -S'$(' --oneline -3", "alias today='echo $(date)'",
   ];
 
@@ -6363,9 +6363,9 @@ describe("run guard: a command kept as text that the shell reads again as code i
   // What the rule costs, by decision (the owner's ruling, 2026-11-18): each line is
   // harmless, and is refused because the guard can't tell it from one that is not.
   const OVER_REFUSED = ["PAT='$('; grep -nF \"$PAT\" f", "re='^foo$'; grep -E \"$re\" f", "x=\"total: 5$\"; echo \"$x\"", "d='$'; echo \"${d}HOME\"", "t='`'; echo \"$t\"",
-    "git commit -m 'docs: $(git reset --hard) in a value is refused'", "make 'NOTE=`git reset --hard` is refused'"];
+    "MSG='docs: $(git reset --hard) in a value is refused'; git commit -m \"$MSG\"", "NOTE='`git reset --hard` is refused'; echo \"$NOTE\""];
 
-  it("over-refused, by decision: a piece the shell holds and nobody can read, and a refused command kept as text in another program's argument", async () => {
+  it("over-refused, by decision: a piece the shell holds and nobody can read, and a refused command kept as text in a value the shell keeps", async () => {
     const { proj, home } = fixture();
     const at = standIns();
     const statuses = await guardMany(proj, home, OVER_REFUSED);

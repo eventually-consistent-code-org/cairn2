@@ -2110,7 +2110,26 @@ where bash reports a syntax error and then runs the line under it. An
 everyday list (`a=(x y)`, `files=( $(ls) )`) passes; a list holding a
 zsh glob qualifier or an extglob pattern (`a=( *(N) )`) is refused with
 it, by decision (asserted by the same four suites, "(#616)", the first
-against bash 3.2 and 5.3). A guard
+against bash 3.2 and 5.3). A command the line keeps as text is read
+where bash would read it a second time (#630): bash evaluates some
+strings twice (arithmetic on a stored value, a `read` target's
+subscript, the `PS4` prompt, `eval` of a value), so a `$(…)` or a
+backtick pair inside single quotes, after a backslash, in `$'…'` or in
+a quoted heredoc has its body judged as one more command of the line.
+`x='a[$(git status)]'; echo $((x))` passes; the same line holding a
+hard reset is refused. An argument of a program (`echo 'use $(pwd)'`,
+`grep -n '$(' f`, a commit message, a `gh` body, a `cat <<'EOF'`
+message) is left alone while nothing hands that program's output back
+to the shell. Two things are over-refused, by decision (the owner's
+ruling, 2026-11-18): a value that ends in a `$` or holds a `$(` or a
+backtick that never closes (`re='^foo$'`, `PAT='$('`), since a later
+word could join it into a command nobody read, and a refused command
+written inside `$( )` or backticks in a value the shell keeps
+(`MSG='… $(git reset --hard) …'`); write the pattern or the message on
+the command itself. Not judged, by the decision that a
+guard reads what a line spells: a piece another command prints or a
+file hands back (asserted by the same four suites, "(#630)", the first
+against bash 3.2 and 5.3 with seeded lines). A guard
 that breaks lets the command through rather than blocking work.
 
 It judges git by **effect**, not by a list of spellings. Every git

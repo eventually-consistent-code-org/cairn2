@@ -84,7 +84,14 @@
  *   reads it (#533). Asserted: writeguard.test.ts, "a
  *   redirect inside a nested shell", "(#584)" for the open line and "(#533)"
  *   for the last two sentences, and writeguard.test.ts "(#616)" for the
- *   rejected line. A script
+ *   rejected line. And #630: a substitution the line keeps as text (single
+ *   quotes, a backslash, `$'...'`, a quoted heredoc) is read as a command line
+ *   too, since bash reads some strings twice (arithmetic on a value, a prompt,
+ *   eval): `x='a[$(echo x > src/x.ts)]'; echo $((x))` is the write. An
+ *   argument of a program whose output the shell does not take back is left alone, and a
+ *   piece nobody can read, in a word the shell holds, is refused unread
+ *   (`x='a[$('`). The rule and what it leaves not seen are the reader's
+ *   (shell-words.mjs, shellSegments). Asserted: writeguard.test.ts "(#630)". A script
  *   a shell reads through a descriptor the line opened (`exec 3<<< '...'; sh
  *   <&3`, `0>&3`) or from the redirect of a group or a function call around
  *   it (`{ sh; } <<< '...'`) is read like a here-string of its own (#593,

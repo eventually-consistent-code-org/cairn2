@@ -631,6 +631,33 @@ const BREAKER = await import("./breaker.mjs").catch(() => null);
  * decision, dated 2026-11-18: a parenthesis in a list that zsh reads as a glob
  * qualifier or a bash with extglob on reads as a pattern (`a=( *(N) )`, `a=(
  * !(x) )`), since a bash without the option rejects the line.
+ * A command kept as text is judged where a second read would run it (#630). bash
+ * reads some strings twice -- arithmetic on a stored value (`x='a[$(cmd)]'; echo
+ * $((x))`, `[[ $x -eq 0 ]]`, `let x`), a target's subscript (`read 'a[$(cmd)]'`),
+ * a prompt (`PS4='$(cmd)'; set -x`), eval of a value -- and nobody has the whole
+ * list, so the reader goes by the text and not the road: a `$(...)`, backtick pair
+ * or `${ cmd; }` the line keeps as text (single quotes, a backslash, `$'...'`, a
+ * quoted heredoc, pieces joined in one word) has its body read as one more command
+ * of the line, and this guard judges it like any other. `x='a[$(git status)]';
+ * echo $((x))` passes and the same line with `git reset --hard` is refused. Left
+ * alone: an argument of a program (`echo 'use $(pwd)'`, `grep -n '$(' f`, `git
+ * commit -m '$(git reset --hard)'`, pinned since #257) while nothing hands that
+ * program's output back to the shell: a word the shell hands over is no word it
+ * reads twice. And PROMPT_COMMAND's value is a command line, read like a pager's.
+ * Refused unread: a piece nobody can read in a word the shell holds (`x='a[$('`,
+ * `d='$'`). Asserted: runguard-guards.test.ts "(#630)", and against bash 3.2 and
+ * 5.3 by shell-words.test.ts "(#630)", the last with seeded lines.
+ * Over-refused, by decision, dated 2026-11-18 (#630), each pinned by
+ * runguard-guards.test.ts "(#630)" "over-refused": a value that ends in a `$` or
+ * holds an opener with no close (`re='^foo$'`, `PAT='$('`, `x="total: 5$"`, a lone
+ * backtick), and a refused command written inside `$( )` or backticks in a value
+ * the shell keeps (`MSG='docs: $(git reset --hard) is refused'; git commit -m
+ * "$MSG"`): write the message on the command itself, which is read as before.
+ * Not seen, dated 2026-11-18 (#630, by the decision that the guard reads what a
+ * line spells; pinned by runguard-guards.test.ts "(#630)" "Not seen"): a piece no
+ * word of the line spells -- a `$` another command prints (`d=$(printf '\44')`),
+ * text a file hands back (`echo '...' > f; read x < f`) -- and a function or alias
+ * the session already holds under a program's name.
  */
 const READ = {
   redirects: true, subshells: true, comments: true, substitutions: true, heredocs: true,

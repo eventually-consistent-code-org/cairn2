@@ -231,6 +231,8 @@ const PARTED = {
   // #616 -- a line a shell rejects: what bash runs after it is no reading the reader makes
   target: "has a redirect with no file after it, which a shell rejects",
   list: "has an operator or a parenthesis inside a list assignment (`name=( ... )`), which bash rejects before it runs the next line",
+  // #630 -- a piece of a substitution kept as text, in a word the shell holds: joined to a later piece it is a command nobody read
+  kept: "keeps a `$(`, a backtick or a `$` as text that never closes, in a word the shell holds and can read again as code",
 };
 
 /**
@@ -606,6 +608,124 @@ function ansiQuoted(body, stop = "'") {
   return { text, end: i };
 }
 
+// Text the line keeps as text, and the shell reads again as code (#630)
+
+// What the shell itself runs, so that it holds the words it is given: a later
+// word of the line can join one of them, and the shell can read the whole again.
+// bash's builtins that take words, and zsh's. A name missing here reads as a
+// program, whose kept substitutions are still read; only a piece is let by.
+const SHELL_HELD = new Set([".", "source", "eval", "read", "readarray", "mapfile", "declare", "typeset", "local", "export", "readonly",
+  "let", "set", "unset", "shift", "trap", "getopts", "wait", "alias", "unalias", "bind", "complete", "compgen", "compopt", "enable", "hash",
+  "return", "exit", "break", "continue", "cd", "pushd", "popd", "dirs", "shopt", "ulimit", "umask", "kill", "jobs", "fg", "bg", "disown",
+  "fc", "history", "help", "times", "caller", "integer", "float", "autoload", "functions", "zmodload", "vared", "emulate", "setopt",
+  "unsetopt", "zstyle", "bindkey", "sched", "nameref", "private", "zparseopts", "coproc", "select"]);
+
+// A prompt string spells `$` and a backtick by their octal codes too: bash decodes
+// `\044(cmd)` in PS4 and under `${x@P}` and then runs it (measured 2026-11-18, bash 3.2.57 and 5.3.20).
+const PROMPT_CODED = /\\0?44|\\140/;
+const PROMPT_CODES = /\\0?44|\\140/g;
+
+// How many openers with no close one word is searched for a later whole substitution (#522's lesson: no scan per opener).
+const KEPT_TRIES = 32;
+
+/**
+ * The command substitutions a stretch of text holds, for a shell that reads the
+ * text again as code (#630): { bodies: [{ body, arith }], unread }. Every `$(...)`,
+ * backtick pair, `$((...))` and `${ cmd; }` in it, found flat, since nobody knows
+ * which quoting the second read keeps: a backslash in front hides nothing. `kept`
+ * says which characters of a word the line kept as text and `lives` where its live
+ * expansions stand (read already, and skipped); with neither, all of `text` is
+ * kept text (a quoted heredoc's body). `unread` marks a piece nobody can read: an
+ * opener with no close, and a `$` with nothing after it. `joined` marks one the word
+ * itself completes as the shell expands it, so that the command is handed a whole
+ * substitution nobody read: a kept `$` with a live expansion right after it
+ * (`'a[$'"$q"`), and a kept body part of which the shell fills in first.
+ */
+function keptFinds(text, kept = null, lives = []) {
+  const bodies = [];
+  let unread = false;
+  let joined = false;
+  let live = 0;
+  let tries = KEPT_TRIES;
+  const push = (body, from, to, arith = false) => {
+    if (kept) for (let k = from; k < to; k++) if ((text[k] === "$" || text[k] === "`") && !kept[k]) { joined = true; return; }
+    bodies.push({ body, arith });
+  };
+  for (let i = 0; i < text.length && tries > 0; i++) {
+    while (live < lives.length && lives[live][1] <= i) live++;
+    if (live < lives.length && lives[live][0] <= i) { i = lives[live][1] - 1; continue; }
+    const c = text[i];
+    const n = text[i + 1];
+    if (c === "`") {
+      const end = closeTick(text, i + 1);
+      if (end >= text.length) { unread = true; tries--; continue; }
+      push(text.slice(i + 1, end).replace(/\\([`\\$])/g, "$1"), i + 1, end);
+      i = end;
+      continue;
+    }
+    if (c !== "$") continue;
+    if (n === "(") {
+      const end = closeParen(text, i + 2);
+      if (end >= text.length) { unread = true; tries--; i++; continue; }
+      const inner = text.slice(i + 2, end);
+      const arith = text[i + 2] === "(";
+      push(arith ? inner.replace(/^\((.*)\)$/s, "$1") : inner, i + 2, end, arith);
+      i = end;
+      continue;
+    }
+    if (n === "{" && funsubAt(text, i + 2)) {
+      const end = closeFunsub(text, i + 2);
+      if (end >= text.length) { unread = true; tries--; i++; continue; }
+      push(text.slice(i + 3, end), i + 3, end);
+      i = end;
+      continue;
+    }
+    if (!kept) continue;
+    // a `$` the shell left as text with nothing after it (`$$` is the shell's own id), or with an expansion right after it
+    if (i === text.length - 1) unread ||= !(i > 0 && text[i - 1] === "$" && !kept[i - 1]);
+    else if (kept[i] && (n === "$" || n === "`") && !kept[i + 1]) joined = true;
+  }
+  if (tries <= 0) unread = true;
+  return { bodies, unread, joined };
+}
+
+/** keptFinds for one word of a line, or null for a word that keeps nothing a second read would run. */
+function keptIn(word, spans, lives) {
+  if (!word.includes("$") && !word.includes("`") && !PROMPT_CODED.test(word)) return null;
+  const first = new Array(word.length);
+  for (const [a, b, k] of spans) for (let i = a; i < b; i++) first[i] ??= k;
+  const found = keptFinds(word, first.map((k) => k === "'"), lives);
+  if (PROMPT_CODED.test(word)) {
+    found.bodies.push(...keptFinds(word.replace(PROMPT_CODES, (m) => (m === "\\140" ? "`" : "$"))).bodies);
+  }
+  return found.bodies.length || found.unread || found.joined ? found : null;
+}
+
+/**
+ * Who holds a segment's words (#630): { kind, cmdAt }, `cmdAt` the command word's
+ * index in seg.words. `held` -- the shell does: an assignment alone, a builtin that
+ * takes words (SHELL_HELD), a function the line defines, arithmetic, a command word
+ * the shell fills in, a `printf -v`. `inert` -- a command that only prints or
+ * searches its arguments (ARG_SAFE). `shell` -- a shell, whose line the guards read
+ * themselves. `test` -- `[[`, `[` and `test`, which evaluate an operand (`-v
+ * 'a[...]'`) and store none. `program` -- anything else.
+ */
+function wordHolder(seg, funcs, read) {
+  const held = { kind: "held", cmdAt: Infinity };
+  if (seg.arith) return held;
+  const { words: w } = unwrap(seg.words, read);
+  const cmdAt = seg.words.length - w.length;
+  if (!w.length || cmdAt < 0 || seg.words[cmdAt] !== w[0]) return held;
+  if (funcs.has(w[0]) || expansions(w[0], seg.quotes?.[cmdAt] ?? null).length) return { kind: "held", cmdAt };
+  const name = commandName(w[0]);
+  if (SHELL_HELD.has(name)) return { kind: "held", cmdAt };
+  if (SHELLS.has(name)) return { kind: "shell", cmdAt };
+  if (name === "[[" || name === "[" || name === "test") return { kind: "test", cmdAt };
+  if (!ARG_SAFE.has(name)) return { kind: "program", cmdAt };
+  const stores = (name === "printf" || name === "print") && w.slice(1).some((a) => /^-[a-zA-Z]*[vz]/.test(a));
+  return { kind: stores ? "held" : "inert", cmdAt };
+}
+
 /**
  * Splits a shell command line into simple-command segments, each
  * { words, quotes, reserved, redirects, heredocs: [{ delim, body, quoted }],
@@ -749,6 +869,10 @@ function ansiQuoted(body, stop = "'") {
  *                  and a quoted name, one apart from its operator and one glued to
  *                  more text are words to every bash. Asserted against bash 3.2 and
  *                  5.3 by shell-words.test.ts "(#597)", the last with seeded lines.
+ *   flows          what the line prints comes back to the shell: it is the body of a
+ *                  substitution an assignment or a builtin takes. Set only by the
+ *                  reader, on such a body (#630): text a printing command keeps is
+ *                  then read like any other command's.
  *
  * A quote, a `${` or a substitution the line never closes marks the line unread
  * (#581, #582, #584): a `deep` segment whose `open` names what was open stands in
@@ -791,6 +915,52 @@ function ansiQuoted(body, stop = "'") {
  * script on stdin: a redirect with no target outside a list assignment and outside
  * a substitution ends the script, and bash runs nothing after it; zsh 5.9 runs
  * nothing of a script holding `a=( >` or `echo x >`, and takes `a=( x ; y )` whole.
+ *
+ * A substitution the line keeps as text is read as a command line too (#630), with
+ * substitutions on. The shell reads some strings a second time -- arithmetic on a
+ * value, a target's subscript (`read 'a[...]'`), a prompt, eval, and roads nobody
+ * has listed -- and a `$(...)` kept as text runs then. So the rule is by what the
+ * text is, never by the road. In a word's text, a quoted heredoc's body and the
+ * escaped part of an unquoted one or of a `${...}`, every `$(...)`, backtick pair,
+ * `$((...))` and `${ cmd; }` that the line kept as text (single quotes, a
+ * backslash, `$'...'`, pieces joined in one word) has its body queued like a live
+ * one, found flat: a backslash inside the text hides nothing, and a prompt's octal
+ * `\044(` and `\140` count. The body is judged, the line is not refused for holding
+ * one: `x='a[$(git status)]'; echo $((x))` hands on a `git status`. One place is
+ * left alone: an argument of a program, or what one is fed -- a word the shell
+ * hands over and does not hold (`printf -v` and an operand of `[[`, `[` or `test`
+ * are the shell's) -- while nothing takes the program's output back to the shell:
+ * its pipe leads only to programs, no group or function of the line prints it on,
+ * and it stands in no substitution whose output the shell keeps (`flows`). `echo
+ * 'use $(pwd)'`, `grep -n '$(' f`, `git commit -m '$(git reset --hard)'` (pinned
+ * to pass since #257) and a `git commit -m "$(cat <<'EOF' ... EOF)"` read as
+ * before; `x=$(echo '...')` and `echo '...' | { read x; ...; }` are read.
+ *
+ * A piece nobody can read marks the line unread, by the PARTED sentence `kept`,
+ * where the shell holds the word: an assignment, a word in front of the command, a
+ * loop's list, a list assignment, the words of a builtin that takes them
+ * (SHELL_HELD), of a function the line defines or of a command word the shell fills
+ * in. A piece is an opener with no close (`x='a[$('`) and a `$` kept or left with
+ * nothing after it (`d='$'`, `d=$`). As a program's argument a piece is let by
+ * (`sed -n '/\$(/p' f`, `[[ $f =~ \.ts$ ]]`): a program hands no word back for a
+ * later one to join, and a kept body outside a held word is read as a runner's
+ * guess is, so one that is no whole line marks nothing. A piece the word
+ * itself completes as the shell expands it -- a kept `$` with an expansion right
+ * after it (`'a[$'"$q"`), a kept body part of which the shell fills in first
+ * (`'$('"$c"' x)'`) -- hands the command a whole substitution nobody read: the line
+ * is marked wherever the shell reads the result, so in a held word, in an operand
+ * of `[[`, `[` or `test`, and where the output comes back to the shell. A runner's
+ * guess is not marked. Asserted against bash 3.2 and 5.3 by shell-words.test.ts
+ * "(#630)": each road with a stand-in git, and seeded lines (seed 630).
+ *
+ * Not seen, dated 2026-11-18 (#630, by the decision that the guard reads what a
+ * line spells; pinned by runguard-guards.test.ts "(#630)" "Not seen"): a piece no
+ * word of the line spells, so that no text of the line holds the substitution --
+ * the `$` printed by another command (`d=$(printf '\44')`, `printf -v d '\44'`),
+ * and text a file hands back (`echo '...' > f; read x < f`). And a function or an
+ * alias the session already holds under a program's name: a name the line does not
+ * define is read as a program (a dated claim, 2026-11-18: a non-interactive bash
+ * starts with no functions but the ones its environment exports).
  */
 export function shellSegments(command, read = {}, depth = 0) {
   const budget = read.budget ?? null;
@@ -825,6 +995,24 @@ export function shellSegments(command, read = {}, depth = 0) {
   let onto0 = false; // the `>` being read has a 0 in front of it: `0>&3` (#593)
   let whole = null; // a process substitution that is the whole of the word being read, as typed (#593)
   let bangs = false; // the `>` being read took a `!` as zsh takes it; to bash that `!` is its target (#591, #616)
+  // #630 -- text the line keeps as text and a second read would run. `lives` is where
+  // the word being read holds its live expansions; `kept` what this command's words
+  // keep (keptFinds, each with its word's index, -1 for what the command is fed and -2
+  // for text inside a `${...}`); `owned` which substitutions stand in which of its
+  // words; `ledger` both, for every command of the line, judged once the line is read.
+  let lives = [];
+  let kept = [];
+  let owned = [];
+  let subFrom = 0;
+  const ledger = [];
+  let flowing = false; // a group's or a function's output goes somewhere the reader does not follow
+  let listed = false; // inside a list assignment, whose words the shell holds
+  const live = (len) => lives.push([(cur ?? "").length, (cur ?? "").length + len]);
+  // a `${...}` holds its own quoting: a `$(` or backtick escaped in it is kept text of a value
+  const keptBrace = (text) => {
+    if (!read.substitutions || !/\\[$`]/.test(text)) return;
+    kept.push({ bodies: keptFinds(text.replace(/\\([$`])/g, "$1")).bodies, unread: false, word: -2 });
+  };
 
   // #593 -- what one redirect read from: onto stdin it feeds the command, onto
   // any other descriptor it is kept for the `<&N` or /dev/fd/N that reads it later
@@ -833,7 +1021,16 @@ export function shellSegments(command, read = {}, depth = 0) {
     else opens.push({ fd, ...source });
   };
   const pushWord = () => {
-    if (cur === null) return;
+    if (cur === null) { subFrom = subs.length; return; }
+    // #630 -- what this word keeps as text, and the substitutions that stand in it
+    if (read.substitutions && next !== "heredoc") {
+      const where = next === "word" ? words.length : -1;
+      const found = keptIn(cur, spans, lives);
+      if (found) kept.push({ ...found, word: where });
+      if (subs.length > subFrom) owned.push({ from: subFrom, to: subs.length, word: where });
+    }
+    lives = [];
+    subFrom = subs.length;
     if (next === "redirect") redirects.push(boundNames(cur, spans));
     else if (next === "dup") {
       if (!DESCRIPTOR.test(cur)) redirects.push(boundNames(cur, spans));
@@ -842,7 +1039,7 @@ export function shellSegments(command, read = {}, depth = 0) {
     } else if (next === "heredoc") {
       const doc = { delim: cur, body: "", quoted };
       heredocs.push(doc);
-      pending.push({ doc, strip });
+      pending.push({ doc, strip, kept });
       quoted = false;
       if (fd !== null) opens.push({ fd, doc });
     } else if (next === "herestring") {
@@ -904,11 +1101,24 @@ export function shellSegments(command, read = {}, depth = 0) {
       bangs = false;
     }
     const at = commandStart(words);
-    if (words.length || redirects.length) {
+    const pushed = words.length > 0 || redirects.length > 0;
+    if (pushed) {
       segs.push({ words: words.slice(at), quotes: quotes.slice(at), reserved: words.slice(0, at), redirects, heredocs,
         herestrings, inputs, op, ...(read.arith ? { arith: true } : {}), ...(feeds.length ? { feeds } : {}) });
       if (budget && !read.guess) budget.segments++;
     }
+    // #630 -- what this command keeps as text is judged once the whole line is read: who
+    // holds a word depends on the command, and on where its output goes after it
+    if (read.substitutions && (kept.length || owned.length || heredocs.length)) {
+      ledger.push({ seg: pushed ? segs.at(-1) : null, index: segs.length - 1, at, kept, owned, listed: listed || lists.length > 0 });
+    }
+    // a group's output piped or redirected on, a coprocess, and an `exec` that moves the
+    // shell's own output: what a command inside prints may come back to the shell
+    if ((at >= words.length && words.length > 0 && (op === "|" || op === "|&" || redirects.length > 0))
+      || words.slice(0, at).includes("coproc") || (words[at] === "exec" && redirects.length > 0)) flowing = true;
+    listed = lists.length > 0;
+    kept = [];
+    owned = [];
     // #593 -- a redirect with no command of its own is a group's: `{ bash; } <<< '...'`,
     // `(bash) < <(...)`, `done <<EOF`. It feeds whatever reads stdin inside the group, and
     // the reader keeps no track of which commands those are, so it is kept for the line.
@@ -973,6 +1183,7 @@ export function shellSegments(command, read = {}, depth = 0) {
       if (arith) ariths.add(subs.length);
       subs.push(body);
     }
+    live(end + 1 - i);
     cur = (cur ?? "") + command.slice(i, end + 1);
     i = end + 1;
   };
@@ -1066,6 +1277,7 @@ export function shellSegments(command, read = {}, depth = 0) {
     // $$ -- the shell's own id, one name: its second `$` opens nothing (#581).
     // Before, `echo $${a; git reset --hard` read as a brace to the end of the line.
     if (c === "$" && n === "$") {
+      live(2);
       cur = (cur ?? "") + "$$";
       i += 2;
       continue;
@@ -1084,6 +1296,9 @@ export function shellSegments(command, read = {}, depth = 0) {
     if (c === '"') {
       let s = "";
       const escaped = []; // where an escape left a character the shell keeps literal
+      const base = (cur ?? "").length;
+      // #630 -- a live expansion's place in the word, by where its text starts in `s`
+      const lit = (from) => lives.push([base + from, base + s.length]);
       i++;
       while (i < command.length && command[i] !== '"') {
         const d = command[i];
@@ -1105,6 +1320,7 @@ export function shellSegments(command, read = {}, depth = 0) {
           if (command[i + 2] === "(") ariths.add(subs.length); // "$((...))", quoted (#556)
           subs.push(command.slice(i + 2, end));
           s += command.slice(i, end + 1);
+          lit(s.length - (end + 1 - i));
           i = end + 1;
           continue;
         }
@@ -1112,6 +1328,7 @@ export function shellSegments(command, read = {}, depth = 0) {
           const end = closeTick(command, i + 1);
           subs.push(command.slice(i + 1, end).replace(/\\([`\\$])/g, "$1"));
           s += command.slice(i, end + 1);
+          lit(s.length - (end + 1 - i));
           i = end + 1;
           continue;
         }
@@ -1120,7 +1337,9 @@ export function shellSegments(command, read = {}, depth = 0) {
           const end = braceEnd(i + 2, true);
           const text = command.slice(i, end + 1);
           if (read.substitutions) for (const body of heredocBodies(text)) subs.push(body);
+          keptBrace(text);
           s += text;
+          lit(s.length - text.length);
           i = end + 1;
           continue;
         }
@@ -1144,6 +1363,8 @@ export function shellSegments(command, read = {}, depth = 0) {
       if (end >= command.length) noteOpen("a ${");
       const text = command.slice(i, end + 1);
       if (read.substitutions) for (const body of heredocBodies(text)) subs.push(body);
+      keptBrace(text);
+      live(text.length);
       cur = (cur ?? "") + text;
       i = end + 1;
       continue;
@@ -1194,7 +1415,7 @@ export function shellSegments(command, read = {}, depth = 0) {
       // so each substitution in one runs: queue its body like one on the
       // line (#322). A quoted delimiter keeps the body literal.
       while (pending.length) {
-        const { doc, strip: tabs } = pending.shift();
+        const { doc, strip: tabs, kept: fed } = pending.shift();
         const start = i + 1;
         let k = start;
         for (;;) {
@@ -1212,6 +1433,15 @@ export function shellSegments(command, read = {}, depth = 0) {
             doc.body = command.slice(start, done ? k : command.length);
             data += doc.body.length;
             if (!doc.quoted && read.substitutions) for (const body of heredocBodies(doc.body)) subs.push(body);
+            // #630 -- a quoted body is kept text whole, and an unquoted one keeps what it escapes:
+            // either is what the command it feeds is handed, like a word of its own
+            if (read.substitutions && doc.quoted) {
+              const found = keptFinds(doc.body);
+              if (found.bodies.length || found.unread) fed.push({ ...found, word: -1 });
+            } else if (read.substitutions && /\\[$`]/.test(doc.body)) {
+              fed.push({ bodies: keptFinds(doc.body.replace(/\\([$`])/g, "$1")).bodies, unread: false, word: -1 });
+            }
+            subFrom = subs.length;
             i = nl < 0 ? command.length : nl;
             break;
           }
@@ -1341,6 +1571,7 @@ export function shellSegments(command, read = {}, depth = 0) {
       endSeg(op);
       if (group) {
         segs.push({ words: [], quotes: [], reserved: [")"], redirects: [], heredocs: [], herestrings: [], inputs: [], op });
+        flowing = true; // #630 -- a subshell's output piped on
       }
       i += op.length;
       continue;
@@ -1374,6 +1605,54 @@ export function shellSegments(command, read = {}, depth = 0) {
     budget.chars += Math.max(0, command.length - data);
     if (overBudget(budget)) { segs.push(deepSegment()); return segs; }
   }
+  // #630 -- text the line keeps as text, judged now that the line is read. A kept
+  // substitution's body is one more body to read, unless it is a plain argument of a
+  // command that only prints or searches and nothing takes that output back to the
+  // shell (`runsFree`); a piece nobody can read marks the line unread where the shell
+  // holds its word. `free` is the substitutions whose output lands in a program's own
+  // arguments: what their bodies print is not the shell's to read again.
+  const free = new Set();
+  const guessed = new Set();
+  if (ledger.length) {
+    const own = segs.slice();
+    const holders = new Map();
+    const holder = (seg) => {
+      if (!holders.has(seg)) holders.set(seg, wordHolder(seg, funcs, read));
+      return holders.get(seg);
+    };
+    const taken = Boolean(read.flows) || flowing || funcs.size > 0;
+    const runsFree = (index, hops = 0) => {
+      const seg = own[index];
+      if (!seg || taken || hops > 64) return false;
+      const { kind } = holder(seg);
+      if (kind === "held" || (hops > 0 && kind === "shell") || seg.redirects.some((r) => r.startsWith(">("))) return false;
+      return seg.op === "|" || seg.op === "|&" ? runsFree(index + 1, hops + 1) : true;
+    };
+    for (const e of ledger) {
+      const who = e.seg && !e.listed ? holder(e.seg) : { kind: "held", cmdAt: Infinity };
+      const loose = e.seg !== null && runsFree(e.index);
+      for (const f of e.kept) {
+        // a word in front of the command (an assignment, a loop's list) is the shell's; what a command is fed goes where its arguments go
+        const held = f.word !== -2 && (who.kind === "held" || (f.word >= 0 && f.word - e.at < who.cmdAt));
+        // a program's own arguments are no word of the shell's: with its output going nowhere the
+        // shell reads, nothing reads them twice (`git commit -m '$(...)'`, pinned since #257)
+        if (f.word !== -2 && !held && loose && who.kind !== "test") continue;
+        for (const b of f.bodies) {
+          if (b.arith) ariths.add(subs.length);
+          // outside a held word a body is read like a runner's guess: one that is no whole line is let by
+          if (!held) guessed.add(subs.length);
+          subs.push(b.body);
+        }
+        // a piece is refused where the shell holds the word; one the word itself completes,
+        // wherever the shell reads the result: a test's operand, and output that comes back
+        if ((f.unread && held) || (f.joined && (held || who.kind === "test" || !loose))) part(PARTED.kept);
+      }
+      if (!loose || who.kind === "held") continue;
+      for (const o of e.owned) {
+        if (o.word >= 0 && o.word - e.at >= who.cmdAt) for (let k = o.from; k < o.to; k++) free.add(k);
+      }
+    }
+  }
   // an unread segment stands in for the tail the line never closed, and says what was open
   if (unclosed) {
     if (budget) budget.open ??= unclosed;
@@ -1401,7 +1680,10 @@ export function shellSegments(command, read = {}, depth = 0) {
       segs.push(deepSegment());
       break;
     }
-    for (const seg of shellSegments(body, ariths.has(k) ? { ...plain, arith: true } : plain, depth + 1)) segs.push(seg);
+    // #630 -- `flows`: what this body prints comes back to the shell, unless it lands in a program's own arguments
+    const inner = { ...plain, ...(ariths.has(k) ? { arith: true } : {}), ...(guessed.has(k) ? { guess: true } : {}),
+      flows: Boolean(read.flows) || !free.has(k) };
+    for (const seg of shellSegments(body, inner, depth + 1)) segs.push(seg);
   }
   // #593 -- what the line opened and what its groups are fed reach every command
   // on it, the bodies of its substitutions too: a `<&3` reads what `exec 3<<<`
@@ -2419,6 +2701,8 @@ const PAGER_VARS = new Map([
   ["GIT_EXTERNAL_DIFF", null], ["GIT_SSH_COMMAND", null], ["GIT_SSH", null], ["GIT_ASKPASS", null], ["SSH_ASKPASS", null],
   ["GIT_PROXY_COMMAND", null],
   ["LESSOPEN", /^\|\|?-?/], ["LESSCLOSE", null],
+  // #630 -- what an interactive bash runs before each prompt: `PROMPT_COMMAND='cmd' bash -i <<< :`
+  ["PROMPT_COMMAND", null],
 ]);
 
 // man's short options that take a value (man-db's and BSD man's), so a P

@@ -3334,7 +3334,12 @@ describe("a substitution the line keeps as text is read as the command a second 
       const hits = ranMarker(line, RESET);
       if (which === "all" || NEW_BASH) expect(hits, `bash never ran: ${JSON.stringify(line)}`).toBeGreaterThan(0);
       if (hits > 0) ran++;
-      for (const name of missedBy(line, RESET)) missed.push(`${name}: ${JSON.stringify(line)}`);
+      // a variable whose value is a command line is handed on by pagerCommands, as every guard reads one (PROMPT_COMMAND)
+      const carried = (shellSegments(line, RUN) as Seg[]).some((seg) => {
+        const u = unwrap(seg.words) as { words: string[]; assigns: string[] };
+        return pagerCommands(u.assigns, u.words).includes(RESET);
+      });
+      if (!carried) for (const name of missedBy(line, RESET)) missed.push(`${name}: ${JSON.stringify(line)}`);
     }
     expect(missed).toEqual([]);
     expect(BASHES_616.length).toBeGreaterThan(0);
@@ -3379,8 +3384,12 @@ describe("a substitution the line keeps as text is read as the command a second 
       "X='$(git status)' echo hi", "echo ${x:=a[\\$(git status)]}"]) {
       expect(lines(line), line).toContain("git status");
     }
-    // and any other program's argument: read, never refused for a piece that can't be
+    // any other program's argument is the same: a word the shell hands over, pinned to pass for git since #257
     for (const line of ["git commit -m 'fix: handle $(git status) in parser'", "sed -n '/$(git status)/p' f", "node -e 'console.log(\"$(git status)\")'", "make 'X=$(git status)'"]) {
+      expect(lines(line), line).not.toContain("git status");
+    }
+    // but where its output comes back, and as an operand a test evaluates, it is read
+    for (const line of ["x=$(sed -n '/$(git status)/p' f)", "[[ -v 'a[$(git status)]' ]]", "test -v 'a[$(git status)]'"]) {
       expect(lines(line), line).toContain("git status");
     }
   });
