@@ -338,23 +338,31 @@ describe("sed's own write command is read by sed's grammar (#619)", () => {
     expect(await wrong(f, ["sed '1e date' in.txt", "sed -n '$e echo done' in.txt"], 0)).toEqual([]);
   }, 60_000);
 
-  it("a script the reader cannot read to its end: refused when a word or the script names a protected path, passed otherwise", async () => {
+  it("a script the reader cannot read to its end: its own words are judged, and with a w or an e in it every word of the command", async () => {
     const f = fixture();
     expect(await wrong(f, [
-      // an unknown command, an `s` that never closes, a group left open
-      "sed -n 'k' hooks/hooks.json",
-      "sed -n 's/a/b' .claude/settings.json",
-      "sed -n '1{p' hooks/hooks.json",
+      // the script names a protected path: after a w, or as a word of its own
       "sed -n 'k;w hooks/hooks.json' in.txt",
       "sed -n 'k w hooks/hooks.json' in.txt",
       "sed -n 'k;s|a|b|w .claude/settings.json;p' in.txt",
       "sed -n 'k hooks/hooks.json' in.txt",
+      // the script holds a w or an e, the letters a sed writes or runs by, and a word of the command is protected
+      "sed -n 'k;w' hooks/hooks.json",
+      "sed -n 'k;e' .claude/settings.json",
+      "sed 's/[^/]*$/e/' hooks/hooks.json",
+      "sed -n 'k;1w' -- hooks/hooks.json",
     ], 2)).toEqual([]);
     expect(await wrong(f, [
       "sed -n 'k' in.txt",
       "sed -n 's/a/b' src/x.ts",
       "sed -n '1{p' README.md",
       "sed -n 'k;w /tmp/out.txt' in.txt",
+      // no w and no e anywhere in the script: no sed writes or runs by it, however it reads it, so the file is read
+      "sed -n 'k' hooks/hooks.json",
+      "sed -n 's/a/b' .claude/settings.json",
+      "sed -n '1{p' hooks/hooks.json",
+      "sed 's/[^/]*$//' hooks/hooks.json",
+      "sed -n \"${FROM},${TO}p\" hooks/scripts/guard.mjs",
     ], 0)).toEqual([]);
   }, 60_000);
 
