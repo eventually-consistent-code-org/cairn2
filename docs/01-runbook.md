@@ -2182,6 +2182,47 @@ hook script; its signal: the refusal text on stderr. Asserted:
 "(#456)", pushes made from a plain shell with every harness variable
 stripped.
 
+**When the gate's own script is broken** (the owner's ruling, 2026-11-17,
+#603). The hook used to refuse a push on one signal, its script exiting
+2, and let everything else through. An audit that day measured what that
+meant: with the script overwritten by one line of garbage, or with a URL
+line put at its top, node threw, the hook exited 0 and the push went
+through, so any write that merely broke the script switched the gate
+off. The hook now tells a script that ran and decided from one that
+never ran. It hands the script a run id and reads one line back: the
+allow line under that id with exit 0 lets the push go, the refuse line
+with exit 2 refuses it in the run guard's words, as before. Anything
+else is a gate that never ran, and the push is refused: node missing
+from `PATH`, the script file missing, a syntax error, a missing or
+broken module it imports, an empty file, a file of comments, a script
+that exits early or is killed, a status that is neither verdict's. The
+message goes to stderr, where git shows it:
+`cairn pre-push: the push gate's script did not load, so this push is refused`,
+then what was seen
+(node's own error stays above it), then the repair: re-run
+`cairn-setup <harness> --git-hooks`, and `cairn-setup <harness> --check`
+says what is installed. `--check` names which block the hook carries
+(the current one, or the fail-open one from before #603, which lags) and
+reads the copied script and its imports back against the ones setup
+installs, so a broken copy is named there. A re-run moves an installed
+fail-open hook to the current text, script first and hook last, so a
+half-finished install leaves the old hook over the new script and never
+the reverse. Asserted: `server/test/gitlayer.test.ts` "(#603)", each
+case the installed hook file run the way git runs it, beside an intact
+control.
+
+What that does not change, dated 2026-11-17. A person's way past a
+broken gate is git's own `--no-verify`, which the message names
+(asserted: `server/test/setup.test.ts` "(#603)"). An error the script catches
+while it is judging (git not answering within its timeout) still lets
+the push through and says so on stderr, by ADR 0016: that script ran.
+And the hook tells corruption from a verdict, nothing more. A copy of
+the script replaced by working code, a program that reads the run id,
+prints the allow line and exits 0, passes, and so does an imported
+module replaced by one that still exports every name. Stopping a write
+into that folder is the harness guard's zone and the sandbox recipe's
+row (`docs/sandbox.md`), not the hook's.
+
 What no local layer sees: `git push --no-verify` skips every pre-push
 hook, as does a clone whose config never got the `hooksPath`. The only
 layer that survives `--no-verify` is a rule at the host, and that is a
@@ -2516,7 +2557,13 @@ sentence is: a guard fails open, on its own error and when the platform
 can't run it. That is a claim about the harness, read 2026-11-06 (#528).
 It corrects this section's earlier "the platform fails closed", dated
 2026-10-14 from the 2.1.299 changelog (#371). The four guards cancel at
-30 seconds, still failing open (#568).
+30 seconds, still failing open (#568). The git layer's `pre-push` hook
+is not one of the four and no longer follows them on one point: a gate
+script that does not load refuses the push (#603, "When the gate's own
+script is broken" above). A guard that fails open costs one unjudged
+tool call in a session something else is watching; a push gate that
+fails open is switched off by whatever breaks its file, and a person
+at a broken gate has git's `--no-verify` as the way past.
 
 One more hook worth knowing, on the advisory side rather than the
 refusing side: the **loop check** notices when the same tool is called

@@ -742,7 +742,11 @@ from the checkout, or the service's ruleset can name the agent (ADR
 31.5: the script folder is zoned, an agent-run install needs the owner,
 a shared hooks folder refuses the install, and the hook applies the
 force rule (#492, #497, #503, #508). The gate and its script then moved
-under the git common directory, out of a checkout's reach (#558).
+under the git common directory, out of a checkout's reach (#558). The
+hook then stopped reading a script that never ran as an allowed push:
+the script answers under a run id the hook hands it, and no answer (a
+syntax error, a missing file or module, no node) refuses the push with
+the repair (#603; asserted: `server/test/gitlayer.test.ts`).
 
 The breaker is the other shared library: the one call every refuser
 makes to append its row and, while a batch run is live, count toward the

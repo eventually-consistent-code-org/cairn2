@@ -750,6 +750,28 @@ describe("a gate script that never ran refuses the push; one that ran and decide
     expect(readdirSync(tmp)).toEqual([]);
   });
 
+  it("the block is POSIX sh: run under dash where the machine has one, it allows, refuses and reads a broken script the same way", () => {
+    const dash = ["/bin/dash", "/usr/bin/dash"].find((p) => existsSync(p));
+    if (!dash) return; // no dash here: /bin/sh ran every other case
+    const g = gated();
+    const under = () => {
+      const r = spawnSync(dash, [g.hook, "origin", g.bare], {
+        cwd: g.proj, encoding: "utf8", timeout: 20000, env: plainEnv(g.home),
+        input: `refs/heads/main ${g.head} refs/heads/main ${g.old}\n`,
+      });
+      return { status: r.status, stderr: r.stderr ?? "" };
+    };
+    const refused = under();
+    expect(refused.status, refused.stderr).toBe(1);
+    expect(refused.stderr).toContain(REFUSED);
+    stamp(g.proj, g.home, g.head);
+    const allowed = under();
+    expect(allowed.status, allowed.stderr).toBe(0);
+    expect(allowed.stderr).toBe("");
+    writeFileSync(g.script, "");
+    expectNeverRan(under(), "dash, emptied");
+  });
+
   it("hostile: a NODE_OPTIONS in the pusher's environment that node cannot load neither switches the gate off nor locks the owner out: the script still judges", () => {
     const g = gated();
     const env = { NODE_OPTIONS: "--require /nonexistent/cairn-gl/preload.cjs" };
