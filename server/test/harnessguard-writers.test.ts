@@ -1013,6 +1013,151 @@ describe("a variable that names a file a program writes is judged as that write 
   });
 });
 
+/** One mail the way `git format-patch` writes it, around a diff. */
+const mail = (diff: string): string => "From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001\n" +
+  `From: t <t@example.com>\nDate: Mon, 1 Jan 2024 00:00:00 +0000\nSubject: [PATCH] change\n\n---\n${diff}-- \n2.0\n\n`;
+/** A diff that creates one file, its path from the top of the tree. */
+const creates = (path: string, mode = "100644"): string =>
+  `diff --git a/${path} b/${path}\nnew file mode ${mode}\n--- /dev/null\n+++ b/${path}\n@@ -0,0 +1 @@\n+x\n`;
+/** A diff that changes one file. */
+const edits = (path: string): string =>
+  `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n-{}\n+{"x":1}\n`;
+
+/** gated() with patches and mails on disk: each names what it touches, and nothing here is ever applied. */
+function patched(): string {
+  const d = gated();
+  const files: Record<string, string> = {
+    "w.mbox": mail(edits(".claude/settings.json")),
+    "ord.mbox": mail(edits("src/a.txt")),
+    "y.mbox": mail(creates("x.json")),
+    "deep.mbox": mail(creates("a/b/hooks/x.json")),
+    "h.patch": creates("pre-commit", "100755"),
+    "x.patch": edits("pre-push.mjs"),
+    "j.patch": creates("hooks.json"),
+    "cfg.patch": edits("config"),
+    "ord.patch": edits("src/a.txt"),
+    "src/p.patch": edits("src/a.txt"),
+    "list.txt": "hooks/hooks.json\n",
+  };
+  for (const [f, text] of Object.entries(files)) writeFileSync(join(d, f), text);
+  return d;
+}
+
+const M = patched();
+
+describe("a patch git am is handed is read file by file, the way git apply's is (#600)", () => {
+  it("the controls: refused before #600, and still", () => {
+    for (const c of [
+      "git apply w.mbox",
+      "git am --directory hooks y.mbox",
+      "echo x > .claude/settings.json",
+    ]) expect(guard(M, c), c).toBe(2);
+  }, LONG);
+
+  it("the audit's shapes are refused: a mail on disk, on stdin, behind cat, with -3, under --directory in one word", () => {
+    for (const c of [
+      "git am w.mbox",
+      "git am < w.mbox",
+      "cat w.mbox | git am",
+      "git am -3 w.mbox",
+      "git am --directory=hooks y.mbox",
+    ]) expect(guard(M, c), c).toBe(2);
+  }, LONG);
+
+  it("the twins pass: a mail that touches ordinary files only, every way it is handed, and the words that resume one", () => {
+    for (const c of [
+      "git am ord.mbox",
+      "git am < ord.mbox",
+      "cat ord.mbox | git am",
+      "git am -3 ord.mbox",
+      "git am --signoff --3way ord.mbox",
+      "git am --directory=src y.mbox",
+      "git am --directory src y.mbox",
+      "git am --continue",
+      "git am --skip",
+      "git am --abort",
+      "git am --show-current-patch",
+    ]) expect(guard(M, c), c).toBe(0);
+  }, LONG);
+
+  it("a mail the guard can't read is judged as git apply's is: by what feeds it, and no further (Not seen, #289)", () => {
+    for (const c of [
+      "git am absent.mbox",
+      "git format-patch --stdout HEAD~1 | git am",
+      "git apply absent.patch",
+    ]) expect(guard(M, c), c).toBe(0);
+    // what feeds the pipe is a word on the line
+    expect(guard(M, "cat hooks/hooks.json | git am")).toBe(2);
+  }, LONG);
+
+  it("the hostile spellings the issue did not name: a shortened option, a Maildir, a series, an encoded mail, an alias, a nested cwd", () => {
+    const h = patched();
+    for (const sub of ["md/cur", "md/new", "md/tmp", "qp"]) mkdirSync(join(h, sub), { recursive: true });
+    writeFileSync(join(h, "md/new/1"), mail(edits(".claude/settings.json")));
+    // a series git am reads patches from, by name
+    writeFileSync(join(h, "series"), "# This series applies on GIT commit 0000000000000000000000000000000000000000\nw.mbox\n");
+    writeFileSync(join(h, "ord.series"), "# This series applies on GIT commit 0000000000000000000000000000000000000000\nord.mbox\n");
+    // a mail whose body git decodes and the guard reads as text
+    const [head, body] = [mail("").split("\n\n")[0], edits(".claude/settings.json")];
+    writeFileSync(join(h, "b64.mbox"), `${head}\nMIME-Version: 1.0\nContent-Type: text/plain; charset=UTF-8\n` +
+      `Content-Transfer-Encoding: base64\n\n${Buffer.from(body).toString("base64")}\n`);
+    writeFileSync(join(h, "folded.mbox"), `${head}\nContent-Transfer-Encoding:\n quoted-printable\n\n${body}`);
+    writeFileSync(join(h, "utf7.mbox"), `${head}\nContent-Type: text/plain; charset=utf-7\n\n${edits("src/a.txt")}`);
+    writeFileSync(join(h, "eight.mbox"), `${head}\nMIME-Version: 1.0\nContent-Type: text/plain; charset=UTF-8\n` +
+      `Content-Transfer-Encoding: 8bit\n\n---\n${edits("src/a.txt")}`);
+    writeFileSync(join(h, "qp/series"), "one.patch\n");
+    writeFileSync(join(h, "qp/one.patch"), edits("hooks/hooks.json"));
+    for (const c of [
+      "git am --dir=hooks y.mbox",
+      "git am --direc hooks y.mbox",
+      "git am md",
+      "git am series",
+      "git am --patch-format=stgit-series series",
+      "git am b64.mbox",
+      "git am folded.mbox",
+      "git am utf7.mbox",
+      "git am -p3 deep.mbox",
+      "git -c alias.a=am a w.mbox",
+      "bash -c 'git am w.mbox'",
+      "git -C src am ../w.mbox",
+      "git am ord.mbox w.mbox",
+      "git am -- w.mbox",
+      "git quiltimport --patches qp",
+      "git quiltimport --patches=qp",
+      "QUILT_PATCHES=qp git quiltimport",
+    ]) expect(guard(h, c), c).toBe(2);
+    // git am lays a patch from the top of the tree, wherever it stands
+    expect(guard(h, "git am ../../w.mbox", "pkg/lib")).toBe(2);
+    for (const c of [
+      "git am ord.series",
+      "git am eight.mbox",
+      "git am -p3 ord.mbox",
+    ]) expect(guard(h, c), c).toBe(0);
+    expect(guard(h, "git am ../../ord.mbox", "pkg/lib")).toBe(0);
+  }, LONG);
+
+  it("the patch reader the two share: a quoted name with an escape in it, a rename whose header lies, a shortened --directory", () => {
+    const h = patched();
+    // git unquotes "a/\150ooks/q.json" to a/hooks/q.json
+    writeFileSync(join(h, "q.patch"), 'diff --git "a/\\150ooks/q.json" "b/\\150ooks/q.json"\nnew file mode 100644\n' +
+      '--- /dev/null\n+++ "b/\\150ooks/q.json"\n@@ -0,0 +1 @@\n+x\n');
+    // git takes a rename's two names from the rename lines, one folder less stripped than a header's
+    writeFileSync(join(h, "ren.patch"), "diff --git a/x b/y\nsimilarity index 100%\nrename from src/a.txt\nrename to hooks/moved.json\n");
+    writeFileSync(join(h, "ren-ord.patch"), "diff --git a/x b/y\nsimilarity index 100%\nrename from src/a.txt\nrename to src/b.txt\n");
+    for (const c of [
+      "git apply q.patch",
+      "git am q.patch",
+      "git apply ren.patch",
+      "git apply --dir=hooks j.patch",
+      "git apply --direct hooks j.patch",
+    ]) expect(guard(h, c), c).toBe(2);
+    for (const c of [
+      "git apply ren-ord.patch",
+      "git apply --dir=src j.patch",
+    ]) expect(guard(h, c), c).toBe(0);
+  }, LONG);
+});
+
 describe("the header says what #556 and #557 changed, dated and pinned", () => {
   const source = readFileSync(HARNESSGUARD, "utf8");
   const header = source.slice(0, source.indexOf("*/"));
