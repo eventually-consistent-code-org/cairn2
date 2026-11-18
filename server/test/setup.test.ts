@@ -753,6 +753,53 @@ describe("cairn-setup --git-hooks: the git layer of the ship gate (#456)", () =>
     expect(runbook).toContain("--no-verify");
   });
 
+  // #603, the audit's measurement of 2026-11-17 replayed: with the gate as setup
+  // installs it, a script overwritten with one line of garbage, or with a URL
+  // line put at its top, made node throw, the hook exit 0 and the push go
+  // through. The hook now refuses a script that never ran (the matrix of ways
+  // one never runs is gitlayer.test.ts "(#603)").
+  it("a gate script that does not load refuses the push (#603): garbage, then a URL line at its top; main does not arrive; --check names the script; a re-run repairs it; --no-verify stays the owner's way past", () => {
+    const { proj, home } = repo();
+    run("codex", proj, home, "--git-hooks");
+    const script = gate(proj, "scripts", "pre-push.mjs");
+    const intact = readFileSync(script, "utf8");
+    const BROKEN = "cairn pre-push: the push gate's script did not load";
+
+    // the control: intact, the push is refused in the run guard's words
+    const judged = push(proj, home, ["origin", "main"]);
+    expect(judged.status).not.toBe(0);
+    expect(judged.stderr).toContain("no drift check has been recorded for this project");
+    expect(judged.stderr).not.toContain(BROKEN);
+
+    for (const [label, body] of [["garbage", "one line of garbage\n"], ["a URL line", `https://example.com/x.mjs\n${intact}`]]) {
+      writeFileSync(script, body);
+      const r = push(proj, home, ["origin", "main"]);
+      expect(r.status, label).not.toBe(0);
+      expect(r.stderr, label).toContain(BROKEN);
+      expect(r.stderr, label).toContain("this push is refused");
+      expect(r.stderr, label).toContain("--check");
+      expect(r.stderr, label).toContain("--no-verify");
+      expect(git(proj, "ls-remote", "--heads", "origin"), label).toBe("");
+    }
+
+    // the repair the message names: --check says what is wrong, a re-run puts it right
+    const lag = runCheckFail("codex", proj, home);
+    expect(lag).toContain("pre-push.mjs differs from the one this setup installs");
+    run("codex", proj, home, "--git-hooks");
+    expect(readFileSync(script, "utf8")).toBe(intact);
+    const check = run("codex", proj, home, "--check");
+    expect(check).toContain("the current block: a script that does not load refuses the push (#603)");
+    expect(check).toContain("all installed surfaces current.");
+    expect(push(proj, home, ["origin", "main"]).stderr).toContain("no drift check has been recorded for this project");
+
+    // a person's way past a broken gate is git's own flag, as the message says
+    writeFileSync(script, "one line of garbage\n");
+    const past = push(proj, home, ["--no-verify", "origin", "main"]);
+    expect(past.status).toBe(0);
+    expect(past.stderr).not.toContain(BROKEN);
+    expect(git(proj, "ls-remote", "--heads", "origin")).toContain("refs/heads/main");
+  });
+
   it("a project's own pre-push survives under the markers, runs after the gate, and still reads the refs from stdin", () => {
     const { proj, home } = repo();
     const own = join("scripts", "hooks");
