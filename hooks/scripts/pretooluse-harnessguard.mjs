@@ -398,6 +398,45 @@
  *   `editor =` line would refuse daily configuration; and a key git's own
  *   list does not print and no documentation read so far names.
  *
+ *   A remote address that runs a command (#632, #633): git's ext transport
+ *   runs the program an address names, `ext::<command> <arguments>`, and
+ *   splits that address itself, with no shell: one space parts two words,
+ *   `% ` is a space inside one, `%%` a percent sign, `%s` and `%S` the
+ *   service asked for, and a quote or a `$` is a character like any other
+ *   until `sh -c` gets its script as one word. The address is read by those
+ *   rules (git-effects.mjs extArgv, held to the installed git by the test
+ *   each run) into the words git hands the program, and those are judged
+ *   as a command line by this guard and the run guard, beside the reading
+ *   of the text as typed. It is read wherever the line spells one: a word
+ *   of any git command, an option's value, a value any config channel gives
+ *   (-c, --config-env, GIT_CONFIG_COUNT, `git config`), and the base of a
+ *   `url.<base>.insteadOf` or pushInsteadOf key. An address the guard can't
+ *   read -- a placeholder git has no meaning for, a `$` other than IFS --
+ *   is refused, and so is an address key whose value it can't read. A url
+ *   rewrite onto ext, or onto a helper git does not ship, is refused
+ *   outright, saved or given for one command: its base may be only the
+ *   start of an address, the rest arriving later in a remote's own.
+ *   Switching the ext transport on is refused too -- protocol.ext.allow or
+ *   protocol.allow set to anything but `never`, on any channel, by `git
+ *   config` or by a clone's -c, and GIT_ALLOW_PROTOCOL naming ext -- since
+ *   no everyday line turns it on and, once on, an address the guard never
+ *   read runs at the next fetch; taking the switch away, `never`, and
+ *   another transport's own switch pass. An address naming a helper git
+ *   does not ship (`<helper>::<address>` runs git-remote-<helper> from
+ *   PATH, with no switch to turn on) is judged on the roads an address
+ *   travels, like a git tool that is not git's own: refused where the
+ *   project has hooks to protect. fd:: runs nothing. Asserted:
+ *   harnessguard-remotes.test.ts "(#632)", "(#633)", "(#632, #633)" and
+ *   "(#632, with #634)".
+ *
+ *   Not seen, dated 2026-11-18 (#632, #633, by the decision of #289; pinned
+ *   by harnessguard-remotes.test.ts "the header says"): an address in a
+ *   .gitmodules file, or written into a git config file as text (#624); a
+ *   remote already saved, which a later `git fetch <name>` names without
+ *   spelling its address, where the refused switch is what stands; the
+ *   program an ext address names when it spells no write (#586);
+ *   remote.<name>.vcs, which names a helper by a key (#626).
+ *
  *   Not seen, dated 2026-11-14 (#586, by the decision of #289; pinned by
  *   harnessguard-wrappers.test.ts "(#586)"): a program a carrier names
  *   without spelling its write (`--exec ./ci.sh`, `GIT_EDITOR=/tmp/x`); a
@@ -858,7 +897,7 @@ import {
 } from "./shell-words.mjs";
 // #593 -- what a shell reads as its script, by every way the line feeds it
 import { fedStdin, movesStdin, scriptLines } from "./shell-words.mjs";
-import { SHELL_ALIAS, aliasWords, carriedCommands, envConfig, longNames, parseInvocation, resolveAlias, runsCommand } from "./git-effects.mjs";
+import { SHELL_ALIAS, aliasWords, carriedCommands, envConfig, extArgv, EXT_SERVICES, helperRuns, addressHelper, longNames, parseInvocation, remoteAddresses, resolveAlias, runsCommand, urlBase } from "./git-effects.mjs";
 // #618 -- the config keys whose value names a file git writes
 import { writtenConfigs, writtenKey } from "./git-effects.mjs";
 import { projectRoots } from "./lib.mjs";
@@ -984,6 +1023,8 @@ const GIT_CONFIG = { short: "f", long: ["--file", "--blob", "--type", "--default
 // section, and that only read -- `--edit` opens an editor (Not seen).
 const GIT_CONFIG_WRITES = new Set(["--add", "--replace-all", "--unset", "--unset-all", "set", "unset"]);
 const GIT_CONFIG_SECTIONS = new Set(["--remove-section", "--rename-section", "remove-section", "rename-section"]);
+// The ones that only take a key away (#632): what they remove no longer arms anything.
+const GIT_CONFIG_UNSETS = new Set(["--unset", "--unset-all", "unset"]);
 const GIT_CONFIG_READS = new Set(["--get", "--get-all", "--get-regexp", "--get-urlmatch", "--get-color",
   "--get-colorbool", "-l", "--list", "-e", "--edit", "get", "list", "edit"]);
 // The words a call must spell before a write to a git config file is
@@ -1007,6 +1048,19 @@ const WORK_TREE_WORDS = /core\.worktree|worktree\s*=/;
 const EXEC_PATH_VAR = "GIT_EXEC_PATH";
 const EXEC_PATH_WHAT = "the folder git runs its own programs from (GIT_EXEC_PATH, --exec-path)";
 const EXEC_PATH_ASKED = /^(?:\$\(\s*git\s+--exec-path\s*\)|`\s*git\s+--exec-path\s*`)$/;
+// #632, #633 -- a remote address that runs a command: what a refusal calls an
+// address the guard can't read or a url rewrite onto one, and the switch that
+// lets git's ext transport run at all -- the two config keys, as git reads
+// them, and the variable that overrides both.
+const EXT_WHAT = "the command git runs to reach a remote (an ext:: address, or a url.<base> rewrite onto one)";
+const EXT_ALLOW_WHAT = "whether git may run a remote's address as a command (protocol.ext.allow, protocol.allow, GIT_ALLOW_PROTOCOL)";
+const EXT_ALLOW_KEYS = new Set(["protocol.ext.allow", "protocol.allow"]);
+const EXT_ALLOW_SECTIONS = new Set(["protocol.ext", "protocol"]);
+const EXT_ALLOW_VAR = "GIT_ALLOW_PROTOCOL";
+// #632, #634 -- a program from PATH that runs under git's name: git-<tool> as
+// a subcommand, git-remote-<helper> for an address. What it writes is its own
+// business, and git's hooks and config are where such a tool works.
+const TOOL_WHAT = "git's hooks and config, at the hands of a git tool that is not git's own (a git-<name> program found on PATH)";
 // The variables that name the repository git reads a saved core.worktree from (#585).
 const GIT_REPO_VARS = ["GIT_DIR", "GIT_COMMON_DIR"];
 
@@ -3648,6 +3702,20 @@ function gitConfigTargets(rest, seg, ctx, add, out) {
   if (written) for (const v of keyPaths(written, keyed[1])) add(v, "write", ctx.dir);
   // a section renamed onto one holds the same key under the new name
   const onto = section && keyed[1] !== undefined ? keyed[1] : null;
+  // #632, #633 -- saved, the switch that lets git run a remote's address as a
+  // command, and a url rewrite onto a transport that runs a program: the
+  // command then runs at the next ordinary fetch, which names neither. Taking
+  // either away (an unset, a section removed) and a value of `never` pass.
+  const unsets = flagged(GIT_CONFIG_UNSETS) || GIT_CONFIG_UNSETS.has(sub);
+  const arms = !section && !unsets && keyed[1] !== undefined && EXT_ALLOW_KEYS.has(fold(key)) && armsExt(keyed[1]);
+  if (arms || (onto !== null && EXT_ALLOW_SECTIONS.has(fold(onto)))) out.push({ raw: `${key} (a git config key)`, what: EXT_ALLOW_WHAT });
+  const rewrite = (k) => {
+    const helper = addressHelper(urlBase(k) ?? "");
+    return helper !== undefined && helperRuns(helper);
+  };
+  if ((!section && !unsets && rewrite(key)) || (onto !== null && rewrite(onto))) {
+    out.push({ raw: `${onto ?? key} (a url rewrite onto a transport that runs a program)`, what: EXT_WHAT });
+  }
   // #617 -- any key of the hook section, set, unset, removed or renamed: a
   // hook git runs from its config is defined there, so it is the hooks'
   // configuration whatever the value. Reading it passed above.
@@ -3711,6 +3779,52 @@ function vouchedExecPath(value, dir, ctx) {
     if (/[$`]/.test(r) || (!isAbsolute(r) && isLost(dir))) return false;
     return spellings(resolveIn(dir, r)).some((a) => spellings(resolve(GIT_EXEC)).some((b) => same(a, b)));
   });
+}
+
+/** True for a value of protocol.ext.allow or protocol.allow that lets the ext transport run (#632): anything but `never` (measured, git 2.56.1). */
+const armsExt = (value) => !/^never$/i.test(String(value).trim());
+
+/** True when this project has a git hooks folder or a ship gate the guard protects: where a git tool from PATH is refused (#634). */
+const hooksGuarded = () => ZONES.some((z) => z.what === GIT_HOOK_WHAT || z.what === GATE_WHAT);
+
+/**
+ * What one git command's remote addresses come to (#632, #633), as hits:
+ * an ext address the guard can't read -- a placeholder git has no meaning
+ * for, a `$` or a backtick other than IFS, which the shell or the program
+ * still works out; a url.<base> rewrite onto a transport that runs a program,
+ * given for this command (a saved one is gitConfigTargets's, which knows a
+ * read from a write); an address key whose value it can't read; an address
+ * naming a helper git does not ship, where the project has hooks to protect;
+ * and the switch that lets the ext transport run, given for this command or
+ * held in the variable. The commands the addresses spell are read as lines
+ * beside this, by carriedCommands.
+ */
+function remoteHits(inv, rest, ctx) {
+  const out = [];
+  const found = remoteAddresses(inv);
+  for (const text of found.ext) {
+    const dark = /[$`]/.test(text.replace(/\$\{IFS\}|\$IFS\b/g, "")) || EXT_SERVICES.some((s) => extArgv(text, s) === null);
+    if (dark) out.push({ raw: `ext::${text} (a remote address git runs as a command, which the guard can't read)`, what: EXT_WHAT });
+  }
+  const wild = rest.find((w) => /(?:^|=)ext::/i.test(w) && unspelled(w, ctx));
+  if (wild !== undefined) out.push({ raw: `${wild} (a remote address git runs as a command, which the guard can't read)`, what: EXT_WHAT });
+  for (const b of found.bases) {
+    if (!(b.typed && inv.sub === "config")) out.push({ raw: `${b.key} (a url rewrite onto a transport that runs a program)`, what: EXT_WHAT });
+  }
+  for (const from of found.unread) out.push({ raw: `${from} (a remote's address the guard can't read)`, what: EXT_WHAT });
+  if (hooksGuarded()) {
+    for (const h of found.helpers) out.push({ raw: `${h.word} (git-remote-${h.helper}, a program found on PATH)`, what: TOOL_WHAT });
+  }
+  for (const c of inv.configs) {
+    const eq = c.indexOf("=");
+    if (eq > 0 && EXT_ALLOW_KEYS.has(fold(c.slice(0, eq))) && armsExt(c.slice(eq + 1))) out.push({ raw: `${c} (a git config value)`, what: EXT_ALLOW_WHAT });
+  }
+  const unread = inv.unread.find((u) => EXT_ALLOW_KEYS.has(fold(u.key)));
+  if (unread) out.push({ raw: `${unread.from} (a setting the guard can't read)`, what: EXT_ALLOW_WHAT });
+  for (const v of heldEnv(EXT_ALLOW_VAR, ctx)) {
+    if (v === UNREADABLE || /[$`]/.test(v) || v.split(":").includes("ext")) out.push({ raw: `${EXT_ALLOW_VAR}=${v === UNREADABLE ? "..." : v}`, what: EXT_ALLOW_WHAT });
+  }
+  return out;
 }
 
 /** The hit for an exec path the guard can't vouch for (#596), named as the line spelled it. */
@@ -3852,6 +3966,8 @@ function cloneSetting(value) {
   if (could(key, TEMPLATE_KEY)) return TEMPLATE_WHAT;
   // #617 -- a hook the new repository's config would define
   if (could(key.split(".")[0], HOOK_SECTION)) return HOOK_CONFIG_WHAT;
+  // #632 -- the switch for the ext transport, saved into the new repository
+  if (EXT_ALLOW_KEYS.has(fold(key)) && armsExt(value.includes("=") ? value.slice(value.indexOf("=") + 1) : "true")) return EXT_ALLOW_WHAT;
   const open = /[$`]/.test(key) || STANDINS.some((m) => key.includes(m));
   return open || could(key, HOOKS_PATH_KEY) || POINTER_KEY.test(fold(key)) ? HOOKS_PATH_WHAT : null;
 }
@@ -3927,6 +4043,8 @@ function gitTargets(args, seg, ctx, add, out) {
   // given this way (measured 2026-11-17); another git may not, and the key
   // that names where gc puts a filtered pack is honoured.
   for (const { value, row } of writtenConfigs(inv)) for (const v of keyPaths(row, value)) add(v, "write", dir);
+  // #632, #633 -- a remote address that runs a program, and the switch that lets one run
+  out.push(...remoteHits(inv, rest, ctx));
   if (sub === SHELL_ALIAS) {
     // git hands a shell alias the words typed after it, and runs it from the top of the tree it writes into
     out.push(...shellAliasTargets([inv.shell, ...rest.map(quoteWord)].join(" "), dir, ctx, [], tree().tops.filter((t) => !isLost(t))));

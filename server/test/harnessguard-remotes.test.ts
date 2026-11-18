@@ -192,13 +192,14 @@ describe("git's ext transport is read by its own rules, not a shell's (#632)", (
     `A='${address}' git --config-env=remote.o.url=A fetch o`,
     `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=remote.o.url GIT_CONFIG_VALUE_0='${address}' git fetch o`,
     `git -C . fetch '${address}'`,
-    `bash -c "git fetch '${address}'"`,
+    // inside the double quotes the outer shell would work a `$` out first, so only an address without one rides here
+    ...(address.includes("$") ? [] : [`bash -c "git fetch '${address}'"`]),
   ];
 
   it("the harness guard refuses a hook planted through an ext address on every road, in the `% ` spelling and the ${IFS} one", async () => {
     const f = fixture();
     const lines = [...roads(`ext::${PLANT_EXT}`), ...roads(`ext::${PLANT_IFS}`)];
-    expect(lines.length).toBe(46);
+    expect(lines.length).toBe(45);
     expect(await wrong(f, HARNESSGUARD, lines.map((c) => [c, 2]))).toEqual([]);
   }, 300_000);
 
