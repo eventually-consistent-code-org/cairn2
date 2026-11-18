@@ -667,15 +667,16 @@
  *   `c` to the end of its line, a label, the file after `r`. The file after
  *   `w`, `W` or the `w` flag of `s` is a write, its name running to the end
  *   of the line, and judged cut at a `;` or `}` as well. Where BSD sed and
- *   GNU sed read a script apart -- a label ends with its line or at a `;`,
- *   a delimiter inside a bracket expression closes the pattern or does not
- *   -- both readings are judged. GNU's `e` runs a command: one the script
+ *   GNU sed read a script apart -- a label ends with its line, or at a
+ *   blank or a `;`; a delimiter inside a bracket expression closes the
+ *   pattern or does not -- each is judged both ways, in every pairing. GNU's `e` runs a command: one the script
  *   spells is read as a line, and an `e` with nothing after it or the `e`
  *   flag of `s`, which run what the input holds, are refused. The options
  *   are read as each sed reads them: BSD's -i and -I take the next word,
  *   empty or not, GNU's -i carries its suffix on itself; -e, -f and GNU's
  *   -l take a value, several -e scripts join with newlines, and GNU reads
- *   an option after the script. A write under either reading is refused,
+ *   an option after the script unless it is told to read like POSIX, which
+ *   is a third reading. A write under any reading is refused,
  *   and in place the files sed is handed are the writes. `gsed` is sed. A
  *   script the reader cannot read to its end (a command it does not know, a
  *   part that never closes, a group left open) makes sed a program the
@@ -1164,6 +1165,11 @@ const SEDS = new Set(["sed", "gsed"]);
 // sed's commands that take nothing after them, and the ones that take a number at most
 const SED_PLAIN = "=dDgGhHnNpPxzF";
 const SED_COUNTED = "lLqQ";
+// the two places BSD sed and GNU sed read a script apart, each way round (readSedScript)
+const SED_READINGS = Object.freeze([
+  Object.freeze({ short: false, brackets: true }), Object.freeze({ short: true, brackets: false }),
+  Object.freeze({ short: false, brackets: false }), Object.freeze({ short: true, brackets: true }),
+]);
 const SED_BLIND = "runs what sed's input holds as a command (GNU sed's `e`), which the guard can't read";
 // awk's `print > "file"` and `>> "file"`.
 const AWK_WRITE = />>?\s*"([^"]+)"/g;
@@ -4260,13 +4266,15 @@ function optionValues(args, names) {
  * backslash taking the next character with it; `a`, `i` and `c` take text
  * to the end of the line and of each next line a backslash carries on to;
  * `r`, `R`, `w`, `W` and `e` take the rest of the line. The two seds part in
- * two places, and `gnu` picks the reading: a label (`:`, `b`, `t`, `T`) runs
- * to the end of the line, or ends at a `;` as GNU sed ends it; and BSD sed
- * skips a bracket expression whole, so the delimiter inside one closes
- * nothing (measured 2026-11-17 on macOS; GNU's side is a claim from its
- * manual, dated the same day).
+ * two places, and `how` picks the reading of each: a label (`:`, `b`, `t`,
+ * `T`) runs to the end of the line, or with `how.short` ends at a blank, a
+ * `;` or a `}` as GNU sed ends it; and with `how.brackets` a bracket
+ * expression is skipped whole, as BSD sed skips it, so the delimiter inside
+ * one closes nothing (measured 2026-11-17 on macOS; GNU's side is a claim
+ * from its manual, dated the same day). The caller reads all four, since a
+ * sed may pair them either way.
  */
-function readSedScript(text, gnu) {
+function readSedScript(text, how) {
   const writes = [];
   const runs = [];
   let blind = false;
@@ -4293,10 +4301,11 @@ function readSedScript(text, gnu) {
     i = e;
     return taken;
   };
-  // a label: to the end of the line, or to the `;` or `}` GNU sed ends one at
+  // a label: to the end of the line, or to the blank, `;` or `}` GNU sed ends one at
   const label = () => {
+    if (how.short) blanks();
     const e = lineEnd();
-    const cut = gnu ? text.slice(i, e).search(/[;}]/) : -1;
+    const cut = how.short ? text.slice(i, e).search(/[;} \t]/) : -1;
     i = cut < 0 ? e : i + cut;
   };
   // one delimited part, `i` just past its opening delimiter; false when it never closes
@@ -4308,7 +4317,7 @@ function readSedScript(text, gnu) {
         continue;
       }
       if (c === "\n" && regex) return false;
-      if (regex && !gnu && c === "[") {
+      if (regex && how.brackets && c === "[") {
         i++;
         if (text[i] === "^") i++;
         if (text[i] === "]") i++;
@@ -4441,9 +4450,10 @@ function readSedScript(text, gnu) {
  * out. GNU sed takes a suffix only on the -i itself (`-i.bak`,
  * `--in-place=.bak`), a value for -e, -f and -l and for --expression,
  * --file and --line-length (shortened as its parser allows), and reads an
- * option wherever it stands, up to a `--`. A letter a sed does not know is
- * read past as a flag: that sed refuses the line, and judging it costs
- * nothing.
+ * option wherever it stands, up to a `--` -- or, told to read like POSIX
+ * (POSIXLY_CORRECT), stops at the first word that is none, which is a
+ * third reading. A letter a sed does not know is read past as a flag: that
+ * sed refuses the line, and judging it costs nothing.
  */
 function sedReadings(args) {
   const readings = [];
@@ -4470,8 +4480,14 @@ function sedReadings(args) {
   }
   bsd.files = args.slice(i);
   if (!long) readings.push(bsd);
+  for (const anywhere of [true, false]) readings.push(gnuSedReading(args, anywhere));
+  return readings;
+}
+
+/** GNU sed's reading of its words (#619, sedReadings): options `anywhere` among the operands, or up to the first operand. */
+function gnuSedReading(args, anywhere) {
   const gnu = { scripts: [], filed: false, files: [], inplace: false };
-  for (i = 0; i < args.length; i++) {
+  for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === "--") {
       gnu.files.push(...args.slice(i + 1));
@@ -4492,6 +4508,10 @@ function sedReadings(args) {
       continue;
     }
     if (a === "-" || !a.startsWith("-")) {
+      if (!anywhere) {
+        gnu.files.push(...args.slice(i));
+        break;
+      }
       gnu.files.push(a);
       continue;
     }
@@ -4508,8 +4528,7 @@ function sedReadings(args) {
       break;
     }
   }
-  readings.push(gnu);
-  return readings;
+  return gnu;
 }
 
 /**
@@ -4553,8 +4572,8 @@ function sedTargets(args, ctx, out, add) {
   }
   let unread = false;
   for (const text of texts) {
-    for (const gnu of [false, true]) {
-      const read = readSedScript(text, gnu);
+    for (const how of SED_READINGS) {
+      const read = readSedScript(text, how);
       for (const w of read.writes) name(w);
       for (const line of read.runs) out.push(...deeper(line, ctx));
       if (read.blind) out.push({ deep: true, why: SED_BLIND });
