@@ -1033,11 +1033,13 @@ export function runsCommand(key) {
  * by the walk of git's key list), matched in lower case. `as` is the
  * variable that carries the same setting (shell-words.mjs WRITTEN_VARS), so
  * a value that is a switch, a descriptor or a socket there is one here.
- * Measured 2026-11-17 with git 2.56.1: a trace2 target is honoured from the
- * global and system config only, and git appends to the file it names or
- * makes a new file in the folder; gc with gc.repackFilter writes
- * `<value>-<hash>.pack`, .idx and .rev beside the name gc.repackFilterTo
- * gives, from any config.
+ * Measured 2026-11-17 with git 2.56.1, and by
+ * harnessguard-configkeys.test.ts "measured" each run: git honours a trace2
+ * target the global config names and ignores one given with -c or saved in
+ * the repository (the system config is its documentation's claim, not
+ * exercised), appending to the file it names or making a new file in the
+ * folder; gc with gc.repackFilter writes `<value>-<hash>.pack`, .idx and
+ * .rev beside the name gc.repackFilterTo gives, given with -c.
  */
 export const WRITTEN_KEYS = Object.freeze([
   Object.freeze({ key: /^trace2\.normaltarget$/, as: "GIT_TRACE2" }),

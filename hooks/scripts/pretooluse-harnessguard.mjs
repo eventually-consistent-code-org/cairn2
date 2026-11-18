@@ -679,11 +679,15 @@
  *   is a third reading. A write under any reading is refused,
  *   and in place the files sed is handed are the writes. `gsed` is sed. A
  *   script the reader cannot read to its end (a command it does not know, a
- *   part that never closes, a group left open) makes sed a program the
- *   guard cannot vouch for: every word of the command is judged as an
- *   unknown program's (#556), with every word of the script and every
- *   stretch of it after a `w`, so the line refuses when one of them names a
- *   protected path and passes otherwise. Asserted:
+ *   part that never closes, a group left open) is judged by what it could
+ *   be: every word of it, and every stretch of it after a `w`, as a file
+ *   sed writes; and when it holds a `w` or an `e` anywhere -- the letters a
+ *   sed writes a file or runs a command by -- every word of the command as
+ *   an unknown program's (#556), so `sed 'k;w' hooks/hooks.json` refuses.
+ *   A script with neither letter makes no sed write, however that sed reads
+ *   it (BSD's and GNU's commands, as read 2026-11-18: `w`, `W` and the `w`
+ *   flag write, `e` runs), and the file it is handed is read: `sed 's/[^/]*$//' hooks/hooks.json`
+ *   passes, though one reading cannot close its pattern. Asserted:
  *   harnessguard-sed.test.ts "(#619)", and its seeded differential, where the real sed runs each
  *   generated script in a throwaway folder and every line that changed a
  *   protected file there must be one the guard refused (BSD sed on macOS,
@@ -4447,7 +4451,8 @@ function readSedScript(text, how) {
  * -f, -i and -I take a value, on the letter or as the next word, -i's and
  * -I's empty or not) stops reading options at the first word that is none,
  * and a `--long` option is an error it stops on, so that reading is left
- * out. GNU sed takes a suffix only on the -i itself (`-i.bak`,
+ * out. GNU sed (a claim from its manual, dated 2026-11-18: no gsed here to
+ * measure) takes a suffix on the -i itself and nowhere else (`-i.bak`,
  * `--in-place=.bak`), a value for -e, -f and -l and for --expression,
  * --file and --line-length (shortened as its parser allows), and reads an
  * option wherever it stands, up to a `--` -- or, told to read like POSIX
@@ -4540,10 +4545,12 @@ function gnuSedReading(args, anywhere) {
  * sed makes a file of that name), so it is judged as written, with those
  * blanks gone, and cut at the first `;` or `}` as well. A script in a file
  * (-f) is content the line doesn't spell. A script the reader cannot read
- * to its end makes sed a program the guard cannot vouch for: every word of
- * the command is judged as an unknown program's (#556), with every word of
- * the script and every stretch of it after a `w` or `W`, so the line
- * refuses when one of them names a protected path, and passes otherwise.
+ * to its end, in any reading, is judged by what it could be: every word of
+ * it and every stretch of it after a `w` or `W` as a file sed writes, and,
+ * when it holds a `w`, a `W` or an `e` at all -- the letters a sed writes a
+ * file or runs a command by -- every word of the command as an unknown
+ * program's (#556). A script with none of the three makes no sed write,
+ * however that sed reads it, so the files it is handed are read.
  */
 function sedTargets(args, ctx, out, add) {
   const name = (raw) => {
@@ -4578,7 +4585,7 @@ function sedTargets(args, ctx, out, add) {
       for (const line of read.runs) out.push(...deeper(line, ctx));
       if (read.blind) out.push({ deep: true, why: SED_BLIND });
       if (read.ok) continue;
-      unread = true;
+      unread ||= /[wWe]/.test(text);
       for (let k = 0; k < text.length; k++) {
         if (text[k] !== "w" && text[k] !== "W") continue;
         const e = text.indexOf("\n", k);
