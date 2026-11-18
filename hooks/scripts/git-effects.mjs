@@ -1002,6 +1002,16 @@ export const COMMAND_VERBS = Object.freeze([
  * list, run through a shell by archive; imap.tunnel, by imap-send (all
  * measured 2026-11-17, git 2.56.1); and instaweb.httpd, a claim from
  * git-instaweb's documentation, dated 2026-11-17, not exercised.
+ *
+ * send-email's keys under an identity (#636): `sendemail.<identity>.<key>`
+ * is read over the plain key when an identity is chosen, by --identity or a
+ * saved sendemail.identity, so each of its five command keys matches with a
+ * subsection in the middle. A claim from git-send-email's source and from
+ * `git help --config`, which prints `sendemail.<identity>.<config>`, dated
+ * 2026-11-18: send-email is a mail program and was not run. Its aliasesFile
+ * (a file it reads), smtpServerOption (words handed to the mail program) and
+ * envelopeSender (an address) carry no command and are off the list.
+ * Asserted: harnessguard-configkeys.test.ts "(#636)".
  */
 export const COMMAND_KEYS = Object.freeze([
   /^core\.(?:editor|pager|sshcommand|askpass|fsmonitor|gitproxy|alternaterefscommand)$/,
@@ -1018,7 +1028,7 @@ export const COMMAND_KEYS = Object.freeze([
   /^remote\..+\.(?:uploadpack|receivepack)$/,
   /^submodule\..+\.update$/,
   /^interactive\.difffilter$/,
-  /^sendemail\.(?:sendmailcmd|smtpserver|tocmd|cccmd|headercmd)$|^imap\.tunnel$|^instaweb\.httpd$/,
+  /^sendemail\.(?:.+\.)?(?:sendmailcmd|smtpserver|tocmd|cccmd|headercmd)$|^imap\.tunnel$|^instaweb\.httpd$/,
   /^trailer\..+\.(?:command|cmd)$/,
 ]);
 
