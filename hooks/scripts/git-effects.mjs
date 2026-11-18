@@ -979,16 +979,21 @@ export const COMMAND_VERBS = Object.freeze([
  * The config keys whose value git runs as a command (#586), matched against
  * the key in lower case: the editors and pagers, the external diff and the
  * per-driver and per-tool commands, the filters, the programs git reaches a
- * remote, a credential or a signature through, and the hooks of its own
- * transfer. A value may be a plain word (`true`, `store`, `vimdiff`): read as
- * a command line it writes nothing, and passes.
+ * remote, a credential or a signature through, the hooks of its own
+ * transfer, and the command of a hook its config defines (#617:
+ * `hook.<name>.command`, read here when it is given for one command; saving
+ * it is the harness guard's to refuse). The list is checked against git's
+ * own: harnessguard-configkeys.test.ts walks `git help --config` and fails
+ * on a key shaped like a command that no table holds. A value may be a
+ * plain word (`true`, `store`, `vimdiff`): read as a command line it writes
+ * nothing, and passes.
  */
 export const COMMAND_KEYS = Object.freeze([
   /^core\.(?:editor|pager|sshcommand|askpass|fsmonitor|gitproxy|alternaterefscommand)$/,
   /^sequence\.editor$/,
   /^pager\.[^.]+$/,
   /^diff\.external$/,
-  /^diff\..+\.(?:textconv|command)$/,
+  /^diff\..+\.(?:textconv|command)$|^hook\..+\.command$/,
   /^(?:difftool|mergetool|browser|man|guitool)\..+\.cmd$/,
   /^merge\..+\.driver$/,
   /^filter\..+\.(?:clean|smudge|process)$/,

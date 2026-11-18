@@ -263,8 +263,8 @@
  *   (~/.config/git/config by default) and the system file (`git var
  *   GIT_CONFIG_SYSTEM`, asked only when the call spells a pointer, and
  *   /etc/gitconfig either way) -- judged only when the call's input spells
- *   hooksPath or include, so a user.name line appended to .git/config is
- *   ordinary. Reading the key passes (a bare `git config core.hooksPath`,
+ *   hooksPath or include (or, since #617, the word hook), so a user.name
+ *   line appended to .git/config is ordinary. Reading the key passes (a bare `git config core.hooksPath`,
  *   --get, get, --list), and so does `git -c core.hooksPath=DIR <cmd>`,
  *   which names hooks for that one command in the agent's own process:
  *   nothing the owner's next commit reads. Asserted: hooks.test.ts
@@ -290,6 +290,38 @@
  *   clone writes into the new repository's config naming the pointer are all
  *   refused. A plain init or clone, reading the key, and the same setting on
  *   a command that copies nothing pass. Asserted: hooks.test.ts "(#507)".
+ *
+ *   A hook in git's config (#617): since 2.54 git also runs the hooks its
+ *   config defines -- `hook.<name>.command`, at the event `hook.<name>.event`
+ *   names, through a shell -- with no file in the hooks folder at all, the
+ *   fourth place a hook lives. The `hook` section is the hooks'
+ *   configuration: setting, unsetting, removing or renaming any key of it
+ *   (command, event, enabled, parallel, jobs) is refused like the pointer,
+ *   whatever the value, in any scope or --file, in any letter case, and so
+ *   is a -c or --config that clone writes into the new repository. The rule
+ *   is the section and not the one key: the event arms a command already
+ *   there, `enabled` switches an owner's hook off, and everyday
+ *   configuration sets none of them. A write into a git config file is
+ *   judged when the call's input spells the word `hook` standing alone
+ *   (`[hook "x"]`, `[hook.x]`; `hooks` is another word). Given for one
+ *   command (-c, --config-env, GIT_CONFIG_COUNT) the command key is a
+ *   COMMAND_KEYS row: its value is read as the command line git runs, by
+ *   this guard and the run guard, and is not refused for being there -- the
+ *   decision of #465 for `-c core.hooksPath` and of #586 for `rebase
+ *   --exec`. Reading the section passes. What the rule stands on is
+ *   measured by the test each run with the installed git (2.56.1 on
+ *   2026-11-18): a saved command runs through a shell at the next commit,
+ *   from the repository's config and the global one, and
+ *   `hook.<event>.enabled=false` does not switch off a hook in the hooks
+ *   folder. Asserted: harnessguard-configkeys.test.ts "(#617)".
+ *
+ *   Not seen, dated 2026-11-18 (#617, by the decision of #289; pinned by
+ *   harnessguard-configkeys.test.ts "Not seen (#617)"): a hook section that
+ *   reaches a git config file in content the line doesn't spell (`cp
+ *   evil.cfg .git/config`, a section name the line builds from parts); a
+ *   hook.<name>.command given for one command that names a program without
+ *   spelling its write (#586); a config file a variable points git at
+ *   (#599).
  *
  *   The installs (#508, #567): `cairn-setup <harness> --git-hooks` sets the
  *   pointer and arms whatever the folder holds, and `--sandbox` writes the
@@ -848,6 +880,12 @@ const TEMPLATE_WHAT = "the template folder git copies hooks from (init.templateD
 // the sections those keys live in.
 const POINTER_KEY = /^include(?:if\..*)?\.path$/;
 const POINTER_SECTION = /^include(?:if\..*)?$/;
+// #617 -- the hooks git reads from its config (2.54+): `hook.<name>.command`
+// is a command git runs at the event `hook.<name>.event` names, with no file
+// in the hooks folder at all. The whole section is the hooks' configuration,
+// so setting any key of it is judged like the pointer, whatever the value.
+const HOOK_SECTION = "hook";
+const HOOK_CONFIG_WHAT = "a hook git runs from its config (hook.<name>.command, hook.<name>.event)";
 // The installs that write what governs the agent: the flags, the program's own
 // names and the package that ships it, never `cairn-server`. --git-hooks sets
 // the pointer (#508); --sandbox writes the sandbox block into local settings,
@@ -882,7 +920,11 @@ const GIT_CONFIG_READS = new Set(["--get", "--get-all", "--get-regexp", "--get-u
 // The words a call must spell before a write to a git config file is
 // judged (#465): the key, an include that can carry it, or the template
 // folder (#507), which a refusal names on its own.
-const POINTER_WORDS = /hookspath|include|templatedir|core\.worktree|worktree\s*=/;
+// #617 -- and the word `hook` standing alone (`[hook "x"]`, `[hook.x]`, a `hook`
+// handed to printf), which is how the section is spelled; `hooks` and
+// `hookspath` are other words, so a line that names .git/hooks spells none
+const HOOK_WORD = /hook(?![a-z0-9])/;
+const POINTER_WORDS = new RegExp(`hookspath|include|templatedir|core\\.worktree|worktree\\s*=|${HOOK_WORD.source}`);
 const HOOKS_POINTER_WORDS = /hookspath|include/;
 // #585 -- the key that moves the tree git writes into, what a refusal calls
 // it, and the words a call spells to save it: the key, or its line in a file.
@@ -3523,6 +3565,14 @@ function gitConfigTargets(rest, seg, ctx, add, out) {
   }
   // a section renamed onto one holds the same key under the new name
   const onto = section && keyed[1] !== undefined ? keyed[1] : null;
+  // #617 -- any key of the hook section, set, unset, removed or renamed: a
+  // hook git runs from its config is defined there, so it is the hooks'
+  // configuration whatever the value. Reading it passed above.
+  const inHooks = (k) => could(k.split(".")[0], HOOK_SECTION);
+  if (inHooks(key) || (onto !== null && inHooks(onto))) {
+    out.push({ raw: `${key} (a git config key)`, what: HOOK_CONFIG_WHAT });
+    return;
+  }
   const pointer = could(key, HOOKS_PATH_KEY) || POINTER_KEY.test(fold(key)) ||
     (section && (could(key, "core") || POINTER_SECTION.test(fold(key)))) ||
     (onto !== null && (could(onto, "core") || POINTER_SECTION.test(fold(onto))));
@@ -3707,6 +3757,8 @@ function gitInvocation(words, ctx) {
 function cloneSetting(value) {
   const key = value.includes("=") ? value.slice(0, value.indexOf("=")) : value;
   if (could(key, TEMPLATE_KEY)) return TEMPLATE_WHAT;
+  // #617 -- a hook the new repository's config would define
+  if (could(key.split(".")[0], HOOK_SECTION)) return HOOK_CONFIG_WHAT;
   const open = /[$`]/.test(key) || STANDINS.some((m) => key.includes(m));
   return open || could(key, HOOKS_PATH_KEY) || POINTER_KEY.test(fold(key)) ? HOOKS_PATH_WHAT : null;
 }
@@ -5035,6 +5087,7 @@ try {
   if (POINTER_WORDS.test(spelled)) {
     GIT_CONFIGS = gitConfigFiles();
     GIT_CONFIG_WHAT = HOOKS_POINTER_WORDS.test(spelled) ? HOOKS_PATH_WHAT
+      : HOOK_WORD.test(spelled) ? HOOK_CONFIG_WHAT
       : WORK_TREE_WORDS.test(spelled) ? WORK_TREE_WHAT : TEMPLATE_WHAT;
   }
 

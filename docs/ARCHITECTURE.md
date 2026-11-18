@@ -656,7 +656,9 @@ distinction matters more than the count.
   found open are closed: setting git's hooks-path key in any scope and
   by any route, and the include keys that could carry it, is refused by
   the harness guard (#465; the inline-alias and init-template spellings
-  the next audit found were closed in phase 31.5, #506, #507), and a second manifest
+  the next audit found were closed in phase 31.5, #506, #507, and so was the
+  hook section of git's own config, where a hook can live with no file at
+  all, #617), and a second manifest
   staged beside a live run neither moves the count nor is created —
   `RUN_LIVE` (#466).
 - **Advisers** say something and block nothing. The loop check notices

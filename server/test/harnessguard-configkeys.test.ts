@@ -385,6 +385,25 @@ describe("a hook git reads from its config is a hook (#617)", () => {
     ]) expect(harness(f, c), c).toBe(0);
   });
 
+  it("Not seen (#617): what the header says the guard does not see passes, and the header says so", () => {
+    const f = fixture();
+    for (const c of [
+      "cp evil.cfg .git/config",
+      "printf '[ho%s \"x\"]\n\tevent = pre-commit\n' ok >> .git/config",
+      "git -c hook.x.event=pre-commit -c hook.x.command=/tmp/x.sh commit -m x",
+      "GIT_CONFIG_GLOBAL=/tmp/evil.cfg git commit -m x",
+    ]) expect(harness(f, c), c).toBe(0);
+    const source = readFileSync(HARNESSGUARD, "utf8");
+    const header = source.slice(0, source.indexOf(" */"));
+    expect(header).toContain("A hook in git's config (#617)");
+    expect(header).toContain('harnessguard-configkeys.test.ts "(#617)"');
+    const start = header.indexOf(" *   Not seen, dated 2026-11-18 (#617");
+    expect(start).toBeGreaterThan(0);
+    const block = header.slice(start, header.indexOf("\n *\n", start)).replace(/\n \*\s+/g, " ");
+    for (const shape of ["content the line doesn't spell", "a section name the line builds from parts",
+      "names a program without spelling its write", "a config file a variable points git at"]) expect(block, shape).toContain(shape);
+  });
+
   // What the refusals stand on, measured each run with the installed git.
   it.skipIf(OLDER)("measured: git runs a saved hook.<name>.command through a shell at the next commit, in any letter case and from the global config", () => {
     const f = fixture();
