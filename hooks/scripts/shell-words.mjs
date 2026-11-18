@@ -1788,6 +1788,9 @@ class Scope {
   constructor(parent) {
     this.parent = parent ?? null;
     this.own = new Map();
+    // #539 -- every value the line spelled for a name, for the whole line: one set from
+    // a substitution afterwards (null, which wins in `own`) may still hold any of them
+    this.kept = parent?.kept ?? new Map();
   }
 
   get(name) {
@@ -1894,12 +1897,14 @@ function closeBrace(word, i, dq = false, quoted = 0, plain = false) {
  * not set. Null for what no value can come from (`${#}`, `${?}`).
  */
 function braceRef(body) {
-  const m = /^([!#]?)([A-Za-z_]\w*|[0-9]+|[@*])?([^]*)$/.exec(body);
+  // #539 -- zsh's `${=N}`, `${~N}`, `${^N}` and `${(z)N}` split, glob or spread N's value: operators too
+  const m = /^((?:\([^)]*\))?[!#=~^]*)([A-Za-z_]\w*|[0-9]+|[@*])?([^]*)$/.exec(body);
   if (m[2] === undefined) return null;
   if (!/^[A-Za-z_]/.test(m[2])) return m[1] === "#" ? null : { kind: "positional" };
   if (!m[1] && !m[3]) return { kind: "name", name: m[2] };
   const def = m[1] ? null : /^:?[-=+]([^]*)$/.exec(m[3]);
-  return { kind: "op", name: m[2], def: def ? def[1].replace(/["']/g, "") : undefined };
+  // #539 -- `${N:=word}` and `${N=word}` give N the word when it has no value: `sets`
+  return { kind: "op", name: m[2], def: def ? def[1].replace(/["']/g, "") : undefined, ...(def && /^:?=/.test(m[3]) ? { sets: true } : {}) };
 }
 
 /**
@@ -1961,6 +1966,13 @@ function expansions(word, spans) {
       out.push({ start: i, end: i + 2, kind: "positional", dq });
       i++;
     } else {
+      // #539 -- zsh's `$=NAME`, `$~NAME` and `$^NAME`: an operator on the name, as `${=NAME}` is
+      const z = /^[=~^]+([A-Za-z_]\w*)/.exec(word.slice(i + 1, nameEnd(i)));
+      if (z) {
+        out.push({ start: i, end: i + 1 + z[0].length, kind: "op", name: z[1], dq });
+        i += z[0].length;
+        continue;
+      }
       const m = /^[A-Za-z_]\w*/.exec(word.slice(i + 1, nameEnd(i)));
       if (!m) continue;
       out.push({ start: i, end: i + 1 + m[0].length, kind: "name", name: m[0], dq });
@@ -2063,6 +2075,7 @@ function valueOf(v, vars, { known = (x) => x, cap = SPELL_CAP } = {}) {
  * as good as unreadable.
  */
 function remember(vars, name, vals, cap = SPELL_CAP) {
+  if (Array.isArray(vals) && vars.kept) vars.kept.set(name, [...new Set([...(vars.kept.get(name) ?? []), ...vals])].slice(0, cap));
   const had = vars.get(name);
   if (had === undefined) vars.set(name, vals);
   else if (had === UNREADABLE || vals === UNREADABLE) vars.set(name, UNREADABLE);
@@ -2156,6 +2169,19 @@ export function lineVars(seg, vars, opts = {}) {
   const unreadable = (names) => {
     for (const n of names) remember(out, n, UNREADABLE, opts.cap);
   };
+  // #539 -- a `${NAME:=word}` anywhere in the command's words gives NAME the word when
+  // it has no value (`: ${D:=git}; $D reset --hard`). Whether it has one is the
+  // session's to say, so NAME stays a name the line never assigned -- as typed, to
+  // every guard that reads it so -- and the word is kept as one more value it may hold,
+  // for a reader that asks (`kept`). A name the line already assigned keeps what it has.
+  seg.words.forEach((word, k) => {
+    if (!word.includes("${") || !word.includes("=")) return;
+    for (const ref of expansions(word, seg.quotes?.[k] ?? null)) {
+      if (!ref.sets || out.has(ref.name)) continue;
+      const vals = valueOf(ref.def, out, opts);
+      if (Array.isArray(vals)) out.kept.set(ref.name, [...new Set([...(out.kept.get(ref.name) ?? []), ...vals])].slice(0, opts.cap ?? SPELL_CAP));
+    }
+  });
   // `a=(x y)`: the reader ends the word at the `(`, so the value is never in it
   const array = (word) => seg.op === "(" && word === seg.words.at(-1) && /^[A-Za-z_]\w*\+?=$/.test(word);
   if (!w.length) {
@@ -2212,10 +2238,20 @@ export function seedVars(segs, vars, opts = {}) {
  * braces spelled (`{--hard,}`), as the shell does first, unless `braces` is
  * off: a guard that spells them itself keeps its own marker for "anything".
  */
-function spellWord(word, spans, vars, { cap, braces, vanish = false, nest = 0 }) {
+function spellWord(word, spans, vars, { cap, braces, vanish = false, nest = 0, kept = false }) {
   const refs = expansions(word, spans);
   const assign = ASSIGNMENT.test(word);
   if (!refs.length) return { alts: [spans || assign || !braces ? [word] : braceExpand(word)], wild: false, open: false };
+  // #539 -- what a word the reader can't spell is made from: `made`, a value the line
+  // itself gave (a `+=`, an array, a `read`, or an operator on a name it assigned or
+  // ever spelled); `args`, a positional. A name only ever set from a substitution is
+  // neither: its value is the run's.
+  const madeBy = (ref) => {
+    const held = vars?.get(ref.name);
+    return held === UNREADABLE || Array.isArray(held) || (ref.kind === "op" && Boolean(vars?.kept?.get(ref.name)?.length));
+  };
+  let made = false;
+  let args = false;
   // #533 -- an unquoted value splits where the shell splits it, at a space, a tab or
   // a newline, and at every other whitespace character as well: both ways when they
   // differ, so `pkg`, a carriage return and `/../hooks` is two words and the one path
@@ -2237,6 +2273,14 @@ function spellWord(word, spans, vars, { cap, braces, vanish = false, nest = 0 })
     const vals = ref.kind === "sub" || ref.kind === "positional" ? null : refValue(ref, vars);
     const unset = vals === undefined && !ALWAYS_SET.has(ref.name);
     open ||= unset;
+    // #539 -- under `kept`, the values the line spelled for a name it has no readable
+    // value for now: one set from a substitution afterwards (`C='git reset --hard'; false
+    // && C=$(true); $C`), or given by a default that assigns (`: ${D:=git}; $D reset --hard`)
+    const had = kept && ref.name !== undefined && (vals === null || vals === undefined) ? vars?.kept?.get(ref.name) ?? [] : [];
+    if (ref.kind === "positional") args = true;
+    else if (ref.kind !== "sub" && isWild(vals) && madeBy(ref)) made = true;
+    // an operator on a name that only a default gave a value is the line's as well
+    else if (ref.kind === "op" && vals === undefined && had.length) { made = true; wild = true; }
     const asTyped = unset && vanish ? "" : typed;
     if (vals === undefined && ref.name === "IFS" && ref.kind === "name") {
       raws = raws.map((r) => r + text + (ref.dq ? " " : BREAK));
@@ -2244,29 +2288,34 @@ function spellWord(word, spans, vars, { cap, braces, vanish = false, nest = 0 })
       wild = true;
       raws = raws.map((r) => r + text + typed);
     } else if (vals === undefined && ref.def !== undefined) {
-      const inner = spellWord(ref.def, null, vars, { cap, braces, vanish, nest: nest + 1 });
+      const inner = spellWord(ref.def, null, vars, { cap, braces, vanish, nest: nest + 1, kept });
       wild ||= inner.wild;
+      made ||= Boolean(inner.made);
+      args ||= Boolean(inner.args);
       const defs = [...new Set(inner.alts.flatMap((list) => [0, -1].map((way) =>
         list.map((v) => fills(v, ref.dq).at(way)).join(ref.dq ? " " : BREAK))))];
       raws = raws.flatMap((r) => [r + text + asTyped, ...defs.map((v) => r + text + v)]);
     } else if (vals === undefined) {
-      raws = raws.map((r) => r + text + asTyped);
+      const more = ref.kind === "name" ? had : [];
+      raws = raws.flatMap((r) => [r + text + asTyped, ...more.flatMap((v) => fills(v, ref.dq).map((filled) => r + text + filled))]);
     } else if (isWild(vals)) {
       wild = true;
-      raws = raws.map((r) => r + text + typed);
+      const more = vals === null && ref.kind === "name" ? had : [];
+      raws = raws.flatMap((r) => [r + text + typed, ...more.flatMap((v) => fills(v, ref.dq).map((filled) => r + text + filled))]);
     } else {
       raws = raws.flatMap((r) => vals.flatMap((v) => fills(v, ref.dq).map((filled) => r + text + filled)));
     }
-    if (raws.length > cap || raws.some((r) => r.length > MAX_VALUE)) return { alts: [[word]], wild: true, open };
+    // past the cap the values are still the line's own
+    if (raws.length > cap || raws.some((r) => r.length > MAX_VALUE)) return { alts: [[word]], wild: true, open, made: true, args };
   }
   raws = raws.map((r) => r + word.slice(at));
-  if (assign) return { alts: [raws.length === 1 ? [raws[0].split(BREAK).join(" ")] : [word]], wild, open };
+  if (assign) return { alts: [raws.length === 1 ? [raws[0].split(BREAK).join(" ")] : [word]], wild, open, made, args };
   // quoting can leave an empty word (`""`); a bare value that was empty leaves none
   const alts = raws.map((r) => {
     const list = r.split(BREAK).filter((x) => x !== "");
     return list.length || !spans ? list : [""];
   });
-  return { alts, wild, open };
+  return { alts, wild, open, made, args };
 }
 
 /**
@@ -2286,21 +2335,42 @@ function spellWord(word, spans, vars, { cap, braces, vanish = false, nest = 0 })
  * bash by runguard-guards.test.ts #494). $HOME and $PWD are always set and
  * never vanish. `opts.wild` carries the wild words of a line a runner re-reads,
  * its words requoted (#311). Past SPELL_CAP readings a word stays as typed, wild.
+ *
+ * Each reading also says how a word it could not spell came to be (#539), for a
+ * guard that must tell a command word the line itself makes from one that
+ * comes from outside it. `made` holds the words built from a value the line
+ * gave and the reader won't work out: an operator on a name the line assigned
+ * (zsh's `${=N}`, `$=N`, `${~N}`, `${^N}` and `${(z)N}` among them), a `+=`, an
+ * array, a `read`, a `printf -v`, a `mapfile`. `args` holds the words with a
+ * positional in them. A substitution, and a name the line only ever set from
+ * one, are in neither: their value is the run's. Under `opts.kept` a name the
+ * line spelled and later set from a substitution is read with each value it
+ * spelled as well, a reading each, where it used to stay as typed alone
+ * (`C='git reset --hard'; false && C=$(true); $C`), and so is a name a
+ * default that assigns gave a word (`: ${D:=git}; $D reset --hard`), which
+ * stays a name the line never assigned besides, since the session may hold a
+ * value of its own. Only the run guard asks, so the other guards read such
+ * words as before (a dated claim, 2026-11-18: with a default's word read as
+ * the name's one value, the harness guard passed `: ${D:=build}; rm -rf "$D"`,
+ * which it refuses, and with D=hooks in the session that is hooks). Asserted
+ * by shell-words.test.ts "(#539)".
  */
 export function spellWords(seg, vars, opts = {}) {
   const cap = opts.cap ?? SPELL_CAP;
   const braces = opts.braces ?? true;
   const read = (vanish) => {
-    let readings = [{ words: [], wild: new Set(), open: new Set() }];
+    let readings = [{ words: [], wild: new Set(), open: new Set(), made: new Set(), args: new Set() }];
     seg.words.forEach((word, k) => {
-      let { alts, wild, open } = spellWord(word, seg.quotes?.[k] ?? null, vars, { cap, braces, vanish });
-      if (readings.length * alts.length > cap) { alts = [[word]]; wild = true; }
+      let { alts, wild, open, made, args } = spellWord(word, seg.quotes?.[k] ?? null, vars, { cap, braces, vanish, kept: Boolean(opts.kept) });
+      if (readings.length * alts.length > cap) { alts = [[word]]; wild = true; made = true; }
       if (opts.wild?.has(word)) wild = true;
       const note = (reading, list) => {
         for (const w of list) {
           reading.words.push(w);
           if (wild) reading.wild.add(w);
           if (open && !vanish) reading.open.add(w);
+          if (made) reading.made.add(w);
+          if (args) reading.args.add(w);
         }
       };
       // a reading copied only where a word really has several values, so a word per
@@ -2310,7 +2380,7 @@ export function spellWords(seg, vars, opts = {}) {
         return;
       }
       readings = readings.flatMap((r) => alts.map((list) => {
-        const out = { words: [...r.words], wild: new Set(r.wild), open: new Set(r.open) };
+        const out = { words: [...r.words], wild: new Set(r.wild), open: new Set(r.open), made: new Set(r.made), args: new Set(r.args) };
         note(out, list);
         return out;
       }));
@@ -3027,4 +3097,136 @@ export function suCommandString(args) {
     }
   }
   return null;
+}
+
+// A command word the line itself makes (#539)
+
+// The most alias values one command word is followed through before the line is called unread.
+const ALIAS_STEPS = 8;
+
+/**
+ * True when a `set` command gives the shell its arguments (#539): `set -- a b`,
+ * `set a b`, `set -e -- a`. `words` start at `set`. Its options alone (`set -e`,
+ * `set -o pipefail`, `set -euo pipefail`, `set +x`) set none: an `o` that ends a
+ * cluster takes the next word as its option's name.
+ */
+export function setsArgs(words) {
+  if (words[0] !== "set") return false;
+  for (let k = 1; k < words.length; k++) {
+    const a = words[k];
+    if (a === "--" || a === "-") return true;
+    if (/^[-+][A-Za-z]*o$/.test(a)) { k++; continue; }
+    if (!/^[-+]/.test(a)) return true;
+  }
+  return false;
+}
+
+/**
+ * What an `alias` command defines (#539), as { defs: [[name, value]], odd }.
+ * `words` start at `alias`, spelled. `odd` says an option stood before a
+ * definition other than bash's `-p`: zsh's `-g` puts the name anywhere on a
+ * line and `-s` on a file's suffix, which no command word shows. A word with
+ * no `=` prints an alias and defines none.
+ */
+export function aliasDefs(words) {
+  const defs = [];
+  let odd = false;
+  let k = 1;
+  for (; k < words.length; k++) {
+    if (words[k] === "--") { k++; break; }
+    if (!/^[-+]/.test(words[k])) break;
+    if (words[k] !== "-p") odd = true;
+  }
+  for (; k < words.length; k++) {
+    const eq = words[k].indexOf("=");
+    if (eq > 0) defs.push([words[k].slice(0, eq), words[k].slice(eq + 1)]);
+  }
+  return { defs, odd: odd && defs.length > 0 };
+}
+
+/**
+ * An alias's value as the one plain command it is, or null (#539): its words,
+ * with the redirects and feeds it carries. Null for a value that is more than
+ * that -- two commands, a pipe, a reserved word, a substitution's body, or a
+ * quote it leaves open, which would turn the text typed after the name inside
+ * out (`alias q="echo '"`).
+ */
+function aliasCommand(value, read) {
+  const segs = shellSegments(value, read);
+  if (!segs.length) return { words: [], quotes: [], redirects: [], heredocs: [], herestrings: [], inputs: [] };
+  const [s] = segs;
+  return segs.length === 1 && !tooDeep(segs) && !s.reserved.length && s.op === null ? s : null;
+}
+
+/** True when an alias's value can be read as one plain command (aliasCommand). */
+export function aliasReadable(value, read = {}) {
+  return aliasCommand(value, read) !== null;
+}
+
+/**
+ * The other ways a segment reads once the line's aliases are counted in (#539):
+ * { segs, unread }. A shell swaps an alias for its value where a command word
+ * stands, typed bare -- before any expansion, so a quoted or escaped name (`\g`,
+ * `'g'`) and one a variable holds are no alias -- and reads the result again:
+ * the value's own first word may be an alias, though never the same one twice,
+ * and after a value that ends in a blank the next word is looked up too.
+ * `aliases` maps a name to every value the line gave it. Each step adds a
+ * segment with the value's words in the name's place and its redirects and
+ * feeds beside the segment's own; the segment as typed is still the caller's
+ * to judge, since a shell with alias expansion off runs that. `unread` names an
+ * alias whose value is no plain command, or a chain past ALIAS_STEPS. `word` is
+ * the segment's own command word when it is typed bare, where an alias defined
+ * later could stand, else null.
+ */
+export function aliasReadings(seg, aliases, read = {}) {
+  const commandAt = (words, from) => {
+    let k = from;
+    while (k < words.length && ASSIGNMENT.test(words[k])) k++;
+    return k;
+  };
+  const first = commandAt(seg.words, 0);
+  const out = { segs: [], unread: null, word: first < seg.words.length && !seg.quotes?.[first] ? seg.words[first] : null };
+  if (!aliases.size) return out;
+  let steps = 0;
+  // Where a segment's words can hold an alias, from `from` on: the command word, and
+  // the word after its wrappers. bash looks a word up after `time`; after any wrapper
+  // is more than a shell reads (`sudo g` is no alias), and never less.
+  const spots = (s, from, used) => {
+    const at = commandAt(s.words, from);
+    const rest = unwrap(s.words.slice(at), read).words;
+    const past = s.words.length - rest.length;
+    const list = [{ seg: s, at, used }];
+    if (rest.length && past > at && s.words[past] === rest[0]) list.push({ seg: s, at: past, used });
+    return list;
+  };
+  let frontier = spots(seg, 0, new Set());
+  while (frontier.length) {
+    const next = [];
+    for (const { seg: from, at, used } of frontier) {
+      const name = from.words[at];
+      if (name === undefined || from.quotes?.[at] || !aliases.has(name) || used.has(name)) continue;
+      for (const value of aliases.get(name)) {
+        const v = ++steps > ALIAS_STEPS ? null : aliasCommand(value, read);
+        if (!v) return { ...out, unread: name };
+        const quotes = from.quotes ?? from.words.map(() => null);
+        const feeds = [...(v.feeds ?? []), ...(from.feeds ?? [])];
+        const made = {
+          ...from,
+          words: [...from.words.slice(0, at), ...v.words, ...from.words.slice(at + 1)],
+          quotes: [...quotes.slice(0, at), ...v.quotes, ...quotes.slice(at + 1)],
+          redirects: [...v.redirects, ...from.redirects],
+          heredocs: [...v.heredocs, ...from.heredocs],
+          herestrings: [...(v.herestrings ?? []), ...(from.herestrings ?? [])],
+          inputs: [...(v.inputs ?? []), ...(from.inputs ?? [])],
+          ...(feeds.length ? { feeds } : {}),
+        };
+        out.segs.push(made);
+        const seen = new Set([...used, name]);
+        next.push(...spots(made, at, seen));
+        if (/[ \t]$/.test(value)) next.push({ seg: made, at: at + v.words.length, used: seen });
+      }
+    }
+    frontier = next;
+  }
+  return out;
 }

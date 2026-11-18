@@ -3155,13 +3155,20 @@ describe("a word the line itself makes: how it came to be, and the aliases it st
     }
   });
 
-  it("a `${NAME:=word}` assigns NAME for the commands after it, unless the line already did", () => {
-    expect(lastRead(": ${D:=git}; $D reset --hard").map((r) => r.words)).toEqual([["git", "reset", "--hard"]]);
-    expect(lastRead(": ${D=git}; $D status").map((r) => r.words)).toEqual([["git", "status"]]);
-    expect(lastRead("D=ls; : ${D:=git}; $D").map((r) => r.words)).toEqual([["ls"]]);
-    expect(lastRead("C=git; : ${D:=$C}; $D x").map((r) => r.words)).toEqual([["git", "x"]]);
-    // `:-` gives the word and assigns nothing: the name is still the session's
-    expect(lastRead(": ${D:-git}; $D x").map((r) => r.words[0])).toContain("$D");
+  it("under `kept`, a `${NAME:=word}` is one more value NAME may hold after it, and to every other reader NAME is as it was", () => {
+    const KEPT = { kept: true };
+    expect(lastRead(": ${D:=git}; $D reset --hard", KEPT).map((r) => r.words)).toContainEqual(["git", "reset", "--hard"]);
+    expect(lastRead(": ${D=git}; $D status", KEPT).map((r) => r.words)).toContainEqual(["git", "status"]);
+    expect(lastRead("C=git; : ${D:=$C}; $D x", KEPT).map((r) => r.words)).toContainEqual(["git", "x"]);
+    // the session may hold a value of its own: the name as typed is still a reading, and so is the name gone
+    expect(lastRead(": ${D:=git}; $D x", KEPT).map((r) => r.words)).toContainEqual(["$D", "x"]);
+    // a name the line already assigned keeps what it has, and `:-` gives a word and assigns nothing
+    expect(lastRead("D=ls; : ${D:=git}; $D", KEPT).map((r) => r.words)).toEqual([["ls"]]);
+    expect(lastRead(": ${D:-git}; $D x", KEPT).map((r) => r.words)).not.toContainEqual(["git", "x"]);
+    // an operator on a name only a default gave a value is the line's own
+    expect([...lastRead(": ${D:=git}; ${D:-x} reset --hard", KEPT)[0].made]).toEqual(["${D:-x}"]);
+    // without `kept` nothing changes: a name the line never assigned, read as typed and as nothing
+    expect(lastRead(": ${D:=git}; $D reset --hard").map((r) => r.words)).toEqual([["$D", "reset", "--hard"], ["reset", "--hard"]]);
   });
 
   it("`args` marks a positional, and nothing else", () => {

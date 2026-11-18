@@ -2063,7 +2063,20 @@ reset, and `--exec 'npm test'` passes (asserted by
 redirect is no word of its command (#591): `git reset
 --hard>/dev/null` is the hard reset, and `bash <<< '…' 2>/dev/null`
 runs what it is fed (asserted by `runguard-guards.test.ts` "(#591)",
-against `/bin/bash` with a stand-in git). An MCP tool's
+against `/bin/bash` with a stand-in git). A command word the line
+itself builds is resolved or refused, and is no unknown program (#539):
+a shell alias defined on an earlier line is read as its value, so
+`alias g=git` and then `g reset --hard` is the hard reset, with
+`shopt -s expand_aliases` or without; and a command word made from an
+operator on a variable the line set (`${C:-x}`), a `+=`, an array, a
+`read`, or the arguments `set --` gives is refused, since the guard
+can't say what it runs. `CMD=ls; $CMD`, `run() { "$@"; }; run npm test`
+and `alias ll='ls -la'` pass. A command kept in an array and run from
+it (`cmd=(npm test); "${cmd[@]}"`) is refused with the rest, by
+decision: write the command out. A command word from outside the line
+(`$GIT`, `$(which git)`) is not seen, as before (asserted by
+`runguard-guards.test.ts` "(#539)", against bash 3.2 and 5.3 with a
+stand-in git). An MCP tool's
 command line is read the same way (see *Which tools
 the guards see*, below). Quoted text that only mentions git never trips
 it — a commit message saying "never `git reset --hard`" passes. A
