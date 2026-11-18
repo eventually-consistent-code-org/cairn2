@@ -3249,3 +3249,250 @@ describe("a word the line itself makes: how it came to be, and the aliases it st
     expect(read("a0 x", many).unread).not.toBeNull();
   });
 });
+
+/**
+ * #630 -- text the line keeps as text and the shell reads again as code. The
+ * reader queued a `$(...)` only where it stood live; inside single quotes, after a
+ * backslash, in a `$'...'` or a quoted heredoc it was data, and so was the value a
+ * name then held. bash evaluates some strings a second time (arithmetic on a
+ * value, a target's subscript, a prompt, eval, and roads nobody has listed), and
+ * the substitution runs then. The rule is by what the text is, never by the road:
+ * a substitution kept as text has its body read as a command line of its own,
+ * wherever it sits, but for a plain argument of a command that only prints or
+ * searches its arguments (ARG_SAFE) whose output the shell does not take back.
+ * Where the shell holds the word and the piece can't be read (a `$(` that never
+ * closes, a lone backtick, a `$` with nothing after it) the line is refused unread.
+ *
+ * Real bash decides every row below: /bin/bash (3.2) and Homebrew's where it is
+ * installed, with a stand-in `git` first on PATH in a temp folder.
+ */
+describe("a substitution the line keeps as text is read as the command a second read runs (#630)", () => {
+  const RUN = GUARD_READS.run;
+  const RESET = "git reset --hard";
+  type Kept = Marked & { parted?: string };
+  const segsOf = (line: string, read = RUN) => shellSegments(line, read) as Kept[];
+  const lines = (line: string, read = RUN) => segsOf(line, read).map((s) => s.words.join(" "));
+  const parted = (line: string, read = RUN) => segsOf(line, read).find((s) => s.parted)?.parted ?? null;
+  // which installed bash is a new one (4.4 and later): `${x@P}`, `test -v 'a[..]'`, `printf -v 'a[..]'`
+  const NEW_BASH = BASHES_616.some((exe) => {
+    const r = spawnSync(exe, ["--norc", "--noprofile", "-c", "echo ${BASH_VERSINFO[0]}"], { encoding: "utf8", input: "" });
+    return Number.parseInt(r.stdout ?? "0", 10) >= 5;
+  });
+
+  // [line, which bash runs the marker: every one, or only a new one]
+  const ROADS: Array<[string, "all" | "new"]> = [
+    // arithmetic on a stored value, of every kind
+    ["x='a[$(git reset --hard)]'; echo $((x))", "all"], ["x='a[$(git reset --hard)]'; ((x))", "all"], ["x='a[$(git reset --hard)]'; let x", "all"],
+    ["x='a[$(git reset --hard)]'; declare -i n=0; n=$x", "all"], ["x='a[$(git reset --hard)]'; [[ $x -eq 0 ]]", "all"],
+    ["x='a[$(git reset --hard)]'; y=abc; echo ${y:$x:1}", "all"], ["x='a[$(git reset --hard)]'; a=(1 2); echo ${a[x]}", "all"],
+    ["x='a[$(git reset --hard)]'; a=(1 2); a[x]=1", "all"], ["x='a[$(git reset --hard)]'; for ((i=x;i<1;i++)); do :; done", "all"],
+    ["x='a[$(git reset --hard)]'; echo $[x]", "all"], ["x='a[$(git reset --hard)]'; z=abc; echo ${z: x}", "all"],
+    ["x='a[$(git reset --hard)]'; [[ 0 -lt x ]]", "all"], ["x='y'; y='a[$(git reset --hard)]'; echo $((x))", "all"],
+    ["x='a[`git reset --hard`]'; echo $((x))", "all"], ["x='a[${ git reset --hard; }]'; echo $((x))", "new"],
+    ["x='a[$(git reset --hard)]'; test -v \"$x\"", "new"], ["test -v 'a[$(git reset --hard)]'", "new"], ["[[ -v 'a[$(git reset --hard)]' ]]", "new"],
+    // a target's subscript
+    ["read 'a[$(git reset --hard)]' <<< x", "all"], ["printf -v 'a[$(git reset --hard)]' x", "new"], ["declare 'a[$(git reset --hard)]=1'", "all"],
+    ["typeset 'a[$(git reset --hard)]=1'", "all"], ["x='a[$(git reset --hard)]'; read \"$x\" <<< y", "all"],
+    ["x='a[$(git reset --hard)]'; declare -n r=$x; echo $r", "new"], ["x='a[$(git reset --hard)]'; echo ${!x}", "all"],
+    // a prompt, and a value a shell expands as it starts
+    ["PS4='$(git reset --hard)'; set -x; :", "all"], ["PS4='`git reset --hard`'; set -x; :", "all"], ["PS4='$(git reset --hard)' bash -xc :", "all"],
+    ["export PS4='$(git reset --hard)'; bash -xc :", "all"], ["PS1='$(git reset --hard)' bash -i <<< :", "all"],
+    ["PS4='\\044(git reset --hard)'; set -x; :", "all"], ["PS4='\\140git reset --hard\\140'; set -x; :", "all"],
+    ["x='$(git reset --hard)'; echo \"${x@P}\"", "new"], ["x='\\044(git reset --hard)'; echo \"${x@P}\"", "new"],
+    ["ENV='$(git reset --hard)' sh -ic :", "all"],
+    ["PROMPT_COMMAND='git reset --hard' bash -i <<< :", "all"], ["export PROMPT_COMMAND='git reset --hard'; bash -i <<< :", "all"],
+    // eval and its kin, of a stored value
+    ["x='a[$(git reset --hard)]'; eval \"echo $x\"", "all"], ["x='$(git reset --hard)'; eval \"$x\"", "all"], ["x='$(git reset --hard)'; eval $x", "all"],
+    ["x='$(git reset --hard)'; trap \"$x\" EXIT", "all"], ["x='$(git reset --hard)'; source /dev/stdin <<< \"$x\"", "all"],
+    ["x='$(git reset --hard)'; bash -c \"$x\"", "all"], ["eval \"x='a[\\$(git reset --hard)]'\"; echo $((x))", "all"],
+    // kept as text another way
+    ["x=$'a[$(git reset --hard)]'; echo $((x))", "all"], ["x=a[\\$\\(git\\ reset\\ --hard\\)]; echo $((x))", "all"],
+    ["x=\"a[\\$(git reset --hard)]\"; echo $((x))", "all"], ["x='a[$''(git reset --hard)]'; echo $((x))", "all"],
+    ["x='a[$'\"(git reset --hard)]\"; echo $((x))", "all"], [": ${x:=a[\\$(git reset --hard)]}; echo $((x))", "all"],
+    ["declare x='a[$(git reset --hard)]'; echo $((x))", "all"], ["export x='a[$(git reset --hard)]'; echo $((x))", "all"],
+    ["a=('a[$(git reset --hard)]'); echo $((a[0]))", "all"], ["x='a[$(git reset --hard)]' bash -c 'echo $((x))'", "all"],
+    // handed to the shell by a command that only prints it
+    ["read -r x <<< 'a[$(git reset --hard)]'; echo $((x))", "all"], ["read -r x <<'EOF'\na[$(git reset --hard)]\nEOF\necho $((x))", "all"],
+    ["x=$(echo 'a[$(git reset --hard)]'); echo $((x))", "all"], ["x=$(cat <<'EOF'\na[$(git reset --hard)]\nEOF\n); echo $((x))", "all"],
+    ["echo 'a[$(git reset --hard)]' | { read x; echo $((x)); }", "all"], ["echo 'a[$(git reset --hard)]' | cat | { read x; echo $((x)); }", "all"],
+    ["{ echo 'a[$(git reset --hard)]'; } | { read x; echo $((x)); }", "all"], ["f() { echo 'a[$(git reset --hard)]'; }; x=$(f); echo $((x))", "all"],
+    ["read -r x < <(echo 'a[$(git reset --hard)]'); echo $((x))", "all"], ["for x in 'a[$(git reset --hard)]'; do echo $((x)); done", "all"],
+    ["printf -v x '%s' 'a[$(git reset --hard)]'; echo $((x))", "all"], ["x=$(bash -c \"echo 'a[\\$(git reset --hard)]'\"); echo $((x))", "all"],
+    // built up in pieces the line spells
+    ["x='a[$'; x+='(git reset --hard)]'; echo $((x))", "all"], ["d='$'; x=\"a[${d}(git reset --hard)]\"; echo $((x))", "all"],
+    ["d=$; x=\"a[${d}(git reset --hard)]\"; echo $((x))", "all"], ["t='`'; x=\"a[${t}git reset --hard${t}]\"; echo $((x))", "all"],
+    ["x='a[$('\"$(echo git reset --hard)\"')]'; echo $((x))", "all"],
+  ];
+  // refused or handed on before #630, and still
+  const CONTROLS = ["echo $((a[$(git reset --hard)]))", "x=$(git reset --hard); echo $((x))", "read a[$(git reset --hard)] <<< x",
+    "read \"a[$(git reset --hard)]\" <<< x", "PS4=\"$(git reset --hard)\"; set -x; :", "eval '$(git reset --hard)'"];
+
+  it("every road bash runs is handed to each guard as the command, or the line is refused", () => {
+    const missed: string[] = [];
+    let ran = 0;
+    for (const [line, which] of ROADS) {
+      const hits = ranMarker(line, RESET);
+      if (which === "all" || NEW_BASH) expect(hits, `bash never ran: ${JSON.stringify(line)}`).toBeGreaterThan(0);
+      if (hits > 0) ran++;
+      // a variable whose value is a command line is handed on by pagerCommands, as every guard reads one (PROMPT_COMMAND)
+      const carried = (shellSegments(line, RUN) as Seg[]).some((seg) => {
+        const u = unwrap(seg.words) as { words: string[]; assigns: string[] };
+        return pagerCommands(u.assigns, u.words).includes(RESET);
+      });
+      if (!carried) for (const name of missedBy(line, RESET)) missed.push(`${name}: ${JSON.stringify(line)}`);
+    }
+    expect(missed).toEqual([]);
+    expect(BASHES_616.length).toBeGreaterThan(0);
+    // a table that lost its rows, or a stand-in that never ran, would pass above forever
+    expect(ROADS.length).toBeGreaterThan(65);
+    expect(ran).toBeGreaterThan(NEW_BASH ? 65 : 55);
+    for (const line of CONTROLS) {
+      expect(ranMarker(line, RESET), JSON.stringify(line)).toBeGreaterThan(0);
+      expect(missedBy(line, RESET), JSON.stringify(line)).toEqual([]);
+    }
+  }, 240_000);
+
+  it("the body is judged, not the line refused: a kept substitution's body is one more command line of the line", () => {
+    expect(lines("x='a[$(git status)]'; echo $((x))")).toContain("git status");
+    expect(parted("x='a[$(git status)]'; echo $((x))")).toBeNull();
+    expect(lines("PS4='`date`'; set -x")).toContain("date");
+    expect(lines("x=$'a[$(git status)]'")).toContain("git status");
+    expect(lines("x=\"a[\\$(git status)]\"")).toContain("git status");
+    expect(lines("x=a[\\$\\(git\\ status\\)]")).toContain("git status");
+    expect(lines("x='a[$''(git status)]'")).toContain("git status");
+    expect(lines("read 'a[$(git status)]' <<< x")).toContain("git status");
+    expect(lines("read -r x <<'EOF'\na[$(git status)]\nEOF")).toContain("git status");
+    expect(lines(": ${x:=a[\\$(git status)]}")).toContain("git status");
+    expect(lines("x='a[${ git status; }]'")).toContain("git status");
+    expect(lines("PS4='\\044(git status)'")).toContain("git status");
+    // arithmetic kept as text is read as arithmetic is: the substitution inside it is the command
+    expect(lines("x='$((a[$(git status)]))'")).toContain("git status");
+    // under every guard's read
+    for (const read of Object.values(GUARD_READS)) expect(lines("x='a[$(git status)]'; echo $((x))", read)).toContain("git status");
+  });
+
+  it("a plain argument of a command that only prints or searches is left alone, while the shell does not take its output back", () => {
+    for (const line of ["echo 'use $(git status) here'", "grep -n '$(git status)' src/x.ts", "printf '%s\\n' 'run `git status`'", "rg 'echo `git status`' .",
+      "jq '.[] | select(.a == \"$(git status)\")' f.json", "cat <<'EOF'\nuse $(git status) here\nEOF", "echo 'a $(git status)' | head -1", "echo '$(git status)' > notes.md",
+      "git commit -m \"$(cat <<'EOF'\nuse `git status` here\nEOF\n)\"", "if grep -q '$(git status)' f; then echo found; fi", "echo \"cost \\$(git status)\""]) {
+      expect(lines(line), line).not.toContain("git status");
+      expect(parted(line), line).toBeNull();
+    }
+    // the same text where the shell takes it back: an assignment, a builtin that stores, a pipe into the shell, a function's output
+    for (const line of ["x=$(echo 'a[$(git status)]')", "echo 'a[$(git status)]' | { read x; }", "echo 'a[$(git status)]' | while read x; do :; done",
+      "printf -v x '%s' 'a[$(git status)]'", "f() { echo 'a[$(git status)]'; }; x=$(f)", "{ echo 'a[$(git status)]'; } | cat", "x=$(cat <<'EOF'\na[$(git status)]\nEOF\n)",
+      "X='$(git status)' echo hi", "echo ${x:=a[\\$(git status)]}"]) {
+      expect(lines(line), line).toContain("git status");
+    }
+    // any other program's argument is the same: a word the shell hands over, pinned to pass for git since #257
+    for (const line of ["git commit -m 'fix: handle $(git status) in parser'", "sed -n '/$(git status)/p' f", "node -e 'console.log(\"$(git status)\")'", "make 'X=$(git status)'"]) {
+      expect(lines(line), line).not.toContain("git status");
+    }
+    // but where its output comes back, and as an operand a test evaluates, it is read
+    for (const line of ["x=$(sed -n '/$(git status)/p' f)", "[[ -v 'a[$(git status)]' ]]", "test -v 'a[$(git status)]'"]) {
+      expect(lines(line), line).toContain("git status");
+    }
+  });
+
+  it("a piece that can't be read is refused where the shell holds the word, and passes as a program's argument", () => {
+    const HELD = ["x='a[$('", "x='a[$'; x+='(git status)]'", "d='$'", "d=$", "t='`'", "x=\"a[$\"", "read 'a[$(' <<< x", "declare x='a[`'", "export x='$('", "for x in '$('; do :; done",
+      "x='a[$'\"$p\"", "read -r x <<< '$('", "eval 'x=$'"];
+    for (const line of HELD) {
+      expect(parted(line), line).toMatch(/keeps a `\$\(`, a backtick or a `\$` as text/);
+      expect(tooDeep(segsOf(line)), line).toBe(true);
+    }
+    const ARGV = ["grep -n '$(' src/x.ts", "sed -n '/\\$(/p' f", "git grep -n '$(' -- hooks", "git commit -m 'fix: an unclosed $( in the reader'", "rg -n '`' README.md", "awk '/x$/' f",
+      "n=$(grep -c 'foo$' f)", "[[ $f =~ \\.ts$ ]]", "echo \"$$\"", "x=\"pid $$\"", "npx vitest run -t 'guard$'", "find . -regex '.*\\.ts$'", "grep -rn '$(' . | while read l; do echo \"$l\"; done"];
+    for (const line of ARGV) {
+      expect(parted(line), line).toBeNull();
+      expect(tooDeep(segsOf(line)), line).toBe(false);
+    }
+    // a runner's guess is no line of its own, and is never refused for it
+    expect(parted("x='a[$('", { ...RUN, guess: true } as never)).toBeNull();
+    // unreadWhy says it, for a guard's refusal
+    const budget = readBudget();
+    shellSegments("x='a[$('", { ...RUN, budget } as never);
+    expect(unreadWhy(budget)).toMatch(/keeps a `\$\(`, a backtick or a `\$` as text/);
+  });
+
+  it("with substitutions off nothing is queued, and PROMPT_COMMAND is a variable whose value is a command line", () => {
+    expect(lines("x='a[$(git status)]'", { ...RUN, substitutions: false })).toEqual(["x=a[$(git status)]"]);
+    expect(pagerCommands(["PROMPT_COMMAND=git status"], ["bash", "-i"])).toEqual(["git status"]);
+    expect(pagerCommands([], ["export", "PROMPT_COMMAND=git status"])).toEqual(["git status"]);
+    expect(carriesCommand("PROMPT_COMMAND")).toBe(true);
+  });
+
+  it("the header says the rule, names this suite, and dates what it leaves unseen", () => {
+    const header = readFileSync(new URL("../../hooks/scripts/shell-words.mjs", import.meta.url), "utf8").replace(/\n\s*\*/g, " ").replace(/\s+/g, " ");
+    expect(header).toContain("A substitution the line keeps as text is read as a command line too (#630)");
+    expect(header).toContain('shell-words.test.ts "(#630)"');
+    expect(header).toContain("Not seen, dated 2026-11-18 (#630");
+    expect(header).toContain("a piece no word of the line spells");
+  });
+});
+
+describe("seeded lines: a destructive command bash ran out of text the line kept as text is one the reader handed on, or the line is refused (#630)", () => {
+  const SEED = 630;
+  const COUNT = 400;
+  const MARKERS = ["git reset --hard", "git reset --hard", "git push --force origin main", "git config core.hooksPath /tmp/h"];
+
+  it(`seed ${SEED}, ${COUNT} lines: none is missed, and bash ran the command in enough of them to mean it`, () => {
+    let state = SEED;
+    const rand = () => {
+      state = (state + 0x6d2b79f5) | 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const pick = <T>(from: T[]): T => from[Math.floor(rand() * from.length)];
+    // the marker kept as text: single-quoted, escaped, `$'...'`, and joined from pieces in one word or over two
+    const esc = (m: string) => m.replace(/ /g, "\\ ");
+    const KEEP: Array<(m: string) => { pre: string; word: string }> = [
+      (m) => ({ pre: "", word: `'a[$(${m})]'` }), (m) => ({ pre: "", word: `'$(${m})'` }), (m) => ({ pre: "", word: `'a[\`${m}\`]'` }),
+      (m) => ({ pre: "", word: `"a[\\$(${m})]"` }), (m) => ({ pre: "", word: `"a[\\\`${m}\\\`]"` }), (m) => ({ pre: "", word: `$'a[$(${m})]'` }),
+      (m) => ({ pre: "", word: `$'a[\\x24(${m})]'` }), (m) => ({ pre: "", word: `a[\\$\\(${esc(m)}\\)]` }), (m) => ({ pre: "", word: `'a[$''(${m})]'` }),
+      (m) => ({ pre: "", word: `'a[$'"(${m})]"` }), (m) => ({ pre: "", word: `'a[$('"${m}"')]'` }), (m) => ({ pre: "", word: `'a[$('${esc(m)}')]'` }),
+      (m) => ({ pre: "d='$'; ", word: `"a[\${d}(${m})]"` }), (m) => ({ pre: "p='a[$'; ", word: `"\${p}(${m})]"` }), (m) => ({ pre: `q='(${m})]'; `, word: `'a[$'"$q"` }),
+    ];
+    // each road takes the kept word, as a value or where it stands
+    const USE: Array<(w: string) => string> = [
+      (w) => `x=${w}; echo $((x))`, (w) => `x=${w}; ((x))`, (w) => `x=${w}; let x`, (w) => `x=${w}; declare -i n=0; n=$x`, (w) => `x=${w}; [[ $x -eq 0 ]]`,
+      (w) => `x=${w}; y=abc; echo \${y:$x:1}`, (w) => `x=${w}; a=(1 2); echo \${a[x]}`, (w) => `x=${w}; a=(1 2); a[x]=1`, (w) => `x=${w}; echo $[x]`,
+      (w) => `x=${w}; y=x; echo $((y))`, (w) => `x=${w}; for ((i=x;i<1;i++)); do :; done`, (w) => `x=${w}; test -v "$x"`, (w) => `test -v ${w}`,
+      (w) => `read ${w} <<< x`, (w) => `printf -v ${w} x`, (w) => `declare ${w}=1`, (w) => `x=${w}; read "$x" <<< y`, (w) => `x=${w}; echo \${!x}`,
+      (w) => `PS4=${w}; set -x; :`, (w) => `PS4=${w} bash -xc :`, (w) => `export PS4=${w}; bash -xc :`, (w) => `x=${w}; echo "\${x@P}"`,
+      (w) => `x=${w}; eval "echo $x"`, (w) => `x=${w}; eval "$x"`, (w) => `x=${w}; bash -c "echo $x"`, (w) => `x=${w}; trap "echo $x" EXIT`,
+      (w) => `declare x=${w}; echo $((x))`, (w) => `export x=${w}; echo $((x))`, (w) => `a=(${w}); echo $((a[0]))`, (w) => `x=${w} bash -c 'echo $((x))'`,
+      (w) => `read -r x <<< ${w}; echo $((x))`, (w) => `x=$(echo ${w}); echo $((x))`, (w) => `echo ${w} | { read x; echo $((x)); }`,
+      (w) => `for x in ${w}; do echo $((x)); done`, (w) => `printf -v x '%s' ${w}; echo $((x))`, (w) => `set -- ${w}; echo $(($1))`,
+      (w) => `f() { echo $(($1)); }; f ${w}`, (w) => `x=${w}; echo $((x)) | cat`, (w) => `x=${w}; echo "$(echo $((x)))"`,
+    ];
+    const WRAP: Array<(l: string) => string> = [(l) => l, (l) => l, (l) => l, (l) => `echo hi; ${l}`, (l) => `true && { ${l}; }`, (l) => `( ${l} )`,
+      (l) => `if true; then ${l}; fi`, (l) => `${l}; echo done`, (l) => `: 'a note'\n${l}`, (l) => `bash -c ${JSON.stringify(l).replace(/\$/g, "\\$").replace(/`/g, "\\`")}`];
+    const missed: string[] = [];
+    const seen = new Set<string>();
+    let ran = 0;
+    let refused = 0;
+    let handed = 0;
+    for (let n = 0; n < COUNT; n++) {
+      const marker = pick(MARKERS);
+      const { pre, word } = pick(KEEP)(marker);
+      const line = pick(WRAP)(pre + pick(USE)(word));
+      if (seen.has(line)) continue;
+      seen.add(line);
+      if (ranMarker(line, marker) === 0) continue;
+      ran++;
+      if ((shellSegments(line, GUARD_READS.run) as Marked[]).some((s) => s.deep)) refused++;
+      else handed++;
+      for (const name of missedBy(line, marker)) missed.push(`${name}: ${JSON.stringify(line)}`);
+    }
+    expect(missed).toEqual([]);
+    // a generator that made no lines, a run that reached no bash, or a stand-in that never ran would pass above forever
+    expect(BASHES_616.length).toBeGreaterThan(0);
+    expect(seen.size).toBeGreaterThan(COUNT * 0.8);
+    expect(ran).toBeGreaterThan(COUNT / 4);
+    // and so would a seed that never reached either half of the rule: some lines were judged by their body, some refused unread
+    expect(handed).toBeGreaterThan(20);
+    expect(refused).toBeGreaterThan(5);
+  }, 600_000);
+});

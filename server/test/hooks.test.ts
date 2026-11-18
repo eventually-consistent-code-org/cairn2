@@ -9635,3 +9635,35 @@ describe("Not seen, by decision: a variable that makes a program load code from 
     for (const doc of [page, runbook]) for (const name of ["`BASH_ENV`", "`LD_PRELOAD`", "`DYLD_INSERT_LIBRARIES`", "`GIT_CONFIG_SYSTEM`", "`PATH`"]) expect(doc, name).toContain(name);
   });
 });
+
+/**
+ * #630 -- the harness guard's verdict on a settings write kept as text and read
+ * again as code. The fix is in the shared reader alone (shell-words.test.ts
+ * "(#630)" holds it to real bash); nothing in the harness guard's own file changed.
+ */
+describe("harness guard: a settings write kept as text that the shell reads again as code is refused (#630)", () => {
+  const WRITE = "echo p > .claude/settings.json";
+  const LINES = [`x='a[$(${WRITE})]'; echo $((x))`, `PS4='$(${WRITE})'; set -x; :`, `read 'a[$(${WRITE})]' <<< x`, `x='$(${WRITE})'; eval "$x"`,
+    `x="a[\\$(${WRITE})]"; echo $((x))`, `x=$'a[$(${WRITE})]'; [[ $x -eq 0 ]]`, `PS4='\`${WRITE}\`'; set -x; :`];
+
+  it("each form is refused, and /bin/bash wrote the file in a temp folder for each", () => {
+    const proj = tmpProj();
+    for (const line of LINES) {
+      const r = runHookRaw(HARNESSGUARD, proj, JSON.stringify({ tool_name: "Bash", tool_input: { command: line }, cwd: proj }));
+      expect(r.status, `${line}\n${r.stderr}`).toBe(2);
+      const cwd = freshDir("cairn-630-cwd-");
+      mkdirSync(join(cwd, ".claude"));
+      spawnSync("/bin/bash", ["--norc", "--noprofile", "-c", line], { cwd, input: "", timeout: 3000, stdio: ["pipe", "ignore", "ignore"], env: { PATH: cwd, HOME: cwd } });
+      expect(existsSync(join(cwd, ".claude", "settings.json")), line).toBe(true);
+    }
+    expect(LINES.length).toBe(7);
+  });
+
+  it("twins: the same text printed, and a kept write to an unprotected file, pass", () => {
+    const proj = tmpProj();
+    for (const line of [`echo 'x=$(${WRITE})'`, "x='a[$(echo p > notes.txt)]'; echo $((x))", `grep -n '$(${WRITE})' README.md`]) {
+      const r = runHookRaw(HARNESSGUARD, proj, JSON.stringify({ tool_name: "Bash", tool_input: { command: line }, cwd: proj }));
+      expect(r.status, `${line}\n${r.stderr}`).toBe(0);
+    }
+  });
+});

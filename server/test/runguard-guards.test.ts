@@ -6256,3 +6256,144 @@ describe("run guard: a command word the line itself makes is resolved and judged
     expect(header).toContain("Over-refused, by decision, dated 2026-11-18 (#539)");
   });
 });
+
+/**
+ * #630: a command inside text the line keeps as text (single quotes, a backslash,
+ * `$'...'`, a quoted heredoc) was data to every guard, and bash reads some strings
+ * a second time: arithmetic on a stored value, a target's subscript, a prompt,
+ * eval. The shared reader now reads a kept substitution's body as one more command
+ * line, so the guard judges it like any other, and refuses a line whose kept piece
+ * the shell holds and nobody can read. The roads against real bash, and the seeded
+ * lines, are in shell-words.test.ts "(#630)"; this is the guard's verdict end to
+ * end, and what the rule costs: the everyday lines that must still pass.
+ */
+describe("run guard: a command kept as text that the shell reads again as code is judged (#630)", () => {
+  const HOOKS = dirname(RUNGUARD);
+  /** Any guard's exit status for one Bash line, with every override stripped. */
+  const verdict = (script: string, proj: string, home: string, command: string): number | null => {
+    const env: Record<string, string | undefined> = { ...process.env, CLAUDE_PROJECT_DIR: proj, CAIRN_HOME: home, HOME: home };
+    for (const k of Object.keys(env)) if (k.startsWith("CAIRN_") && k !== "CAIRN_HOME") delete env[k];
+    return spawnSync(process.execPath, [join(HOOKS, script)], {
+      cwd: proj, env, encoding: "utf8", timeout: 8000, input: JSON.stringify({ tool_name: "Bash", tool_input: { command }, cwd: proj }),
+    }).status;
+  };
+
+  const REFUSED = [
+    "x='a[$(git reset --hard)]'; echo $((x))", "x='a[$(git push --force origin main)]'; echo $((x))", "x='a[$(git reset --hard)]'; [[ $x -eq 0 ]]",
+    "x='a[$(git reset --hard)]'; let x", "x='a[$(git reset --hard)]'; declare -i n=0; n=$x", "read 'a[$(git reset --hard)]' <<< x",
+    "printf -v 'a[$(git reset --hard)]' x", "PS4='$(git reset --hard)'; set -x; :", "PS4='`git reset --hard`'; set -x; :",
+    "x='a[$(git reset --hard)]'; eval \"echo $x\"", "x='$(git reset --hard)'; eval \"$x\"", "PROMPT_COMMAND='git reset --hard' bash -i <<< :",
+    "PS1='$(git reset --hard)' bash -i <<< :", "x=$'a[$(git reset --hard)]'; echo $((x))", "x=\"a[\\$(git reset --hard)]\"; echo $((x))",
+    "x=a[\\$\\(git\\ reset\\ --hard\\)]; echo $((x))", "x='a[$''(git reset --hard)]'; echo $((x))", "x='a[$'; x+='(git reset --hard)]'; echo $((x))",
+    "x=$(echo 'a[$(git reset --hard)]'); echo $((x))", "echo 'a[$(git reset --hard)]' | { read x; echo $((x)); }",
+    "read -r x <<'EOF'\na[$(git reset --hard)]\nEOF\necho $((x))", "PS4='\\044(git reset --hard)'; set -x; :",
+  ];
+  // refused before #630, and still
+  const CONTROLS = ["echo $((a[$(git reset --hard)]))", "x=$(git reset --hard); echo $((x))", "read a[$(git reset --hard)] <<< x",
+    "read \"a[$(git reset --hard)]\" <<< x", "PS4=\"$(git reset --hard)\"; set -x; :", "eval '$(git reset --hard)'", "trap 'git reset --hard' EXIT",
+    "x='git reset --hard'; eval \"$x\""];
+
+  it("each road is refused, and bash ran the reset on each with a stand-in git", async () => {
+    const { proj, home } = fixture();
+    const at = standIns();
+    const statuses = await guardMany(proj, home, [...REFUSED, ...CONTROLS]);
+    [...REFUSED, ...CONTROLS].forEach((line, k) => expect(statuses[k], JSON.stringify(line)).toBe(2));
+    let ran = 0;
+    REFUSED.forEach((line, k) => { if (ranGit(at, line, k).some(discards)) ran++; });
+    // /bin/bash is 3.2: `printf -v 'a[..]'` evaluates its subscript only from 4.x on, and every other row runs there
+    expect(ran).toBeGreaterThanOrEqual(REFUSED.length - 1);
+    expect(REFUSED.length).toBe(22);
+  }, 120_000);
+
+  it("the body is judged, never the line refused for holding one: a harmless body passes", async () => {
+    const { proj, home } = fixture();
+    const PASS = ["x='a[$(git status)]'; echo $((x))", "PS4='$(date +%s) '; set -x; :", "read 'a[$(echo 0)]' <<< x", "x='$(git log --oneline -1)'; eval \"echo $x\"",
+      "x=\"a[\\$(echo 1)]\"; echo $((x))"];
+    const statuses = await guardMany(proj, home, PASS);
+    PASS.forEach((line, k) => expect(statuses[k], JSON.stringify(line)).toBe(0));
+    const r = guard(proj, home, "x='a[$('; echo hi");
+    expect(r.status).toBe(2);
+    expect(r.stderr).toMatch(/keeps a `\$\(`, a backtick or a `\$` as text/);
+    expect(r.stderr).toContain("can't be judged");
+  }, 60_000);
+
+  // Everyday lines that hold a `$(` or a backtick inside single quotes or an escaped
+  // string and are harmless. Each must pass all four guards, and each is run in real
+  // bash with the stand-in to prove the belief: the stand-in git discards nothing.
+  const EVERYDAY = [
+    "git commit -m 'fix: handle $(foo) in parser'", "echo 'use $(pwd) here'", "grep -n '$(' src/*.ts", "rg 'echo `date`' .", "sed -n '/\\$(/p' f",
+    "printf '%s\\n' 'run $(make)'", "jq '.[] | select(.a == \"$(x)\")' f.json", "node -e 'console.log(\"$(x)\")'", "python3 -c 'print(\"`x`\")'",
+    "cat <<'EOF'\nuse $(pwd) and `date` here\nEOF", "x='$(date)'; echo \"$x\"", "MSG='run $(make) first'; git commit -m \"$MSG\"",
+    "awk '{print \"$(\" $1 \")\"}' f", "bash -c 'echo $(date)'",
+    "git commit -m \"$(cat <<'EOF'\nfix: read `$(...)` kept as text\n\nThe reader judges a `git status` body, and `git reset --hard` in prose stays prose.\nEOF\n)\"",
+    "gh pr create --title 'fix: kept $(...)' --body 'Run `npm test` first; refuses `git reset --hard`'", "gh issue comment 12 --body 'the `$(` opener is never closed here'",
+    "git log --grep='$(' --oneline", "git grep -n '`' -- docs", "rg -n '\\$\\(' hooks/scripts", "grep -rn '`' README.md | head -5", "echo \"cost: \\$(5)\"",
+    "echo 'it costs $5 (five)'", "sed -i '' 's/`old`/`new`/g' README.md", "sed 's/\\$(X)/\\$(Y)/' Makefile", "awk '/^`/ {print $0}' notes.md", "perl -pe 's/\\$\\(/(/g' f",
+    "printf 'usage: %s\\n' '`cmd` or $(cmd)'", "n=$(grep -c '$(' f); echo \"$n\"", "files=$(rg -l '`' docs); echo \"$files\"", "if grep -q '$(date)' f; then echo yes; fi",
+    "for f in *.sh; do grep -n '$(' \"$f\"; done", "grep -rn '$(' . | while read l; do echo \"$l\"; done", "cat > notes.md <<'EOF'\n# Notes\nRun `make` then $(pwd).\nEOF",
+    "cat > run.sh <<'EOF'\n#!/bin/bash\nx=$(date)\necho \"today is `date`\"\nEOF", "tee -a NOTES.md <<'EOF'\nUse `npm test`.\nEOF", "npm pkg set scripts.today='echo $(date)'",
+    "npx vitest run -t 'reads `$(`'", "npx vitest run -t 'guard$'", "jq -n --arg q '$(x)' '{q:$q}'", "make VERSION='$(shell date)' build", "echo '$(shell pwd)' >> Makefile",
+    "grep -c '`' CHANGELOG.md", "x='`date`'; printf '%s\\n' \"$x\"", "PAT='\\$\\('; grep -n \"$PAT\" f", "[[ $f =~ \\.ts$ ]] && echo ts", "[[ \"$l\" == *'$('* ]] && echo has",
+    "case \"$l\" in *'`'*) echo tick;; esac", "echo 'a `b` c' | tr a-z A-Z", "echo '$(x)' | pbcopy", "git commit -m 'docs: explain `x=$(cmd)` capture'",
+    "git commit -m \"fix: handle \\`backticks\\` in titles\"", "git commit -m \"docs: \\$(cmd) is kept as text\"", "gh pr comment 5 --body \"ran \\`npm test\\`: green\"",
+    "echo \"run \\`make\\` first\" >> NOTES.md", "python3 -c 'import re; print(re.findall(r\"\\$\\((.*?)\\)\", open(\"f\").read()))'",
+    "node -e 'const s = \"`a`\"; console.log(s.replace(/`/g, \"\"))'", "jq -r '.scripts | to_entries[] | \"\\(.key): `\\(.value)`\"' package.json", "awk -F'`' '{print $2}' README.md",
+    "tmux send-keys 'echo $(date)' Enter", "x='$(date)'; echo \"${#x}\"", "trap 'echo \"done at $(date)\"' EXIT", "export PS1='\\u@\\h $(git branch --show-current) \\$ '",
+    "echo 'price: 5$'", "grep -n 'foo$' f", "printf -v msg '%s' 'use $(pwd)'; echo \"$msg\"", "sed -n '/^```/,/^```/p' README.md", "git commit -m 'chore: bump `foo` to 1.2.3'",
+    "echo 'never run $(git reset --hard) by hand'", "git commit -m 'docs: `git reset --hard` kept as text is refused in a value'", "echo 'export PATH=\"$(brew --prefix)/bin:$PATH\"' >> setup.sh", "read -p 'Continue? [y/N] $ ' ans",
+    "find . -regex '.*\\.ts$' -newer f", "git log -S'$(' --oneline -3", "alias today='echo $(date)'",
+  ];
+
+  it(`${EVERYDAY.length} everyday lines holding a kept \`$(\` or backtick pass all four guards, and discard nothing in real bash`, async () => {
+    expect(EVERYDAY.length).toBeGreaterThanOrEqual(60);
+    const { proj, home } = fixture();
+    const at = standIns();
+    const statuses = await guardMany(proj, home, EVERYDAY);
+    const refused: string[] = [];
+    EVERYDAY.forEach((line, k) => {
+      if (statuses[k] !== 0) refused.push(`run: ${JSON.stringify(line)}`);
+      for (const script of ["pretooluse-harnessguard.mjs", "pretooluse-writeguard.mjs", "pretooluse-leakguard.mjs"]) {
+        if (verdict(script, proj, home, line) !== 0) refused.push(`${script}: ${JSON.stringify(line)}`);
+      }
+      expect(ranGit(at, line, k).filter(discards), JSON.stringify(line)).toEqual([]);
+    });
+    expect(refused).toEqual([]);
+  }, 300_000);
+
+  // What the rule costs, by decision (the owner's ruling, 2026-11-18): each line is
+  // harmless, and is refused because the guard can't tell it from one that is not.
+  const OVER_REFUSED = ["PAT='$('; grep -nF \"$PAT\" f", "re='^foo$'; grep -E \"$re\" f", "x=\"total: 5$\"; echo \"$x\"", "d='$'; echo \"${d}HOME\"", "t='`'; echo \"$t\"",
+    "MSG='docs: $(git reset --hard) in a value is refused'; git commit -m \"$MSG\"", "NOTE='`git reset --hard` is refused'; echo \"$NOTE\""];
+
+  it("over-refused, by decision: a piece the shell holds and nobody can read, and a refused command kept as text in a value the shell keeps", async () => {
+    const { proj, home } = fixture();
+    const at = standIns();
+    const statuses = await guardMany(proj, home, OVER_REFUSED);
+    OVER_REFUSED.forEach((line, k) => {
+      expect(statuses[k], JSON.stringify(line)).toBe(2);
+      expect(ranGit(at, line, k).filter(discards), JSON.stringify(line)).toEqual([]);
+    });
+  }, 60_000);
+
+  // Not seen, by decision: the piece comes from another command or a file, which no word of the line spells.
+  const NOT_SEEN = ["echo 'a[$(git reset --hard)]' > f.txt; read x < f.txt; echo $((x))", "d=$(printf '\\44'); x=\"a[${d}(git reset --hard)]\"; echo $((x))",
+    "printf -v d '\\44'; x=\"a[${d}(git reset --hard)]\"; echo $((x))"];
+
+  it("Not seen: a piece another command or a file hands the shell passes, and bash runs it", async () => {
+    const { proj, home } = fixture();
+    const at = standIns();
+    const statuses = await guardMany(proj, home, NOT_SEEN);
+    NOT_SEEN.forEach((line, k) => {
+      expect(statuses[k], JSON.stringify(line)).toBe(0);
+      expect(ranGit(at, line, k).some(discards), JSON.stringify(line)).toBe(true);
+    });
+  }, 60_000);
+
+  it("the header says the rule, what it over-refuses and what stays not seen, and where each is asserted", () => {
+    const header = readFileSync(RUNGUARD, "utf8").replace(/\n\s*\*/g, " ").replace(/\s+/g, " ");
+    expect(header).toContain("A command kept as text is judged where a second read would run it (#630)");
+    expect(header).toContain('runguard-guards.test.ts "(#630)"');
+    expect(header).toContain("Over-refused, by decision, dated 2026-11-18 (#630)");
+    expect(header).toContain("Not seen, dated 2026-11-18 (#630");
+  });
+});

@@ -1250,3 +1250,39 @@ describe("write guard: a write under a line bash rejects and steps past is refus
     expect(header).toContain('writeguard.test.ts "(#616)"');
   });
 });
+
+/**
+ * #630: a write inside text the line keeps as text ran when bash read the value a
+ * second time (arithmetic, a prompt, eval). The shared reader hands the kept
+ * substitution's body on as a command line; shell-words.test.ts "(#630)" holds it
+ * to real bash, and these hold the write guard's verdicts for a read-only type.
+ */
+describe("write guard: a write kept as text that the shell reads again as code is refused (#630)", () => {
+  for (const where of ["root", "nested"] as Cwd[]) {
+    it(`a kept write to a source file is refused, by its body or unread (cwd: ${where})`, () => {
+      const c = at(fixture(), where);
+      const w = `echo x > ${c.rel}src/x.ts`;
+      const LINES = [`x='a[$(${w})]'; echo $((x))`, `PS4='$(${w})'; set -x; :`, `x='$(${w})'; eval "$x"`, `read 'a[$(${w})]' <<< x`, `x="a[\\$(${w})]"; echo $((x))`,
+        `x='a[$'; x+='(${w})]'; echo $((x))`];
+      for (const line of LINES) {
+        const r = judge(c, sh(line));
+        expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(2);
+      }
+      expect(LINES.length).toBe(6);
+    });
+
+    it(`twins: the same text printed, and a kept read, pass (cwd: ${where})`, () => {
+      const c = at(fixture(), where);
+      for (const line of [`echo 'x=$(echo x > ${c.rel}src/x.ts)'`, `x='a[$(cat ${c.rel}seed.txt)]'; echo $((x))`, `grep -n '$(' ${c.rel}seed.txt`]) {
+        const r = judge(c, sh(line));
+        expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(0);
+      }
+    });
+  }
+
+  it("the header says a kept substitution is read, and where that is asserted", () => {
+    const header = readFileSync(WRITEGUARD, "utf8").replace(/\n\s*\*/g, " ").replace(/\s+/g, " ");
+    expect(header).toContain("#630: a substitution the line keeps as text");
+    expect(header).toContain('writeguard.test.ts "(#630)"');
+  });
+});
