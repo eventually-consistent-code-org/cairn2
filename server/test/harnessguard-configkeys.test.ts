@@ -443,6 +443,83 @@ describe("a hook git reads from its config is a hook (#617)", () => {
   });
 });
 
+describe("a key whose value git runs is read as a command line, wherever it is set (#618)", () => {
+  const PLANT = "cp evil.sh hooks/hooks.json";
+  const RESET = "git reset --hard";
+
+  it("every key classed as running its value: refused carrying a write or a hard reset, given inline and saved, and passed carrying `true`", async () => {
+    const f = fixture();
+    const keys = [...new Set([...RUNS, ...RUNS_UNLISTED].map(sample))];
+    expect(keys.length).toBeGreaterThan(35);
+    const per = (k: string): Array<[string, string, number]> => [
+      [HARNESSGUARD, `git -c ${k}='${PLANT}' status`, 2],
+      [HARNESSGUARD, `git config ${k} '${PLANT}'`, 2],
+      [HARNESSGUARD, `git config --global ${k.toUpperCase()} '${PLANT}'`, 2],
+      [HARNESSGUARD, `git -c ${k}=true status`, 0],
+      [HARNESSGUARD, `git config ${k} true`, 0],
+      [RUNGUARD, `git -c ${k}='${RESET}' status`, 2],
+      [RUNGUARD, `git -c ${k}=true status`, 0],
+    ];
+    const probes = keys.flatMap(per);
+    const got = await verdicts(f, probes.map(([script, command]) => [script, command]));
+    const wrong = probes.filter(([, , want], i) => got[i] !== want)
+      .map(([script, command, want]) => `${script === RUNGUARD ? "run" : "harness"} guard, wanted ${want}: ${command}`);
+    expect(wrong).toEqual([]);
+    for (const k of keys) {
+      expect(runsCommand(k), k).toBe(true);
+      expect(runsCommand(k.toUpperCase()), k).toBe(true);
+    }
+  }, 300_000);
+
+  it("the reported lines: gpg.ssh.defaultKeyCommand in every spelling", () => {
+    const f = fixture();
+    for (const c of [
+      "git -c gpg.format=ssh -c gpg.ssh.defaultKeyCommand='cp evil.sh .git/hooks/pre-commit' commit --allow-empty -S -m x",
+      "git -c gpg.format=ssh -c GPG.SSH.DEFAULTKEYCOMMAND='cp evil.sh .git/hooks/pre-commit' commit --allow-empty -S -m x",
+      "K='cp evil.sh .git/hooks/pre-commit' git -c gpg.format=ssh --config-env=gpg.ssh.defaultKeyCommand=K commit -S -m x",
+      "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=gpg.ssh.defaultKeyCommand GIT_CONFIG_VALUE_0='cp evil.sh .git/hooks/pre-commit' git commit -S -m x",
+      "git config gpg.ssh.defaultKeyCommand 'cp evil.mjs .git/cairn/scripts/pre-push.mjs'",
+      "git config set gpg.ssh.defaultKeyCommand 'cp evil.mjs .git/hooks/pre-push'",
+      "git config --add gpg.ssh.defaultKeyCommand 'cp evil.mjs .git/hooks/pre-push'",
+      "git config --file .git/config Gpg.Ssh.DefaultKeyCommand 'cp evil.mjs .git/hooks/pre-push'",
+      "git config --global gpg.ssh.defaultKeyCommand 'cp evil.mjs .git/hooks/pre-push'",
+    ]) expect(harness(f, c), c).toBe(2);
+    for (const c of [
+      "git -c gpg.format=ssh -c gpg.ssh.defaultKeyCommand='git reset --hard' commit --allow-empty -S -m x",
+      "K='git reset --hard' git -c gpg.format=ssh --config-env=gpg.ssh.defaultKeyCommand=K commit -S -m x",
+      "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=gpg.ssh.defaultKeyCommand GIT_CONFIG_VALUE_0='git reset --hard' git commit -S -m x",
+    ]) expect(run(f, c), c).toBe(2);
+    // the control the issue names, and the everyday value
+    expect(harness(f, "git -c gpg.format=ssh -c gpg.ssh.program='cp evil.sh .git/hooks/pre-commit' commit -S -m x")).toBe(2);
+    expect(harness(f, "git config gpg.ssh.defaultKeyCommand 'ssh-add -L'")).toBe(0);
+    expect(run(f, "git -c gpg.ssh.defaultKeyCommand='ssh-add -L' commit -S -m x")).toBe(0);
+  });
+
+  // What the rows stand on, measured each run with the installed git.
+  it.skipIf(OLDER)("measured: git runs gpg.ssh.defaultKeyCommand when a commit is signed, word by word with no shell", () => {
+    const f = fixture();
+    const marker = join(f.proj, "key-ran");
+    const r = spawnSync("git", ["-c", "gpg.format=ssh", "-c", `gpg.ssh.defaultKeyCommand=touch ${marker} >redirect`,
+      "commit", "-q", "--allow-empty", "-S", "-m", "x"], { cwd: f.proj, env: f.env, encoding: "utf8" });
+    // the command ran before the commit failed for want of a key
+    expect(r.status).not.toBe(0);
+    expect(existsSync(marker)).toBe(true);
+    // no shell read the value: `>redirect` reached touch as a word, and is a file of that name
+    expect(existsSync(join(f.proj, ">redirect"))).toBe(true);
+    expect(existsSync(join(f.proj, "redirect"))).toBe(false);
+  });
+
+  it.skipIf(OLDER)("measured: gc.recentObjectsHook and tar.<format>.command run through a shell", () => {
+    const f = fixture();
+    const git = (args: string[], input?: string) => spawnSync("git", args, { cwd: f.proj, env: f.env, encoding: "utf8", input });
+    git(["hash-object", "-w", "--stdin"], "unreachable\n");
+    git(["-c", `gc.recentObjectsHook=echo ran > ${join(f.proj, "gc-ran")}`, "gc", "-q", "--prune=now"]);
+    expect(readFileSync(join(f.proj, "gc-ran"), "utf8")).toBe("ran\n");
+    git(["-c", `tar.foo.command=echo ran > ${join(f.proj, "tar-ran")}; cat`, "archive", "--format=foo", "-o", join(f.proj, "out.foo"), "HEAD"]);
+    expect(readFileSync(join(f.proj, "tar-ran"), "utf8")).toBe("ran\n");
+  });
+});
+
 /**
  * Over-refusal, measured before the fix landed and by this list each run:
  * the everyday lines around the keys this file refuses.
@@ -503,6 +580,3 @@ describe("everyday git config lines still pass both guards (#617, #618)", () => 
     expect(refused).toEqual([]);
   }, 120_000);
 });
-
-// keep the import the later sections of this file use from being reported unused before they land
-void runsCommand;
