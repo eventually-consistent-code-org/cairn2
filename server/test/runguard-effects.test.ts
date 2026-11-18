@@ -1409,7 +1409,9 @@ describe("run guard: every row of the carried-command tables is read as a line (
     "man.x.cmd", "guitool.x.cmd", "merge.x.driver", "filter.x.clean", "filter.x.smudge", "filter.x.process", "credential.helper",
     "credential.https://example.com.helper", "gpg.program", "gpg.ssh.program", "uploadpack.packObjectsHook", "remote.origin.uploadpack",
     "remote.origin.receivepack", "submodule.x.update", "interactive.diffFilter", "sendemail.sendmailCmd", "sendemail.smtpServer", "sendemail.toCmd",
-    "sendemail.ccCmd", "sendemail.headerCmd", "trailer.x.command", "trailer.x.cmd"];
+    "sendemail.ccCmd", "sendemail.headerCmd", "trailer.x.command", "trailer.x.cmd",
+    // wave 11 (#617, #618): the keys the walk of git's own list added
+    "hook.x.command", "tar.x.command", "gpg.ssh.defaultKeyCommand", "gc.recentObjectsHook", "imap.tunnel", "instaweb.httpd"];
 
   /** Every way the tables say an option hands git `value`, as [line, row label]. */
   const optionLines = (value: string): Array<[string, string]> => {

@@ -183,7 +183,11 @@
  *   leaves a quote, a `${` or a substitution open at its end is refused
  *   unread too (#581, #582, #584; hooks.test.ts "(#584)"), whatever follows:
  *   its tail is never taken for one long word, and a `$(` or `${` that bash
- *   3.2 closes earlier than a newer bash is read both ways. Over-refused, by
+ *   3.2 closes earlier than a newer bash is read both ways. Through the
+ *   same reader a line bash rejects and steps past is refused unread (#616;
+ *   shell-words.test.ts "(#616)"): a redirect with no target before a newline
+ *   or an operator, and an operator or parenthesis inside a list assignment,
+ *   after which bash reports a syntax error and runs the next line. Over-refused, by
  *   decision, dated 2026-11-14: a line only zsh or a POSIX sh reads as closed
  *   (`echo "${X:-it's}"`). A command
  *   that plants a whole tree is judged by where it lands, like a mkdir of
@@ -849,7 +853,7 @@ import { fileURLToPath } from "node:url";
 import {
   ARG_SAFE, MAX_NEST, RUNNER_HOPS, SHELLS, UNREADABLE, WRAPPERS, assignVars, braceExpand, evalCommandString, expandAssigned, freshGuess, holdsBraceList, leftOpen, lineVars, literalHead,
   overBudget, pagerCommands, printedText, quoteWord, readBudget, runnerCommands, scriptSource, seedVars, shellCommandString,
-  shellSegments, spellWords, stdinLines, suCommandString, toolCommandLines, tooDeep, unreadWhy, unwrap,
+  shellSegments, spellWords, stdinLines, suCommandString, toolCommandLines, tooDeep, partedOver, unreadWhy, unwrap,
   carriesCommand, isWrittenVar, setHere, writtenPaths,
 } from "./shell-words.mjs";
 // #593 -- what a shell reads as its script, by every way the line feeds it
@@ -5562,7 +5566,9 @@ try {
       `cairn harness guard: this line ${hit.why ?? unreadWhy(READ.budget)}, so what runs inside it can't be judged.`,
     );
     // #581, #582, #584: a quote, brace or substitution the line never closes -- its tail is no harmless word
+    // #533, #616: a line its shells part over, or one bash rejects and steps past -- nesting is not what is wrong with it
     console.error(hit.why ? "  run the commands on the line itself, or in a heredoc, and the guard can judge them."
+      : partedOver(READ.budget) ? "  write the line the plain way -- one command per line, nothing left half written -- and the guard can judge it."
       : open ? "  close it, and the guard can judge the line."
         : "  flatten the line -- run the inner commands as steps of their own -- and the guard can judge it.");
   } else if (hit.lost) {
