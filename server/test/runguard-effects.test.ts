@@ -1411,7 +1411,10 @@ describe("run guard: every row of the carried-command tables is read as a line (
     "remote.origin.receivepack", "submodule.x.update", "interactive.diffFilter", "sendemail.sendmailCmd", "sendemail.smtpServer", "sendemail.toCmd",
     "sendemail.ccCmd", "sendemail.headerCmd", "trailer.x.command", "trailer.x.cmd",
     // wave 11 (#617, #618): the keys the walk of git's own list added
-    "hook.x.command", "tar.x.command", "gpg.ssh.defaultKeyCommand", "gc.recentObjectsHook", "imap.tunnel", "instaweb.httpd"];
+    "hook.x.command", "tar.x.command", "gpg.ssh.defaultKeyCommand", "gc.recentObjectsHook", "imap.tunnel", "instaweb.httpd",
+    // wave 12 (#636): an identity's own send-email keys. A key in a section git does not know (#635)
+    // is not a row of this table; harnessguard-gittools.test.ts holds it
+    "sendemail.x.sendmailCmd", "sendemail.x.smtpServer", "sendemail.x.toCmd", "sendemail.x.ccCmd", "sendemail.x.headerCmd"];
 
   /** Every way the tables say an option hands git `value`, as [line, row label]. */
   const optionLines = (value: string): Array<[string, string]> => {
