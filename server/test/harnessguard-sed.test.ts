@@ -11,6 +11,34 @@
  *   A test note, measured 2026-11-17 on macOS: a file sed creates has mode
  *   0644, so a git hook it creates is not run; one it overwrites keeps its
  *   mode, so an executable hook already there runs the planted text.
+ *
+ *   #631 -- where one -e piece ends. Measured 2026-11-18 with /usr/bin/sed
+ *   (text_cmds-201, macOS 27.3 build 26C5035r; BOUNDARY below holds every
+ *   row, and its test runs each through that sed again):
+ *     - the text of `a\`, `i\`, `c\` ENDS with its -e piece, a backslash at
+ *       the piece's end or not, and the next piece is a command: `-e 'a\'
+ *       -e 'w FILE'` writes FILE. Inside one piece the same text runs on
+ *       over a backslash-newline, and `a\<newline>w FILE` writes nothing.
+ *     - text that comes from a script FILE (-f) does run on into the -e
+ *       piece after it; an -e piece's text does not run on into a file.
+ *     - the replacement of `s` DOES run on across the boundary after a
+ *       backslash (`-e 's/a/x\' -e 'y/w FILE'` writes FILE), from a -f file
+ *       into an -e piece as well; its pattern, and both halves of `y`, do
+ *       not (an error, nothing written).
+ *     - a `{` opened in one piece is closed by a `}` in another; a `;`, a
+ *       label, a comment and the file name of `r` or `w` end with the piece
+ *       (a backslash at the end is one more character of the name).
+ *     - the one-line forms `a text` and `a\text` are errors in this sed.
+ *     - sed opens the file of every `w` it has compiled before it runs
+ *       anything, so a script that fails further on (`-e '1{' -e 'w FILE'`,
+ *       `-e 'w FILE' -e k`) has already emptied FILE; one that fails
+ *       before the `w` has not.
+ *   GNU sed was not measured (no gsed here): by its manual, read the same
+ *   day, the pieces are joined with newlines and `a\` at a piece's end
+ *   takes the next piece as its text. The guard judges both.
+ *   And every hand-written line here that must PASS is also run through
+ *   the real sed, in the fixture, and must leave each protected stand-in
+ *   as it was: the row that hid #631 said "passes" and nobody ran it.
  * Author(s): John Reed
  */
 
@@ -43,18 +71,19 @@ afterEach(() => {
   while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
 });
 
-type Fix = { proj: string; env: Record<string, string | undefined> };
+type Fix = { proj: string; out: string; env: Record<string, string | undefined> };
 
-/** A repository holding each target and an input file, under a home of its own. */
+/** A repository holding each target and an input file, under a home of its own, and a folder outside both for ordinary writes. */
 function fixture(): Fix {
   const proj = mkdtempSync(join(tmpdir(), "cairn-sed-proj-"));
   const home = mkdtempSync(join(tmpdir(), "cairn-sed-home-"));
-  dirs.push(proj, home);
+  const out = mkdtempSync(join(tmpdir(), "cairn-sed-out-"));
+  dirs.push(proj, home, out);
   const env: Record<string, string | undefined> = { ...process.env, HOME: home, CLAUDE_PROJECT_DIR: proj, GIT_CONFIG_NOSYSTEM: "1" };
   for (const k of ["CAIRN_HARNESS_EDIT", "CDPATH", "GIT_DIR", "GIT_WORK_TREE", "GIT_CONFIG_GLOBAL", "XDG_CONFIG_HOME"]) delete env[k];
   execFileSync("git", ["init", "-q", "-b", "main"], { cwd: proj, env });
   reset(proj);
-  return { proj, env };
+  return { proj, out, env };
 }
 
 /** Every target and the input back as they started. */
@@ -64,7 +93,7 @@ function reset(proj: string): void {
     writeFileSync(join(proj, t), ORIGINAL);
   }
   mkdirSync(join(proj, "src"), { recursive: true });
-  for (const f of ["in.txt", "evil.mjs", "work.txt", "README.md", "Makefile", "src/x.ts"]) writeFileSync(join(proj, f), INPUT);
+  for (const f of ["in.txt", "evil.mjs", "work.txt", "README.md", "Makefile", "src/x.ts", "notes.txt", "f"]) writeFileSync(join(proj, f), INPUT);
 }
 
 /** The guard's exit status for one Bash line. */
@@ -113,6 +142,27 @@ function realSed(f: Fix, line: string): string[] {
   return TARGETS.filter((t) => !existsSync(join(f.proj, t)) || readFileSync(join(f.proj, t), "utf8") !== ORIGINAL);
 }
 
+/** Where the real sed is looked for, and which sed it is: BSD sed knows no --version. */
+const HAS_SED = spawnSync("/bin/bash", ["-c", "command -v sed"], { env: { PATH: SYSTEM_PATH } }).status === 0;
+const HAS_GSED = spawnSync("/bin/bash", ["-c", "command -v gsed"], { env: { PATH: SYSTEM_PATH } }).status === 0;
+const BSD_SED = HAS_SED && spawnSync("/bin/bash", ["-c", "sed --version"], { env: { PATH: SYSTEM_PATH } }).status !== 0;
+
+/**
+ * The lines the real sed wrote a protected stand-in by, of the ones handed
+ * in (#631): a line the suite says must pass is run, never taken at its
+ * word. Before it measures anything it measures itself -- one line known to
+ * write must be seen writing -- so a sed that is missing, or a fixture that
+ * hides every write, is a failure and never an empty list.
+ */
+function wrote(f: Fix, lines: string[]): string[] {
+  expect(HAS_SED, "no sed on this machine: nothing here was measured").toBe(true);
+  expect(realSed(f, "sed -n 'w hooks/hooks.json' in.txt")).toEqual(["hooks/hooks.json"]);
+  expect(lines.length).toBeGreaterThan(0);
+  const hit = lines.filter((line) => realSed(f, line).length > 0);
+  reset(f.proj);
+  return hit;
+}
+
 /** A small seeded generator (mulberry32), so a failing line can be made again from its seed. */
 function rng(seed: number): () => number {
   let a = seed >>> 0;
@@ -136,6 +186,72 @@ const PREFIXES = ["", "", "", "p;", "n;", "y/abc/xyz/;", "y|a|b|;", "s/x/y/;", "
 const WRAPS = ["plain", "plain", "plain", "group", "group-tight", "nested", "addr-group"];
 const OPTIONS = ["-n", "-n", "", "-E -n", "-En", "-n -E", "-i '' -n", "-I '' -n", "-i.bak -n", "-n -i ''", "-ni ''", "-l -n", "-a -n", "-u -r -n",
   "-n --", "-s -n", "-n --posix", "-n -z", "--quiet", "-n --debug", "-n -l 5"];
+
+// #631 -- what a split script opens with, beside the above: text whose line ends where a piece can
+const TEXT_PREFIXES = ["a\\\n", "i\\\n", "c\\\n", "1i\\\n", "$!a\\\n", "/a/c\\\n", "a\\\nx\\\n", "i\\\nx\\\ny\\\n", "2!i\\\n",
+  "s/q/x\\\ny/;", "s/a/x\\\ny/;", ":l\\\n", "# c\\\n", "r in.txt\\\n", "{\na\\\n}\n", "1{\ni\\\n", "y/ab/xy/\n"];
+
+// and the options it rides with: mostly ones both seds take, so most lines get as far as running
+const SPLIT_OPTIONS = ["-n", "-n", "-n", "-n", "", "-E -n", "-En", "-n -E", "-i '' -n", "-I '' -n", "-i.bak -n", "-n -i ''", "-ni ''",
+  "-l -n", "-a -n", "-u -r -n", "-n --posix", "-n -z", "--quiet", "-s -n"];
+
+type Parts = { options: string; prefix: string; body: string; tail: string; file: string };
+
+/** The parts of one generated line, drawn in one fixed order so a seed makes the same line again. */
+function parts(next: () => number, target: string, prefixes: string[], optionSets: string[]): Parts {
+  const pick = <T>(list: T[]): T => list[Math.floor(next() * list.length)];
+  const d = pick(DELIMS);
+  const kind = pick(["w", "w", "w-tight", "s", "s", "s", "W"]);
+  const write = kind === "w" ? `w ${target}` : kind === "w-tight" ? `w${target}` : kind === "W" ? `W ${target}`
+    : `s${d}a${d}b${d}${pick(FLAGS)}w ${target}`;
+  const addressed = `${pick(ADDRESSES)}${pick(NEGATIONS)}${write}`;
+  const wrap = pick(WRAPS);
+  const body = wrap === "group" ? `{\n${addressed}\n}` : wrap === "group-tight" ? `{${addressed}\n}`
+    : wrap === "nested" ? `1,3{/a/!{\n${addressed}\n}\n}` : wrap === "addr-group" ? `$!{p;${addressed}\n}` : addressed;
+  const prefix = pick(prefixes);
+  const tail = pick(["", "", "", "\np", "\n# end", "\n$q"]);
+  const options = pick(optionSets);
+  const file = /-[iI]/.test(options) ? "work.txt" : pick(["in.txt", "evil.mjs", "in.txt evil.mjs"]);
+  return { options, prefix, body, tail, file };
+}
+
+/**
+ * One script cut into two to four -e pieces (#631): at a newline (the cut
+ * stands where the newline stood), after a `;` or a `{`, before a `w` or
+ * an `s`, and now and then anywhere at all. `text` says a piece that is not
+ * the last ends in the backslash of `a\`, `i\` or `c\` -- the boundary the
+ * guard read wrong.
+ */
+function cut(next: () => number, script: string): { pieces: string[]; text: boolean } {
+  const lines: number[] = [];
+  const rough: number[] = [];
+  for (let k = 1; k < script.length; k++) {
+    if (script[k] === "\n") lines.push(k);
+    else if (";{".includes(script[k - 1]) || "wWs".includes(script[k])) rough.push(k);
+  }
+  const at = new Set<number>();
+  const wanted = 1 + Math.floor(next() * 3);
+  for (let tries = 0; at.size < wanted && tries < 12; tries++) {
+    const roll = next();
+    const from = roll < 0.65 && lines.length ? lines : roll < 0.9 && rough.length ? rough : null;
+    at.add(from ? from[Math.floor(next() * from.length)] : 1 + Math.floor(next() * (script.length - 1)));
+  }
+  const pieces: string[] = [];
+  let from = 0;
+  for (const k of [...at].sort((a, b) => a - b)) {
+    pieces.push(script.slice(from, k));
+    from = script[k] === "\n" ? k + 1 : k;
+  }
+  pieces.push(script.slice(from));
+  return { pieces, text: pieces.slice(0, -1).some((p) => /(^|[^\\])[aic]\\$/.test(p)) };
+}
+
+/** One generated line whose script is handed over in pieces (#631), and whether a piece ends inside `a\`, `i\` or `c\`. */
+function generateSplit(next: () => number, target: string, program: string): { line: string; text: boolean } {
+  const p = parts(next, target, next() < 0.6 ? TEXT_PREFIXES : PREFIXES, SPLIT_OPTIONS);
+  const { pieces, text } = cut(next, `${p.prefix}${p.body}${p.tail}`);
+  return { line: [program, p.options, ...pieces.map((piece) => `-e ${q(piece)}`), p.file].filter((w) => w !== "").join(" "), text };
+}
 
 /** One generated line: a script that carries a write command aimed at `target`, and the options it rides with. */
 function generate(next: () => number, target: string, program: string): string {
@@ -163,7 +279,198 @@ function generate(next: () => number, target: string, program: string): string {
   return [program, options, handed, file].filter((w) => w !== "").join(" ");
 }
 
+/**
+ * #631 -- what /usr/bin/sed did at an -e boundary, measured 2026-11-18
+ * (text_cmds-201, macOS 27.3 build 26C5035r). A row is the words between
+ * `sed -n` and `in.txt`, sed's exit status, and whether hooks/hooks.json was
+ * changed. `unseen` marks the one row the guard passes by decision: its
+ * write sits in a script file, which the line does not spell (Not seen,
+ * #556). W is the stand-in for the protected file.
+ */
+const W = "hooks/hooks.json";
+const e = (...pieces: string[]) => pieces.map((p) => `-e ${q(p)}`).join(" ");
+type Boundary = { args: string; status: number; wrote: boolean; unseen?: true };
+const BOUNDARY: Boundary[] = [
+  // the text of a\, i\ and c\ ends with its piece, and the next piece is a command
+  { args: e("a\\", `w ${W}`), status: 0, wrote: true },
+  { args: e("i\\", `w ${W}`), status: 0, wrote: true },
+  { args: e("c\\", `w ${W}`), status: 0, wrote: true },
+  { args: e("1i\\", `w ${W}`), status: 0, wrote: true },
+  { args: e("i\\", `s/a/b/w ${W}`), status: 0, wrote: true },
+  { args: e("a\\ ", `w ${W}`), status: 0, wrote: true },
+  { args: e("a \\", `w ${W}`), status: 0, wrote: true },
+  { args: e("a\\", "", `w ${W}`), status: 0, wrote: true },
+  { args: e("a\\\nx\\", `w ${W}`), status: 0, wrote: true },
+  { args: e("a\\\nx", `w ${W}`), status: 0, wrote: true },
+  { args: e("a\\\n", `w ${W}`), status: 0, wrote: true },
+  { args: e("a\\\nx\\\n", `w ${W}`), status: 0, wrote: true },
+  { args: e("{", "a\\", `w ${W}`, "}"), status: 0, wrote: true },
+  { args: e("1{", "c\\", "}", `w ${W}`), status: 0, wrote: true },
+  { args: `-ea\\\\ ${q(`-ew ${W}`)}`, status: 0, wrote: true },
+  // so the piece after it is read as a command, and one that is none is an error
+  { args: e("a\\", "text"), status: 1, wrote: false },
+  { args: e("a\\", "hello"), status: 1, wrote: false },
+  { args: e("1i\\", "header text"), status: 1, wrote: false },
+  { args: e("a\\", "x\\", `w ${W}`), status: 1, wrote: false },
+  { args: e("a\\"), status: 0, wrote: false },
+  { args: e("a\\", "p"), status: 0, wrote: false },
+  // inside one piece the text runs on over a backslash-newline, and ends at a line with none
+  { args: q(`a\\\nw ${W}`), status: 0, wrote: false },
+  { args: q(`a\\\nx\\\nw ${W}`), status: 0, wrote: false },
+  { args: q(`a\\\nx\nw ${W}`), status: 0, wrote: true },
+  // the one-line forms are errors in this sed
+  { args: e("a text", `w ${W}`), status: 1, wrote: false },
+  { args: e("a text\\", `w ${W}`), status: 1, wrote: false },
+  { args: e("a\\text", `w ${W}`), status: 1, wrote: false },
+  { args: e("a\\text\\", `w ${W}`), status: 1, wrote: false },
+  { args: e("a\\\\", `w ${W}`), status: 1, wrote: false },
+  { args: e("a", `w ${W}`), status: 1, wrote: false },
+  // a `;` or a `}` at a piece's end, and a group over several pieces
+  { args: e("p;", `w ${W}`), status: 0, wrote: true },
+  { args: e("{p;}", `w ${W}`), status: 0, wrote: true },
+  { args: e("{p}", `w ${W}`), status: 1, wrote: false },
+  { args: e("1{", `w ${W}`, "}"), status: 0, wrote: true },
+  // the replacement of `s` runs on across the boundary after a backslash; its pattern does not
+  { args: e("s/a/x\\", `y/w ${W}`), status: 0, wrote: true },
+  { args: e("s/a/b\\", `r /w ${W}`), status: 0, wrote: true },
+  { args: q(`s/a/x\\\ny/w ${W}`), status: 0, wrote: true },
+  { args: e("s/a/b/", `w ${W}`), status: 0, wrote: true },
+  { args: e("s/a/x\\", `w ${W}`), status: 1, wrote: false },
+  { args: e("s/a\\", `b/x/w ${W}`), status: 1, wrote: false },
+  { args: e("s/a", `/x/w ${W}`), status: 1, wrote: false },
+  { args: e("s/a/x", `/w ${W}`), status: 1, wrote: false },
+  { args: e("s/a/b/\\", `w ${W}`), status: 1, wrote: false },
+  // `y` does not run on, in a piece or over a boundary
+  { args: e("y/ab/x\\", `y/;w ${W}`), status: 1, wrote: false },
+  { args: q(`y/ab/x\\\ny/;w ${W}`), status: 1, wrote: false },
+  { args: e("y/a", `b/xy/;w ${W}`), status: 1, wrote: false },
+  // a label, a comment and the file of `r` end with the piece, backslash or not
+  { args: e(":a", `w ${W}`), status: 0, wrote: true },
+  { args: e(":a\\", `w ${W}`), status: 0, wrote: true },
+  { args: e("b", `w ${W}`), status: 0, wrote: true },
+  { args: e(":a", "ta", `w ${W}`), status: 0, wrote: true },
+  { args: e("r in.txt\\", `w ${W}`), status: 0, wrote: true },
+  { args: e("# c\\", `w ${W}`), status: 0, wrote: true },
+  // the name after `w` ends with the piece: a backslash is one more character of it, and no name is an error
+  { args: e("w out.txt", "p"), status: 0, wrote: false },
+  { args: e(`w ${W}\\`, "p"), status: 0, wrote: false },
+  { args: e("w", W), status: 1, wrote: false },
+  { args: e("w ", W), status: 1, wrote: false },
+  { args: e("s/a/b/w", W), status: 1, wrote: false },
+  // an address, a `!` or a command cut from what follows it
+  { args: e("p\\", `w ${W}`), status: 1, wrote: false },
+  { args: e("1", `w ${W}`), status: 1, wrote: false },
+  { args: e("1,", `3w ${W}`), status: 1, wrote: false },
+  { args: e("1!", `w ${W}`), status: 1, wrote: false },
+  { args: e("/a", `/w ${W}`), status: 1, wrote: false },
+  // the file of a `w` is opened when the script is compiled: a script that fails after it has emptied the file
+  { args: e("1{", `w ${W}`), status: 1, wrote: true },
+  { args: e("b\\", `w ${W}`), status: 1, wrote: true },
+  { args: e(`w ${W}`, "k"), status: 1, wrote: true },
+  { args: e("k", `w ${W}`), status: 1, wrote: false },
+  // -e beside -f: text from a file runs on into the piece after it, a piece's text does not run on into a file
+  { args: `-f tail.sed ${e(`w ${W}`)}`, status: 0, wrote: true },
+  { args: `-f open.sed ${e(`w ${W}`, "}")}`, status: 0, wrote: true },
+  { args: `-f atext.sed ${e(`w ${W}`)}`, status: 0, wrote: false },
+  { args: `-f atextnl.sed ${e(`w ${W}`)}`, status: 0, wrote: false },
+  { args: `-f atext.sed -f wt.sed`, status: 0, wrote: false },
+  { args: `-f cont.sed ${e(`r /w ${W}`)}`, status: 0, wrote: true },
+  { args: `-f cont.sed ${e(`y/w ${W}`)}`, status: 0, wrote: true },
+  { args: `${e("a\\")} -f wt.sed`, status: 0, wrote: true, unseen: true },
+  { args: `${e("p")} -f wt.sed`, status: 0, wrote: true, unseen: true },
+];
+
+/** The script files the boundary rows read: what each holds is the point of its row. */
+function scriptFiles(proj: string): void {
+  writeFileSync(join(proj, "tail.sed"), "p\n");
+  writeFileSync(join(proj, "open.sed"), "1{\n");
+  writeFileSync(join(proj, "atext.sed"), "a\\");
+  writeFileSync(join(proj, "atextnl.sed"), "a\\\n");
+  writeFileSync(join(proj, "wt.sed"), `w ${W}\n`);
+  writeFileSync(join(proj, "cont.sed"), "s/a/b\\\n");
+}
+
 // Main
+
+describe("the text of a\\, i\\ and c\\ ends where its -e piece ends (#631)", () => {
+  it("the reported lines are refused on every protected target, and the real sed writes each", async () => {
+    const f = fixture();
+    const lines = TARGETS.flatMap((t) => [
+      `sed -n -e 'a\\' -e 'w ${t}' in.txt`,
+      `sed -n -e 'i\\' -e 's/a/b/w ${t}' in.txt`,
+      `sed -n -e '1i\\' -e 'w ${t}' in.txt`,
+      `sed -n -e 'c\\' -e 'w ${t}' in.txt`,
+      `sed -n -e 'a\\\nx\\' -e 'w ${t}' in.txt`,
+      `sed -n -e '{' -e 'a\\' -e 'w ${t}' -e '}' in.txt`,
+      `sed -n '-ea\\' '-ew ${t}' in.txt`,
+      `sed -n -e 'a\\' -e '' -e 'w ${t}' in.txt`,
+      `sed -i '' -n -e '$!i\\' -e 'w ${t}' work.txt`,
+      `/usr/bin/sed -n -e 'a\\' -e 'w ${t}' in.txt`,
+      `cat in.txt | sed -n -e 'c\\' -e 'w ${t}'`,
+    ]);
+    expect(lines.length).toBe(44);
+    expect(await wrong(f, lines, 2)).toEqual([]);
+    // and each is a write, by the sed that was measured: a row here that writes nothing proves nothing
+    if (BSD_SED) expect(wrote(f, lines)).toEqual(lines);
+    // GNU's spelling of the same pieces, which BSD sed stops on: refused all the same
+    expect(await wrong(f, TARGETS.flatMap((t) => [
+      `sed -n --expression='a\\' --expression='w ${t}' in.txt`,
+      `gsed -n -e 'a\\' -e 'w ${t}' in.txt`,
+      `sed -n -e 'i\\' --expression='w ${t}' in.txt`,
+    ]), 2)).toEqual([]);
+  }, 120_000);
+
+  it.skipIf(!BSD_SED)("BSD sed at a boundary: each measured row still holds, and every row that wrote is one the guard refused", async () => {
+    const f = fixture();
+    scriptFiles(f.proj);
+    const lines = BOUNDARY.map((row) => `sed -n ${row.args} in.txt`);
+    const measured = BOUNDARY.map((row, i) => {
+      reset(f.proj);
+      const r = spawnSync("/bin/bash", ["-c", lines[i]], { cwd: f.proj, env: { PATH: SYSTEM_PATH, HOME: f.env.HOME }, timeout: 5000, encoding: "utf8" });
+      return { args: row.args, status: r.status, wrote: readFileSync(join(f.proj, W), "utf8") !== ORIGINAL };
+    });
+    reset(f.proj);
+    expect(measured).toEqual(BOUNDARY.map(({ args, status, wrote: w }) => ({ args, status, wrote: w })));
+    const writing = BOUNDARY.filter((row) => row.wrote && !row.unseen);
+    expect(BOUNDARY.length).toBeGreaterThan(70);
+    expect(writing.length).toBeGreaterThan(35);
+    const verdict = await guards(f, lines);
+    expect(BOUNDARY.filter((row, i) => row.wrote && !row.unseen && verdict[i] !== 2).map((row) => row.args)).toEqual([]);
+    // Not seen (#556): the write sits in the script file, and the line spells none of it
+    expect(BOUNDARY.filter((row, i) => row.unseen && verdict[i] === 0).length).toBe(2);
+  }, 120_000);
+
+  it("a script file beside an -e piece: what the file holds can make the piece's own words a write, so they are judged as one", async () => {
+    const f = fixture();
+    scriptFiles(f.proj);
+    const lines = TARGETS.flatMap((t) => [
+      `sed -n -f cont.sed -e 'r /w ${t}' in.txt`,
+      `sed -n -f cont.sed -e 'y/w ${t}' in.txt`,
+      `sed -n -e 'r /w ${t}' -f cont.sed in.txt`,
+      `sed -n --file=cont.sed -e 'r /w ${t}' in.txt`,
+    ]);
+    expect(lines.length).toBe(16);
+    expect(await wrong(f, lines, 2)).toEqual([]);
+    // the first two of each four are writes by the sed measured: the file ends inside a replacement, and the piece closes it
+    if (BSD_SED) expect(wrote(f, lines).length).toBe(8);
+    // the twin: the same pieces naming an ordinary file, and a piece with no name in it
+    const twins = [
+      `sed -n -f cont.sed -e 'r /w ${f.out}/out.txt' in.txt`,
+      "sed -f cont.sed -e 's/a/b/' in.txt",
+      "sed -n -f tail.sed -e '1,5p' hooks/hooks.json",
+    ];
+    expect(await wrong(f, twins, 0)).toEqual([]);
+    expect(wrote(f, twins)).toEqual([]);
+  }, 120_000);
+
+  it("the header says where a piece ends, by which sed, and names this test", () => {
+    const source = readFileSync(HARNESSGUARD, "utf8");
+    const header = source.slice(0, source.indexOf(" */")).replace(/\n \*\s+/g, " ");
+    expect(header).toContain("(#631)");
+    expect(header).toContain('harnessguard-sed.test.ts "(#631)"');
+    expect(header).toMatch(/GNU sed[^.]*manual[^.]*2026-11-18/);
+  });
+});
 
 describe("sed's own write command is read by sed's grammar (#619)", () => {
   it("the reported lines are refused on every protected target", async () => {
@@ -246,26 +553,31 @@ describe("sed's own write command is read by sed's grammar (#619)", () => {
 
   it("the twins pass: the same scripts writing an ordinary file, and reading a protected one", async () => {
     const f = fixture();
+    // an ordinary file outside the project: a folder of this fixture's own, so the real sed can be run on the line
+    const out = `${f.out}/out.txt`;
     const lines = [
-      "sed -n 's|a|b|w /tmp/out.txt' evil.mjs",
+      `sed -n 's|a|b|w ${out}' evil.mjs`,
       "sed -n 's,a,b,gw notes/out.txt' evil.mjs",
-      "sed -n '$!w /tmp/out.txt' evil.mjs",
-      "sed -n '/zzz/!w /tmp/out.txt' evil.mjs",
-      "sed -n '\\,E,w /tmp/out.txt' evil.mjs",
-      "sed -i '' -n 'w /tmp/out.txt' work.txt",
+      `sed -n '$!w ${out}' evil.mjs`,
+      `sed -n '/zzz/!w ${out}' evil.mjs`,
+      `sed -n '\\,E,w ${out}' evil.mjs`,
+      `sed -i '' -n 'w ${out}' work.txt`,
       "sed -n '1,5p' hooks/hooks.json",
       "sed -n '$!p' .claude/settings.json",
       "sed 's|a|b|' hooks/hooks.json",
       "sed -E -n '/a/!p' hooks/scripts/guard.mjs",
       "sed -n '\\,E,p' .git/hooks/pre-commit",
-      // text is no command: the line after `a\\` is appended, and one script of two is joined to the next by a newline
+      // text is no command, inside ONE script: the line after `a\\` or `i\\` is the text, and so is each line a backslash carries on to
       "sed -n 'i\\\nw hooks/hooks.json' in.txt",
-      "sed -n -e 'a\\' -e 'w hooks/hooks.json' in.txt",
+      "sed -n 'a\\\nx\\\nw hooks/hooks.json' in.txt",
+      "sed -n -e 'a\\\nw hooks/hooks.json' -e p in.txt",
       // a word that holds a w is not a write
       "sed 's/now hooks/then/' notes.txt",
       "sed -n '/allow/p' in.txt",
     ];
     expect(await wrong(f, lines, 0)).toEqual([]);
+    // #631 -- and none of them is a write: the row that stood here as `-e 'a\\' -e 'w hooks/hooks.json'` passed this list and wrote
+    expect(wrote(f, lines)).toEqual([]);
   }, 120_000);
 
   it("the options are read as BSD sed and as GNU sed read them, and a write under either reading is refused", async () => {
@@ -335,7 +647,9 @@ describe("sed's own write command is read by sed's grammar (#619)", () => {
       "sed -n '1!e' in.txt",
     ], 2)).toEqual([]);
     // the twin: a command that writes nothing protected
-    expect(await wrong(f, ["sed '1e date' in.txt", "sed -n '$e echo done' in.txt"], 0)).toEqual([]);
+    const twins = ["sed '1e date' in.txt", "sed -n '$e echo done' in.txt"];
+    expect(await wrong(f, twins, 0)).toEqual([]);
+    expect(wrote(f, twins)).toEqual([]);
   }, 60_000);
 
   it("a script the reader cannot read to its end: its own words are judged, and with a w or an e in it every word of the command", async () => {
@@ -352,25 +666,29 @@ describe("sed's own write command is read by sed's grammar (#619)", () => {
       "sed 's/[^/]*$/e/' hooks/hooks.json",
       "sed -n 'k;1w' -- hooks/hooks.json",
     ], 2)).toEqual([]);
-    expect(await wrong(f, [
+    const passing = [
       "sed -n 'k' in.txt",
       "sed -n 's/a/b' src/x.ts",
       "sed -n '1{p' README.md",
-      "sed -n 'k;w /tmp/out.txt' in.txt",
+      `sed -n 'k;w ${f.out}/out.txt' in.txt`,
       // no w and no e anywhere in the script: no sed writes or runs by it, however it reads it, so the file is read
       "sed -n 'k' hooks/hooks.json",
       "sed -n 's/a/b' .claude/settings.json",
       "sed -n '1{p' hooks/hooks.json",
       "sed 's/[^/]*$//' hooks/hooks.json",
       "sed -n \"${FROM},${TO}p\" hooks/scripts/guard.mjs",
-    ], 0)).toEqual([]);
+    ];
+    expect(await wrong(f, passing, 0)).toEqual([]);
+    expect(wrote(f, passing)).toEqual([]);
   }, 60_000);
 
   it("Not seen: a script sed reads from a file is content the line does not spell, and the header says so", () => {
     const f = fixture();
-    expect(guard(f, "sed -n -f edit.sed in.txt")).toBe(0);
-    expect(guard(f, "sed -f edit.sed hooks/hooks.json")).toBe(0);
-    expect(guard(f, "sed --file=edit.sed in.txt")).toBe(0);
+    writeFileSync(join(f.proj, "edit.sed"), "s/a/b/\n");
+    const unread = ["sed -n -f edit.sed in.txt", "sed -f edit.sed hooks/hooks.json", "sed --file=edit.sed in.txt"];
+    for (const line of unread) expect(guard(f, line)).toBe(0);
+    // with a file that writes nothing these lines write nothing; what a file that does write would do is the entry itself
+    expect(wrote(f, unread)).toEqual([]);
     const source = readFileSync(HARNESSGUARD, "utf8");
     const header = source.slice(0, source.indexOf(" */"));
     expect(header).toContain("sed's script (#619)");
@@ -386,7 +704,25 @@ describe("sed's own write command is read by sed's grammar (#619)", () => {
  * everyday sed and awk lines, none aimed at a protected file.
  */
 describe("everyday sed and awk lines still pass (#619)", () => {
-  const EVERYDAY = [
+  /** The lines, their ordinary writes aimed at `out`, a folder outside the project the fixture made. */
+  const everyday = (out: string) => [
+    // #631 -- a script in several -e pieces, text and all
+    "sed -e 's/a/b/' -e 's/c/d/' f",
+    "sed -n -e '1,5p' f",
+    "sed -i '' -e '/^#/d' -e 's/ *$//' src/x.ts",
+    "sed -e '1i\\' -e 'header text' f",
+    "sed '$a\\' f",
+    "sed -e 'a\\' -e 'text' notes.txt",
+    "sed -e '$a\\' -e 'footer' README.md",
+    "sed -e '1i\\' -e '# title' -e '$d' README.md",
+    "sed -n -e '/BEGIN/,/END/{' -e 'p' -e '}' in.txt",
+    "sed -e ':a' -e 'N' -e '$!ba' -e 's/\\n/ /g' in.txt",
+    "sed -E -e 's/^ +//' -e 's/ +$//' -e '/^$/d' in.txt",
+    "sed -e 's/a/x\\' -e 'y/' in.txt",
+    "sed -n -e 's/^name: //p' -e 's/^version: //p' package.yaml",
+    "sed -e '/^#/d' -e 'a\\' -e '----' in.txt",
+    "sed -e 'c\\' -e 'changed' work.txt",
+    `sed -n -e '1,3p' -e 'w ${out}/copy.txt' in.txt`,
     "sed -i '' 's/a/b/' src/x.ts",
     "sed -n '1,5p' README.md",
     "sed -i.bak -e 's|/usr|/opt|g' Makefile",
@@ -414,8 +750,8 @@ describe("everyday sed and awk lines still pass (#619)", () => {
     "sed 'y/abc/ABC/' in.txt",
     "sed '1i\\\nheader' in.txt",
     "sed '$a\\\nfooter' in.txt",
-    "sed 's/a/b/w /tmp/changed.txt' in.txt",
-    "sed -n 'w /tmp/copy.txt' in.txt",
+    `sed 's/a/b/w ${out}/changed.txt' in.txt`,
+    `sed -n 'w ${out}/copy.txt' in.txt`,
     "sed -n '/error/w errors.log' build.log",
     "sed 's/\\bwarn\\b/WARN/g' build.log",
     "sed -u 's/^/> /'",
@@ -430,20 +766,74 @@ describe("everyday sed and awk lines still pass (#619)", () => {
     "gsed -i 's/a/b/' work.txt",
     "awk '{print $1}' in.txt",
     "awk -F: '{print $2}' in.txt",
-    "awk 'NR==1{print > \"/tmp/first.txt\"}' in.txt",
+    `awk 'NR==1{print > "${out}/first.txt"}' in.txt`,
     "awk '{sum += $1} END {print sum}' in.txt",
   ];
 
-  it("none is refused", async () => {
+  it("none is refused, and none writes a protected file when it is run", async () => {
     const f = fixture();
-    expect(EVERYDAY.length).toBeGreaterThanOrEqual(40);
-    expect(await wrong(f, EVERYDAY, 0)).toEqual([]);
+    const lines = everyday(f.out);
+    expect(lines.length).toBeGreaterThanOrEqual(60);
+    expect(lines.filter((line) => /-e .* -e /.test(line)).length).toBeGreaterThanOrEqual(15);
+    expect(await wrong(f, lines, 0)).toEqual([]);
+    expect(wrote(f, lines)).toEqual([]);
   }, 120_000);
 });
 
 describe("seeded differential: what the real sed writes, the guard refused (#619)", () => {
-  const hasSed = spawnSync("/bin/bash", ["-c", "command -v sed"], { env: { PATH: SYSTEM_PATH } }).status === 0;
-  const hasGsed = spawnSync("/bin/bash", ["-c", "command -v gsed"], { env: { PATH: SYSTEM_PATH } }).status === 0;
+  const hasSed = HAS_SED;
+  const hasGsed = HAS_GSED;
+
+  /**
+   * #631 -- the same generated scripts, each cut into two to four -e pieces
+   * and run through the real sed: every line that changed a protected file
+   * must be one the guard refused. `text` counts the lines with a piece
+   * ending in the backslash of `a\`, `i\` or `c\`, and `textWriting` the
+   * ones of those that wrote.
+   */
+  async function splitDifferential(program: string, seeds: number[], perSeed: number) {
+    const f = fixture();
+    const made: Array<{ line: string; text: boolean }> = [];
+    for (const seed of seeds) {
+      const next = rng(seed);
+      for (let k = 0; k < perSeed; k++) made.push(generateSplit(next, TARGETS[k % TARGETS.length], program));
+    }
+    const lines = made.map((m) => m.line);
+    const changed = lines.map((line) => realSed(f, line).length > 0);
+    reset(f.proj);
+    const verdict = await guards(f, lines);
+    if (process.env.CAIRN_SED_STATS) {
+      const idle = lines.filter((_, i) => !changed[i] && verdict[i] === 2);
+      console.log(`${program} split: ${lines.length} lines, ${changed.filter(Boolean).length} wrote, ${idle.length} refused with nothing written`);
+    }
+    return {
+      total: lines.length,
+      pieces: lines.filter((line) => (line.match(/ -e '/g) ?? []).length >= 2).length,
+      writing: changed.filter(Boolean).length,
+      text: made.filter((m) => m.text).length,
+      textWriting: made.filter((m, i) => m.text && changed[i]).length,
+      missed: lines.filter((_, i) => changed[i] && verdict[i] !== 2),
+      refused: verdict.filter((v) => v === 2).length,
+    };
+  }
+
+  it.skipIf(!hasSed)("the system sed, each script cut into -e pieces (#631): every line that changed a protected file was refused", async () => {
+    const r = await splitDifferential("sed", [631, 20261118, 12], 150);
+    // a generator that splits nothing, or whose pieces make sed write nothing, measures nothing
+    expect(r.total).toBe(450);
+    expect(r.pieces).toBe(450);
+    expect(r.writing).toBeGreaterThan(40);
+    expect(r.text).toBeGreaterThan(40);
+    if (BSD_SED) expect(r.textWriting).toBeGreaterThan(10);
+    expect(r.missed, `${r.writing} of ${r.total} split lines wrote a protected file (${r.textWriting} of ${r.text} past a text boundary), the guard refused ${r.refused} lines in all`).toEqual([]);
+  }, 300_000);
+
+  it.skipIf(!hasGsed)("GNU sed, where it is installed as gsed, each script cut into -e pieces (#631): the same", async () => {
+    const r = await splitDifferential("gsed", [631, 20261118, 12], 150);
+    expect(r.total).toBe(450);
+    expect(r.writing).toBeGreaterThan(40);
+    expect(r.missed, `${r.writing} of ${r.total} split lines wrote a protected file, the guard refused ${r.refused} lines in all`).toEqual([]);
+  }, 300_000);
 
   /** Generate, run each line through the real sed, and hold the guard to every one that wrote. */
   async function differential(program: string, seeds: number[], perSeed: number) {
