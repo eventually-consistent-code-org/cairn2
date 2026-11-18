@@ -438,7 +438,8 @@ export function aliasWords(value) {
 
 /**
  * The value an inline `-c alias.<name>=<value>` of `inv` gives `name`
- * (#430), as git reads it: the last one wins, the key in any letter case.
+ * (#430), as git reads it: the last one wins, the key in any letter case,
+ * in either spelling of the key (`alias.<name>`, `alias.<name>.command`).
  * Undefined when none does, or for a bare `-c alias.<name>` (git refuses
  * it as a missing value).
  */
@@ -447,7 +448,10 @@ export function inlineAlias(inv, name) {
   let found;
   for (const c of inv.configs) {
     const eq = c.indexOf("=");
-    if (eq > 0 && c.slice(0, eq).toLowerCase() === want) found = c.slice(eq + 1);
+    if (eq <= 0) continue;
+    const key = c.slice(0, eq).toLowerCase();
+    // #618 -- `alias.<name>.command` is the same alias in its subsection spelling (measured, git 2.56.1)
+    if (key === want || key === `${want}.command`) found = c.slice(eq + 1);
   }
   return found;
 }
@@ -475,7 +479,8 @@ export function resolveAlias(inv, lookup = () => undefined, builtin = () => fals
   const seen = new Set();
   while (inv.sub && !TABLED.has(inv.sub) && !builtin(inv.sub) && !seen.has(inv.sub)) {
     seen.add(inv.sub);
-    const value = inlineAlias(inv, inv.sub) ?? lookup(inv.sub);
+    // #618 -- a saved alias is asked for under both of its spellings: `alias.<name>`, then `alias.<name>.command`
+    const value = inlineAlias(inv, inv.sub) ?? lookup(inv.sub) ?? lookup(`${inv.sub}.command`);
     if (typeof value !== "string" || value === "") return inv;
     inv.alias ??= inv.sub;
     if (value.startsWith("!")) {
@@ -979,26 +984,41 @@ export const COMMAND_VERBS = Object.freeze([
  * The config keys whose value git runs as a command (#586), matched against
  * the key in lower case: the editors and pagers, the external diff and the
  * per-driver and per-tool commands, the filters, the programs git reaches a
- * remote, a credential or a signature through, and the hooks of its own
- * transfer. A value may be a plain word (`true`, `store`, `vimdiff`): read as
- * a command line it writes nothing, and passes.
+ * remote, a credential or a signature through, the hooks of its own
+ * transfer, and the command of a hook its config defines (#617:
+ * `hook.<name>.command`, read here when it is given for one command; saving
+ * it is the harness guard's to refuse). The list is checked against git's
+ * own: harnessguard-configkeys.test.ts walks `git help --config` and fails
+ * on a key shaped like a command that no table holds. A value may be a
+ * plain word (`true`, `store`, `vimdiff`): read as a command line it writes
+ * nothing, and passes.
+ *
+ * Added by that walk (#618), each beside its family so a row stays one
+ * family: gpg.ssh.defaultKeyCommand, which git runs word by word with no
+ * shell when a commit is signed -- read as a line all the same, since the
+ * words a shell would split it into are the words git hands the program;
+ * gc.recentObjectsHook, run through a shell by gc --prune=now, prune and
+ * repack --cruft; tar.<format>.command, which `git help --config` does not
+ * list, run through a shell by archive; imap.tunnel, by imap-send (all
+ * measured 2026-11-17, git 2.56.1); and instaweb.httpd, a claim from
+ * git-instaweb's documentation, dated 2026-11-17, not exercised.
  */
 export const COMMAND_KEYS = Object.freeze([
   /^core\.(?:editor|pager|sshcommand|askpass|fsmonitor|gitproxy|alternaterefscommand)$/,
   /^sequence\.editor$/,
   /^pager\.[^.]+$/,
   /^diff\.external$/,
-  /^diff\..+\.(?:textconv|command)$/,
+  /^diff\..+\.(?:textconv|command)$|^(?:hook|tar)\..+\.command$/,
   /^(?:difftool|mergetool|browser|man|guitool)\..+\.cmd$/,
   /^merge\..+\.driver$/,
   /^filter\..+\.(?:clean|smudge|process)$/,
   /^credential\.(?:.+\.)?helper$/,
-  /^gpg\.(?:.+\.)?program$/,
-  /^uploadpack\.packobjectshook$/,
+  /^gpg\.(?:.+\.)?program$|^gpg\.ssh\.defaultkeycommand$/,
+  /^uploadpack\.packobjectshook$|^gc\.recentobjectshook$/,
   /^remote\..+\.(?:uploadpack|receivepack)$/,
   /^submodule\..+\.update$/,
   /^interactive\.difffilter$/,
-  /^sendemail\.(?:sendmailcmd|smtpserver|tocmd|cccmd|headercmd)$/,
+  /^sendemail\.(?:sendmailcmd|smtpserver|tocmd|cccmd|headercmd)$|^imap\.tunnel$|^instaweb\.httpd$/,
   /^trailer\..+\.(?:command|cmd)$/,
 ]);
 
@@ -1006,6 +1026,47 @@ export const COMMAND_KEYS = Object.freeze([
 export function runsCommand(key) {
   const k = String(key).toLowerCase();
   return COMMAND_KEYS.some((re) => re.test(k));
+}
+
+/**
+ * The config keys whose value names a file or folder git writes (#618, found
+ * by the walk of git's key list), matched in lower case. `as` is the
+ * variable that carries the same setting (shell-words.mjs WRITTEN_VARS), so
+ * a value that is a switch, a descriptor or a socket there is one here.
+ * Measured 2026-11-17 with git 2.56.1, and by
+ * harnessguard-configkeys.test.ts "measured" each run: git honours a trace2
+ * target the global config names and ignores one given with -c or saved in
+ * the repository (the system config is its documentation's claim, not
+ * exercised), appending to the file it names or making a new file in the
+ * folder; gc with gc.repackFilter writes `<value>-<hash>.pack`, .idx and
+ * .rev beside the name gc.repackFilterTo gives, given with -c.
+ */
+export const WRITTEN_KEYS = Object.freeze([
+  Object.freeze({ key: /^trace2\.normaltarget$/, as: "GIT_TRACE2" }),
+  Object.freeze({ key: /^trace2\.perftarget$/, as: "GIT_TRACE2_PERF" }),
+  Object.freeze({ key: /^trace2\.eventtarget$/, as: "GIT_TRACE2_EVENT" }),
+  Object.freeze({ key: /^gc\.repackfilterto$/ }),
+]);
+
+/** The WRITTEN_KEYS row of a config key, in any letter case; undefined for a key that names no file git writes. */
+export function writtenKey(key) {
+  const k = String(key).toLowerCase();
+  return WRITTEN_KEYS.find((row) => row.key.test(k));
+}
+
+/**
+ * Every `key=value` an invocation's own config gives a WRITTEN_KEYS key
+ * (#618), as { key, value, row }: -c, --config-env and GIT_CONFIG_COUNT
+ * alike, since `configs` holds them all.
+ */
+export function writtenConfigs(inv) {
+  const out = [];
+  for (const c of inv.configs) {
+    const eq = c.indexOf("=");
+    const row = eq > 0 ? writtenKey(c.slice(0, eq)) : undefined;
+    if (row) out.push({ key: c.slice(0, eq), value: c.slice(eq + 1), row });
+  }
+  return out;
 }
 
 /** Every value `args` give one COMMAND_OPTS row: `--long=V`, `--long V`, `-x V`, `-xV`, or ending a cluster (`-ix V`). */

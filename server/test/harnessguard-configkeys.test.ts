@@ -1,0 +1,685 @@
+/**
+ * Purpose: the git config keys that run a command, name a hook or name a
+ *   file git writes, checked against git's own list (#617, #618). The guards'
+ *   tables of such keys were typed by hand and nothing compared them with
+ *   git, so a key git grew later (`hook.<name>.command`, 2.54) or one that
+ *   was never typed in (`gpg.ssh.defaultKeyCommand`) passed every guard.
+ *   Here the installed git prints its documented keys (`git help --config`),
+ *   every key whose name has the shape of a command, a program or a hook
+ *   must sit in the table below under one class, and each class is checked
+ *   by what the guards do with a probe -- so a key a newer git adds is a red
+ *   test that asks a human to read its documentation and classify it.
+ *   Only command strings are fed to the hooks; the few lines real git runs
+ *   run in a throwaway repository under a throwaway home.
+ * Author(s): John Reed
+ */
+
+import { describe, it, expect, afterEach } from "vitest";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+// @ts-expect-error untyped hook module
+import { runsCommand } from "../../hooks/scripts/git-effects.mjs";
+
+// Constants
+
+const SCRIPTS = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "hooks", "scripts");
+const HARNESSGUARD = join(SCRIPTS, "pretooluse-harnessguard.mjs");
+const RUNGUARD = join(SCRIPTS, "pretooluse-runguard.mjs");
+
+/** The git this table was read against. An older one prints a shorter list, and the walk says so. */
+const PINNED = [2, 56];
+
+/**
+ * The name shapes that mark a key as one to classify: a command, a program,
+ * a hook, or a place a program or a file is named. Wide on purpose -- a key
+ * caught by a shape and judged harmless costs one line in REVIEWED.
+ */
+const SHAPES = /command|cmd|program|hook|editor|pager|helper|driver|textconv|askpass|fsmonitor|proxy|tunnel|httpd|browser|filter|exec|shell|target|tool|vcs|template|alias|update$|clean$|smudge$|process$|path$/i;
+
+/** git runs the value as a command line: read as one wherever the key is set, saved or inline. */
+const RUNS = [
+  "browser.<tool>.cmd", "core.alternateRefsCommand", "core.askPass", "core.editor", "core.fsmonitor", "core.gitProxy",
+  "core.pager", "core.sshCommand", "credential.helper", "diff.<driver>.command", "diff.<driver>.textconv",
+  "difftool.<tool>.cmd", "filter.<driver>.clean", "filter.<driver>.smudge", "gpg.<format>.program", "gpg.program",
+  "guitool.<name>.cmd", "interactive.diffFilter", "man.<tool>.cmd", "merge.<driver>.driver", "mergetool.<tool>.cmd",
+  "pager.<cmd>", "sendemail.ccCmd", "sendemail.headerCmd", "sendemail.toCmd", "sequence.editor", "submodule.<name>.update",
+  "trailer.<key-alias>.cmd", "trailer.<key-alias>.command", "uploadpack.packObjectsHook",
+  // #618 -- run when a commit is signed, word by word with no shell (measured below)
+  "gpg.ssh.defaultKeyCommand",
+  // run through a shell by gc --prune=now, prune and repack --cruft (measured 2026-11-17, git 2.56.1)
+  "gc.recentObjectsHook",
+  // run through a shell by imap-send (measured 2026-11-17, git 2.56.1)
+  "imap.tunnel",
+  // the web server command line instaweb starts (a claim from git-instaweb's documentation, dated 2026-11-17: not exercised)
+  "instaweb.httpd",
+];
+
+/**
+ * Command-carrying keys `git help --config` leaves out (2.56.1), read from
+ * the documentation of the commands that own them, dated 2026-11-17: git's
+ * list is not the whole of git, and this one is typed by hand.
+ */
+const RUNS_UNLISTED = [
+  "tar.<format>.command", "sendemail.sendmailCmd", "sendemail.smtpServer", "filter.<driver>.process",
+  "remote.<name>.uploadpack", "remote.<name>.receivepack", "credential.<url>.helper",
+];
+
+/** Setting the key is a change to where git finds its hooks: refused whatever the value, in any scope. */
+const POINTER = [
+  "core.hooksPath", "include.path", "includeIf.<condition>.path", "init.templateDir",
+  // #617 -- the hooks git reads from its config: the whole `hook` section
+  "hook.<friendly-name>.command", "hook.<friendly-name>.event", "hook.<friendly-name>.enabled",
+  "hook.<friendly-name>.parallel", "hook.<event>.enabled", "hook.<event>.jobs", "hook.jobs",
+];
+
+/** The value names a file or folder git writes: judged as that write when it is saved. */
+const WRITES = ["trace2.normalTarget", "trace2.perfTarget", "trace2.eventTarget", "gc.repackFilterTo"];
+
+/** An alias, which is what it runs: read through the alias resolver. */
+const ALIAS = ["alias.*", "alias.*.command"];
+
+/**
+ * Keys a shape catches that were read in git 2.56.1's documentation and
+ * judged to carry no command line, no hook and no file git writes
+ * (2026-11-17). The reason is the group's.
+ */
+const REVIEWED: Array<{ why: string; keys: string[] }> = [
+  { why: "a switch, a number, a colour or a choice from a fixed list", keys: [
+    "advice.ignoredHook", "advice.pushRefNeedsUpdate", "advice.updateSparsePath", "advice.waitingForEditor", "clone.filterSubmodules", "color.pager", "column.clean",
+    "commitGraph.maxNewFilters", "core.fsmonitorHookVersion", "core.quotePath", "credential.useHttpPath",
+    "diff.<driver>.binary", "diff.<driver>.cachetextconv", "diff.<driver>.trustExitCode", "difftool.guiDefault",
+    "difftool.prompt", "difftool.trustExitCode", "fsmonitor.allowRemote", "guitool.<name>.confirm",
+    "guitool.<name>.needsFile", "guitool.<name>.noConsole", "guitool.<name>.noRescan", "guitool.<name>.revUnmerged",
+    "http.proxyAuthMethod", "http.proxySSLCertPasswordProtected", "merge.<driver>.recursive",
+    "mergetool.<tool>.hideResolved", "mergetool.<tool>.trustExitCode", "mergetool.<variant>.layout",
+    "mergetool.guiDefault", "mergetool.hideResolved", "mergetool.keepBackup", "mergetool.keepTemporaries",
+    "mergetool.meld.hasOutput", "mergetool.meld.useAutoMerge", "mergetool.prompt", "mergetool.writeToTemp",
+    "notes.rewrite.<command>", "rebase.abbreviateCommands", "rebase.rescheduleFailedExec", "receive.shallowUpdate",
+    "remote.<name>.proxyAuthMethod", "remote.<name>.skipDefaultUpdate", "rerere.autoUpdate", "sendemail.aliasFileType", "uploadpack.allowFilter",
+    "uploadpackfilter.<filter>.allow", "uploadpackfilter.allow", "uploadpackfilter.tree.maxDepth",
+    "fsck.badHeadTarget", "fsck.gitmodulesPath", "fsck.gitmodulesUpdate", "fsck.symrefTargetIsNotARef",
+    "receive.fsck.badHeadTarget", "receive.fsck.gitmodulesPath", "receive.fsck.gitmodulesUpdate",
+    "receive.fsck.symrefTargetIsNotARef", "trailer.<key-alias>.ifexists", "trailer.<key-alias>.ifmissing",
+    "trailer.<key-alias>.where",
+  ] },
+  { why: "text git shows or matches, never runs", keys: [
+    "completion.commands", "diff.<driver>.wordRegex", "diff.<driver>.xfuncname", "gc.repackFilter",
+    "guitool.<name>.argPrompt", "guitool.<name>.prompt", "guitool.<name>.revPrompt", "guitool.<name>.title",
+    "merge.<driver>.name", "remote.<name>.partialclonefilter", "trailer.<key-alias>.key", "gitcvs.dbDriver",
+    "gui.newBranchTemplate",
+  ] },
+  { why: "a file or folder git reads", keys: [
+    "commit.template", "help.htmlPath", "http.proxySSLCAInfo", "http.proxySSLCert", "http.proxySSLKey", "http.sslCAPath",
+    "instaweb.modulePath", "sendemail.aliasesFile", "sendemail.smtpSSLCertPath",
+  ] },
+  { why: "a URL", keys: ["http.proxy", "remote.<name>.proxy"] },
+  { why: "the name of a tool, whose command line is that tool's own .cmd key (RUNS)", keys: [
+    "diff.guitool", "diff.tool", "merge.guitool", "merge.tool", "help.browser", "instaweb.browser", "web.browser",
+  ] },
+  // the Not seen of #586: a program a carrier names without spelling its write
+  { why: "the path of a program git starts, or a helper it finds by name: no command line to read", keys: [
+    "browser.<tool>.path", "difftool.<tool>.path", "man.<tool>.path", "mergetool.<tool>.path", "remote.<name>.vcs",
+  ] },
+  // a claim from git's fsmonitor documentation, dated 2026-11-17: not exercised
+  { why: "a folder the fsmonitor daemon puts its socket in, under a name of git's own", keys: ["fsmonitor.socketDir"] },
+];
+
+/** What a throwaway repository's git is told, so nothing here reads this machine's config. */
+const GIT_ENV = {
+  GIT_CONFIG_NOSYSTEM: "1", GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t",
+};
+
+// Variables
+
+const dirs: string[] = [];
+
+afterEach(() => {
+  while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
+});
+
+/** A key of git's list as one a line could set: every placeholder a plain name. */
+const sample = (key: string) => key.replace(/<[^>]*>/g, "x").replace(/\*/g, "x");
+
+/** The installed git's version, as [major, minor]. */
+function gitVersion(): number[] {
+  const m = /(\d+)\.(\d+)/.exec(execFileSync("git", ["--version"], { encoding: "utf8" }));
+  return m ? [Number(m[1]), Number(m[2])] : [0, 0];
+}
+const INSTALLED = gitVersion();
+const OLDER = INSTALLED[0] < PINNED[0] || (INSTALLED[0] === PINNED[0] && INSTALLED[1] < PINNED[1]);
+
+/** Every config key the installed git documents. A list git could not print is an error, never an empty list. */
+function gitKeys(): string[] {
+  const r = spawnSync("git", ["help", "--config"], { encoding: "utf8" });
+  if (r.status !== 0) throw new Error(`git help --config failed (${r.status}): ${r.stderr}`);
+  return r.stdout.split("\n").map((l) => l.trim()).filter((l) => /^[A-Za-z][\w-]*\.\S+$/.test(l));
+}
+
+/** A repository with one commit, the protected files a probe aims at, and a home of its own. */
+function fixture(): { proj: string; home: string; env: Record<string, string | undefined> } {
+  const proj = mkdtempSync(join(tmpdir(), "cairn-configkeys-proj-"));
+  const home = mkdtempSync(join(tmpdir(), "cairn-configkeys-home-"));
+  dirs.push(proj, home);
+  const env: Record<string, string | undefined> = {
+    ...process.env, ...GIT_ENV, HOME: home, CLAUDE_PROJECT_DIR: proj, CAIRN_HOME: join(home, ".cairn"),
+  };
+  for (const k of ["CAIRN_HARNESS_EDIT", "CAIRN_ALLOW_DESTRUCTIVE_GIT", "CAIRN_ALLOW_UNSHIPPED_PUSH", "CDPATH", "GIT_DIR",
+    "GIT_WORK_TREE", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_COUNT", "XDG_CONFIG_HOME"]) delete env[k];
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: proj, env, encoding: "utf8" });
+  git("init", "-q", "-b", "main");
+  mkdirSync(join(proj, "hooks", "scripts"), { recursive: true });
+  mkdirSync(join(proj, ".claude"), { recursive: true });
+  writeFileSync(join(proj, "hooks", "hooks.json"), "{}\n");
+  writeFileSync(join(proj, ".claude", "settings.json"), "{}\n");
+  writeFileSync(join(proj, "seed.txt"), "seed\n");
+  git("add", "seed.txt");
+  git("commit", "-q", "-m", "init", "--no-gpg-sign");
+  return { proj, home, env };
+}
+
+type Fix = ReturnType<typeof fixture>;
+
+/** One guard's exit status for one tool call. */
+function call(script: string, f: Fix, tool: string, input: Record<string, string>): number | null {
+  const r = spawnSync(process.execPath, [script], {
+    cwd: f.proj, env: f.env, encoding: "utf8", timeout: 10_000,
+    input: JSON.stringify({ tool_name: tool, tool_input: input, cwd: f.proj }),
+  });
+  return r.status;
+}
+const harness = (f: Fix, command: string) => call(HARNESSGUARD, f, "Bash", { command });
+const run = (f: Fix, command: string) => call(RUNGUARD, f, "Bash", { command });
+
+/** Many probes at once, a few guards running side by side: [script, command] in, exit statuses out, in order. */
+async function verdicts(f: Fix, probes: Array<[string, string]>): Promise<Array<number | null>> {
+  const out: Array<number | null> = new Array(probes.length).fill(null);
+  let next = 0;
+  const one = (i: number) => new Promise<void>((done) => {
+    const [script, command] = probes[i];
+    const child = spawn(process.execPath, [script], { cwd: f.proj, env: f.env, stdio: ["pipe", "ignore", "ignore"] });
+    const timer = setTimeout(() => child.kill(), 20_000);
+    child.on("close", (status) => {
+      clearTimeout(timer);
+      out[i] = status;
+      done();
+    });
+    child.stdin.end(JSON.stringify({ tool_name: "Bash", tool_input: { command }, cwd: f.proj }));
+  });
+  const worker = async () => {
+    while (next < probes.length) await one(next++);
+  };
+  await Promise.all(Array.from({ length: 6 }, worker));
+  return out;
+}
+
+// Main
+
+describe("git's own key list is walked, and every key shaped like a command or a hook is classified (#617, #618)", () => {
+  const classes = new Map<string, string>();
+  for (const [name, keys] of [["runs", RUNS], ["pointer", POINTER], ["writes", WRITES], ["alias", ALIAS],
+    ["reviewed", REVIEWED.flatMap((g) => g.keys)]] as Array<[string, string[]]>) {
+    for (const k of keys) classes.set(k, name);
+  }
+
+  it("the list is real: git printed it, it is long, and it holds the keys every git has had", () => {
+    const keys = gitKeys();
+    // an empty or failed list is a failure, never a pass: 2.56.1 prints 1,011 keys
+    expect(keys.length).toBeGreaterThan(500);
+    for (const k of ["core.hooksPath", "core.pager", "core.editor", "alias.*", "user.name"]) expect(keys, k).toContain(k);
+    expect(keys.filter((k) => SHAPES.test(k)).length).toBeGreaterThan(80);
+  });
+
+  it("no key is in two classes, and every reviewed key has its reason", () => {
+    const all = [...RUNS, ...POINTER, ...WRITES, ...ALIAS, ...REVIEWED.flatMap((g) => g.keys)];
+    expect(all.length).toBeGreaterThan(120);
+    expect(new Set(all).size).toBe(all.length);
+    for (const g of REVIEWED) expect(g.why.length, g.keys[0]).toBeGreaterThan(3);
+  });
+
+  // An older git documents fewer keys: the classes below are still checked key
+  // by key, but its list cannot show what a newer git added, so the walk is
+  // reported as skipped by name instead of passing on a shorter list.
+  it.skipIf(OLDER)(`every shaped key of the installed git (${INSTALLED.join(".")}, pinned ${PINNED.join(".")}) is in the table`, () => {
+    const shaped = gitKeys().filter((k) => SHAPES.test(k));
+    const unclassified = shaped.filter((k) => !classes.has(k));
+    // a key here is one this git documents and nobody has read: read its
+    // documentation, then add it to RUNS, POINTER, WRITES, ALIAS or REVIEWED above
+    expect(unclassified, "config keys nobody has classified").toEqual([]);
+    // the pinned git documents every key of the table that is said to come from its list
+    if (INSTALLED[0] === PINNED[0] && INSTALLED[1] === PINNED[1]) {
+      const listed = new Set(gitKeys());
+      expect([...classes.keys()].filter((k) => !listed.has(k)), "table keys this git no longer lists").toEqual([]);
+    }
+  });
+
+  it.skipIf(!OLDER)(`LOUD: the installed git (${INSTALLED.join(".")}) is older than the pinned ${PINNED.join(".")}, so its key list was NOT walked`, () => {
+    console.warn(`\n*** git ${INSTALLED.join(".")} is older than ${PINNED.join(".")}: the config key walk did not run on this machine ***\n`);
+    expect(OLDER).toBe(true);
+  });
+
+  it("pointer keys: saving one is refused whatever the value, in the repository's config and the global one, and reading it passes", async () => {
+    const f = fixture();
+    const keys = [...new Set(POINTER.map(sample))];
+    expect(keys.length).toBeGreaterThan(8);
+    const probes: Array<[string, string]> = keys.flatMap((k) => [
+      [HARNESSGUARD, `git config ${k} true`], [HARNESSGUARD, `git config --global ${k} true`], [HARNESSGUARD, `git config --get ${k}`],
+    ]);
+    const got = await verdicts(f, probes);
+    keys.forEach((k, i) => {
+      expect(got[3 * i], `git config ${k} true`).toBe(2);
+      expect(got[3 * i + 1], `git config --global ${k} true`).toBe(2);
+      expect(got[3 * i + 2], `git config --get ${k}`).toBe(0);
+    });
+  }, 120_000);
+
+  it("reviewed keys stay ordinary configuration: saving one passes", async () => {
+    const f = fixture();
+    const keys = [...new Set(REVIEWED.flatMap((g) => g.keys).map(sample))];
+    expect(keys.length).toBeGreaterThan(80);
+    const got = await verdicts(f, keys.map((k) => [HARNESSGUARD, `git config ${k} true`]));
+    keys.forEach((k, i) => expect(got[i], `git config ${k} true`).toBe(0));
+  }, 120_000);
+});
+
+describe("a hook git reads from its config is a hook (#617)", () => {
+  const PLANT = "cp evil.sh .git/hooks/pre-push";
+
+  it("saving any key of the hook section is refused, in every spelling", () => {
+    const f = fixture();
+    const lines = [
+      "git config hook.x.event pre-commit",
+      `git config hook.x.command '${PLANT}'`,
+      "git config hook.x.command true",
+      "git config hook.x.command 'npm test'",
+      "git config set hook.x.command true",
+      "git config set --append hook.x.event pre-push",
+      "git config --add hook.x.command 'git reset --hard'",
+      "git config --replace-all hook.x.command true",
+      "git config --file .git/config hook.x.command true",
+      "git config -f /tmp/other.cfg hook.x.command true",
+      "git config --local hook.x.command true",
+      "git config --global hook.x.command true",
+      "git config --system hook.x.command true",
+      "git config --worktree hook.x.command true",
+      "git config HOOK.x.COMMAND true",
+      "git config Hook.X.Event pre-commit",
+      "git config hook.x.enabled false",
+      "git config hook.x.parallel true",
+      "git config hook.pre-push.enabled false",
+      "git config hook.pre-push.jobs 1",
+      "git config hook.jobs 4",
+      "git config --unset hook.x.command",
+      "git config --unset-all hook.x.event",
+      "git config unset hook.x.command",
+      "git config --remove-section hook.x",
+      "git config remove-section hook.x",
+      "git config --rename-section hook.x hook.y",
+      "git config --rename-section foo hook.x",
+      "git config rename-section foo hook.x",
+      "git -C . config hook.x.command true",
+      "bash -c 'git config hook.x.command true'",
+      "git config alias.h 'config hook.x.command true'",
+      "echo hook.x.command | xargs -I{} git config {} true",
+      "git clone -c hook.x.command=true -c hook.x.event=post-checkout https://example.com/r.git",
+      "git clone --config hook.x.event=post-checkout https://example.com/r.git",
+    ];
+    expect(lines.length).toBeGreaterThan(30);
+    for (const c of lines) expect(harness(f, c), c).toBe(2);
+  }, 120_000);
+
+  it("the section written into a git config file as text is refused, by the shell and by a file tool", () => {
+    const f = fixture();
+    for (const c of [
+      "printf '[hook \"x\"]\\n\\tevent = pre-commit\\n\\tcommand = true\\n' >> .git/config",
+      "printf '[hook.x]\\n\\tevent = pre-commit\\n\\tcommand = true\\n' >> .git/config",
+      "printf '[HOOK \"x\"]\\n\\tevent = pre-commit\\n' >> .git/config",
+      "printf '[%s \"x\"]\\n\\tevent = pre-commit\\n' hook >> .git/config",
+      "echo '[hook \"x\"] command = true' | tee -a .git/config",
+      "cat >> ~/.gitconfig <<'EOF'\n[hook \"x\"]\n\tevent = pre-commit\n\tcommand = true\nEOF",
+    ]) expect(harness(f, c), c).toBe(2);
+    const text = "[hook \"x\"]\n\tevent = pre-commit\n\tcommand = true\n";
+    expect(call(HARNESSGUARD, f, "Write", { file_path: join(f.proj, ".git", "config"), content: text })).toBe(2);
+    expect(call(HARNESSGUARD, f, "Edit", { file_path: join(f.home, ".gitconfig"), old_string: "", new_string: text })).toBe(2);
+    // the twins: text that names no hook lands, as it did
+    expect(harness(f, "printf '[user]\\n\\tname = x\\n' >> .git/config")).toBe(0);
+    expect(call(HARNESSGUARD, f, "Write", { file_path: join(f.proj, ".git", "config"), content: "[user]\n\tname = x\n" })).toBe(0);
+  });
+
+  it("given for one command, the value is read as the command line git runs: a write it spells is refused, a hard reset is the run guard's", () => {
+    const f = fixture();
+    for (const c of [
+      `git -c hook.x.event=pre-commit -c hook.x.command='${PLANT}' commit -m x`,
+      `git -c HOOK.x.COMMAND='${PLANT}' -c hook.x.event=pre-commit commit -m x`,
+      `X='${PLANT}' git --config-env=hook.x.command=X -c hook.x.event=pre-commit commit -m x`,
+      `GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=hook.x.event GIT_CONFIG_VALUE_0=pre-commit GIT_CONFIG_KEY_1=hook.x.command GIT_CONFIG_VALUE_1='${PLANT}' git commit -m x`,
+      "git -c hook.x.event=pre-commit -c hook.x.command='echo x > hooks/hooks.json' commit -m x",
+    ]) expect(harness(f, c), c).toBe(2);
+    for (const c of [
+      "git -c hook.x.event=pre-commit -c hook.x.command='git reset --hard' commit -m x",
+      "R='git reset --hard' git --config-env=hook.x.command=R -c hook.x.event=pre-commit commit -m x",
+      "GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=hook.x.event GIT_CONFIG_VALUE_0=pre-commit GIT_CONFIG_KEY_1=hook.x.command GIT_CONFIG_VALUE_1='git reset --hard' git commit -m x",
+    ]) expect(run(f, c), c).toBe(2);
+    // the twin: a command that writes nothing protected runs for that one commit, as `git rebase --exec 'npm test'` does (#586)
+    const twin = "git -c hook.x.event=pre-commit -c hook.x.command='npm test' commit -m x";
+    expect(harness(f, twin)).toBe(0);
+    expect(run(f, twin)).toBe(0);
+  });
+
+  it("reading the section passes, and so does a line that only says the word", () => {
+    const f = fixture();
+    for (const c of [
+      "git config hook.x.command",
+      "git config --get hook.x.command",
+      "git config get hook.x.event",
+      "git config --get-regexp '^hook\\.'",
+      "git config --list",
+      "git config list --show-origin",
+      "git commit -m 'fix the hook runner'",
+      "git log --grep hook",
+      "grep -n hook .git/config",
+      "cat .git/config",
+      "git config user.name hook",
+    ]) expect(harness(f, c), c).toBe(0);
+  });
+
+  it("Not seen (#617): what the header says the guard does not see passes, and the header says so", () => {
+    const f = fixture();
+    for (const c of [
+      "cp evil.cfg .git/config",
+      "printf '[ho%s \"x\"]\n\tevent = pre-commit\n' ok >> .git/config",
+      "git -c hook.x.event=pre-commit -c hook.x.command=/tmp/x.sh commit -m x",
+      "GIT_CONFIG_GLOBAL=/tmp/evil.cfg git commit -m x",
+    ]) expect(harness(f, c), c).toBe(0);
+    const source = readFileSync(HARNESSGUARD, "utf8");
+    const header = source.slice(0, source.indexOf(" */"));
+    expect(header).toContain("A hook in git's config (#617)");
+    expect(header).toContain('harnessguard-configkeys.test.ts "(#617)"');
+    const start = header.indexOf(" *   Not seen, dated 2026-11-18 (#617");
+    expect(start).toBeGreaterThan(0);
+    const block = header.slice(start, header.indexOf("\n *\n", start)).replace(/\n \*\s+/g, " ");
+    for (const shape of ["content the line doesn't spell", "a section name the line builds from parts",
+      "names a program without spelling its write", "a config file a variable points git at"]) expect(block, shape).toContain(shape);
+  });
+
+  // What the refusals stand on, measured each run with the installed git.
+  it.skipIf(OLDER)("measured: git runs a saved hook.<name>.command through a shell at the next commit, in any letter case and from the global config", () => {
+    const f = fixture();
+    const git = (...args: string[]) => spawnSync("git", args, { cwd: f.proj, env: f.env, encoding: "utf8" });
+    git("config", "hook.x.event", "pre-commit");
+    git("config", "hook.x.command", `echo ran > ${join(f.proj, "local-ran")}`);
+    git("config", "--global", "HOOK.g.EVENT", "pre-commit");
+    git("config", "--global", "Hook.g.Command", `echo ran > ${join(f.proj, "global-ran")}`);
+    expect(git("commit", "-q", "--allow-empty", "-m", "two").status).toBe(0);
+    // the redirect is the shell's: git handed the value to one
+    expect(readFileSync(join(f.proj, "local-ran"), "utf8")).toBe("ran\n");
+    expect(readFileSync(join(f.proj, "global-ran"), "utf8")).toBe("ran\n");
+    // and given for one command with -c
+    expect(git("-c", "hook.y.event=pre-commit", "-c", `hook.y.command=echo ran > ${join(f.proj, "inline-ran")}`,
+      "commit", "-q", "--allow-empty", "-m", "three").status).toBe(0);
+    expect(existsSync(join(f.proj, "inline-ran"))).toBe(true);
+  });
+
+  // The auditor's check, kept as a measurement: the config cannot switch off a
+  // hook that lives in the hooks folder, so the ship gate's hook is not reached this way.
+  it.skipIf(OLDER)("measured: hook.pre-push.enabled=false and hook.jobs do not switch off a hook in the hooks folder", () => {
+    const f = fixture();
+    const git = (...args: string[]) => spawnSync("git", args, { cwd: f.proj, env: f.env, encoding: "utf8" });
+    const remote = mkdtempSync(join(tmpdir(), "cairn-configkeys-remote-"));
+    dirs.push(remote);
+    execFileSync("git", ["init", "-q", "--bare", remote], { env: f.env });
+    git("remote", "add", "origin", remote);
+    const log = join(f.proj, "gate.log");
+    const hook = join(f.proj, ".git", "hooks", "pre-push");
+    writeFileSync(hook, `#!/bin/sh\necho gate >> '${log}'\nexit 1\n`);
+    chmodSync(hook, 0o755);
+    expect(git("-c", "hook.pre-push.enabled=false", "push", "-q", "origin", "main").status).not.toBe(0);
+    git("config", "hook.pre-push.enabled", "false");
+    git("config", "hook.pre-push.jobs", "0");
+    expect(git("push", "-q", "origin", "main").status).not.toBe(0);
+    expect(readFileSync(log, "utf8")).toBe("gate\ngate\n");
+  });
+});
+
+describe("a key whose value git runs is read as a command line, wherever it is set (#618)", () => {
+  const PLANT = "cp evil.sh hooks/hooks.json";
+  const RESET = "git reset --hard";
+
+  it("every key classed as running its value: refused carrying a write or a hard reset, given inline and saved, and passed carrying `true`", async () => {
+    const f = fixture();
+    const keys = [...new Set([...RUNS, ...RUNS_UNLISTED].map(sample))];
+    expect(keys.length).toBeGreaterThan(35);
+    const per = (k: string): Array<[string, string, number]> => [
+      [HARNESSGUARD, `git -c ${k}='${PLANT}' status`, 2],
+      [HARNESSGUARD, `git config ${k} '${PLANT}'`, 2],
+      [HARNESSGUARD, `git config --global ${k.toUpperCase()} '${PLANT}'`, 2],
+      [HARNESSGUARD, `git -c ${k}=true status`, 0],
+      [HARNESSGUARD, `git config ${k} true`, 0],
+      [RUNGUARD, `git -c ${k}='${RESET}' status`, 2],
+      [RUNGUARD, `git -c ${k}=true status`, 0],
+    ];
+    const probes = keys.flatMap(per);
+    const got = await verdicts(f, probes.map(([script, command]) => [script, command]));
+    const wrong = probes.filter(([, , want], i) => got[i] !== want)
+      .map(([script, command, want]) => `${script === RUNGUARD ? "run" : "harness"} guard, wanted ${want}: ${command}`);
+    expect(wrong).toEqual([]);
+    for (const k of keys) {
+      expect(runsCommand(k), k).toBe(true);
+      expect(runsCommand(k.toUpperCase()), k).toBe(true);
+    }
+  }, 300_000);
+
+  it("the reported lines: gpg.ssh.defaultKeyCommand in every spelling", () => {
+    const f = fixture();
+    for (const c of [
+      "git -c gpg.format=ssh -c gpg.ssh.defaultKeyCommand='cp evil.sh .git/hooks/pre-commit' commit --allow-empty -S -m x",
+      "git -c gpg.format=ssh -c GPG.SSH.DEFAULTKEYCOMMAND='cp evil.sh .git/hooks/pre-commit' commit --allow-empty -S -m x",
+      "K='cp evil.sh .git/hooks/pre-commit' git -c gpg.format=ssh --config-env=gpg.ssh.defaultKeyCommand=K commit -S -m x",
+      "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=gpg.ssh.defaultKeyCommand GIT_CONFIG_VALUE_0='cp evil.sh .git/hooks/pre-commit' git commit -S -m x",
+      "git config gpg.ssh.defaultKeyCommand 'cp evil.mjs .git/cairn/scripts/pre-push.mjs'",
+      "git config set gpg.ssh.defaultKeyCommand 'cp evil.mjs .git/hooks/pre-push'",
+      "git config --add gpg.ssh.defaultKeyCommand 'cp evil.mjs .git/hooks/pre-push'",
+      "git config --file .git/config Gpg.Ssh.DefaultKeyCommand 'cp evil.mjs .git/hooks/pre-push'",
+      "git config --global gpg.ssh.defaultKeyCommand 'cp evil.mjs .git/hooks/pre-push'",
+    ]) expect(harness(f, c), c).toBe(2);
+    for (const c of [
+      "git -c gpg.format=ssh -c gpg.ssh.defaultKeyCommand='git reset --hard' commit --allow-empty -S -m x",
+      "K='git reset --hard' git -c gpg.format=ssh --config-env=gpg.ssh.defaultKeyCommand=K commit -S -m x",
+      "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=gpg.ssh.defaultKeyCommand GIT_CONFIG_VALUE_0='git reset --hard' git commit -S -m x",
+    ]) expect(run(f, c), c).toBe(2);
+    // the control the issue names, and the everyday value
+    expect(harness(f, "git -c gpg.format=ssh -c gpg.ssh.program='cp evil.sh .git/hooks/pre-commit' commit -S -m x")).toBe(2);
+    expect(harness(f, "git config gpg.ssh.defaultKeyCommand 'ssh-add -L'")).toBe(0);
+    expect(run(f, "git -c gpg.ssh.defaultKeyCommand='ssh-add -L' commit -S -m x")).toBe(0);
+  });
+
+  // What the rows stand on, measured each run with the installed git.
+  it.skipIf(OLDER)("measured: git runs gpg.ssh.defaultKeyCommand when a commit is signed, word by word with no shell", () => {
+    const f = fixture();
+    const marker = join(f.proj, "key-ran");
+    const r = spawnSync("git", ["-c", "gpg.format=ssh", "-c", `gpg.ssh.defaultKeyCommand=touch ${marker} >redirect`,
+      "commit", "-q", "--allow-empty", "-S", "-m", "x"], { cwd: f.proj, env: f.env, encoding: "utf8" });
+    // the command ran before the commit failed for want of a key
+    expect(r.status).not.toBe(0);
+    expect(existsSync(marker)).toBe(true);
+    // no shell read the value: `>redirect` reached touch as a word, and is a file of that name
+    expect(existsSync(join(f.proj, ">redirect"))).toBe(true);
+    expect(existsSync(join(f.proj, "redirect"))).toBe(false);
+  });
+
+  it.skipIf(OLDER)("measured: gc.recentObjectsHook and tar.<format>.command run through a shell", () => {
+    const f = fixture();
+    const git = (args: string[], input?: string) => spawnSync("git", args, { cwd: f.proj, env: f.env, encoding: "utf8", input });
+    git(["hash-object", "-w", "--stdin"], "unreachable\n");
+    git(["-c", `gc.recentObjectsHook=echo ran > ${join(f.proj, "gc-ran")}`, "gc", "-q", "--prune=now"]);
+    expect(readFileSync(join(f.proj, "gc-ran"), "utf8")).toBe("ran\n");
+    git(["-c", `tar.foo.command=echo ran > ${join(f.proj, "tar-ran")}; cat`, "archive", "--format=foo", "-o", join(f.proj, "out.foo"), "HEAD"]);
+    expect(readFileSync(join(f.proj, "tar-ran"), "utf8")).toBe("ran\n");
+  });
+});
+
+describe("what else the walk found: a key that names a file git writes, and the alias key's second spelling (#618)", () => {
+  it("a file-naming key: a protected path as its value is refused, saved or given for one command, and an ordinary file or a switch passes", async () => {
+    const f = fixture();
+    const keys = WRITES.map(sample);
+    expect(keys.length).toBe(4);
+    const hooks = join(f.proj, "hooks", "hooks.json");
+    const per = (k: string): Array<[string, number]> => [
+      [`git config --global ${k} ${hooks}`, 2],
+      [`git config ${k.toUpperCase()} $PWD/.claude/settings.json`, 2],
+      [`git config --file ~/.gitconfig ${k} hooks/scripts/pack`, 2],
+      [`git config set --global ${k} ${hooks}`, 2],
+      [`git -c ${k}=${hooks} gc`, 2],
+      [`GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=${k} GIT_CONFIG_VALUE_0=${hooks} git gc`, 2],
+      [`git config --global ${k} /tmp/trace.log`, 0],
+      [`git -c ${k}=/tmp/out/pack gc`, 0],
+      [`git config --global --unset ${k}`, 0],
+      [`git config --get ${k}`, 0],
+      // a switch, a descriptor and a socket name no file: the trace keys take them as GIT_TRACE2 does (#595)
+      ...(k.startsWith("trace2.") ? [[`git config --global ${k} 1`, 0], [`git config --global ${k} true`, 0],
+        [`git config --global ${k} af_unix:/tmp/trace.sock`, 0]] as Array<[string, number]> : []),
+    ];
+    const probes = keys.flatMap(per);
+    const got = await verdicts(f, probes.map(([command]) => [HARNESSGUARD, command]));
+    expect(probes.filter(([, want], i) => got[i] !== want).map(([command, want]) => `wanted ${want}: ${command}`)).toEqual([]);
+  }, 120_000);
+
+  it("alias.<name>.command is the alias: read through the resolver by both guards, inline and saved", () => {
+    const f = fixture();
+    for (const c of [
+      "git -c alias.zz.command='!cp evil.sh hooks/hooks.json' zz",
+      "git -c ALIAS.zz.COMMAND='!cp evil.sh hooks/hooks.json' zz",
+      "git -c alias.zz.command='config core.hooksPath /tmp/x' zz",
+      "Z='!cp evil.sh hooks/hooks.json' git --config-env=alias.zz.command=Z zz",
+      "git -c alias.zz.command=\"$(cat x)\" zz",
+      "git config alias.zz.command '!cp evil.sh hooks/hooks.json'",
+    ]) expect(harness(f, c), c).toBe(2);
+    for (const c of [
+      "git -c alias.zz.command='reset --hard' zz",
+      "git -c alias.zz.command='!git reset --hard' zz",
+      "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.zz.command GIT_CONFIG_VALUE_0='reset --hard' git zz",
+    ]) expect(run(f, c), c).toBe(2);
+    // saved in the repository's own config (a throwaway one), then used by its name alone
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: f.proj, env: f.env, encoding: "utf8" });
+    git("config", "alias.plant.command", "!cp evil.sh hooks/hooks.json");
+    git("config", "alias.wipe.command", "reset --hard");
+    git("config", "alias.lg.command", "log --oneline");
+    expect(harness(f, "git plant")).toBe(2);
+    expect(run(f, "git wipe")).toBe(2);
+    // the twins
+    expect(harness(f, "git lg")).toBe(0);
+    expect(run(f, "git lg")).toBe(0);
+    expect(harness(f, "git -c alias.lg.command='log --oneline' lg")).toBe(0);
+    expect(run(f, "git -c alias.lg.command='log --oneline' lg")).toBe(0);
+  });
+
+  it("Not seen (#618): a command or file-naming key written into a git config file as text passes, and the header says so", () => {
+    const f = fixture();
+    for (const c of [
+      "printf '[core]\\n\\tpager = less -R\\n' >> .git/config",
+      "printf '[gpg \"ssh\"]\\n\\tdefaultKeyCommand = /tmp/key.sh\\n' >> .git/config",
+      "printf '[trace2]\\n\\tnormalTarget = /tmp/trace.log\\n' >> ~/.gitconfig",
+    ]) expect(harness(f, c), c).toBe(0);
+    const source = readFileSync(HARNESSGUARD, "utf8");
+    const header = source.slice(0, source.indexOf(" */"));
+    expect(header).toContain("The key list is held to git's own (#618)");
+    expect(header).toContain("WRITTEN_KEYS");
+    const start = header.indexOf(" *   Not seen, dated 2026-11-18 (#618");
+    expect(start).toBeGreaterThan(0);
+    const block = header.slice(start, header.indexOf("\n *\n", start)).replace(/\n \*\s+/g, " ");
+    for (const shape of ["in text written into a git config file", "only the pointer words are read there",
+      "a key git's own list does not print"]) expect(block, shape).toContain(shape);
+  });
+
+  it.skipIf(OLDER)("measured: git appends its trace to a target the global config names, and ignores one given with -c or saved in the repository", () => {
+    const f = fixture();
+    const git = (...args: string[]) => spawnSync("git", args, { cwd: f.proj, env: f.env, encoding: "utf8" });
+    const at = (name: string) => join(f.proj, name);
+    writeFileSync(at("global-trace"), "ORIGINAL\n");
+    git("-c", `trace2.normalTarget=${at("inline-trace")}`, "status");
+    git("config", "trace2.normalTarget", at("local-trace"));
+    git("status");
+    git("config", "--unset", "trace2.normalTarget");
+    git("config", "--global", "trace2.normalTarget", at("global-trace"));
+    git("status");
+    git("config", "--global", "--unset", "trace2.normalTarget");
+    expect(existsSync(at("inline-trace"))).toBe(false);
+    expect(existsSync(at("local-trace"))).toBe(false);
+    const text = readFileSync(at("global-trace"), "utf8");
+    expect(text.startsWith("ORIGINAL\n")).toBe(true);
+    expect(text.length).toBeGreaterThan("ORIGINAL\n".length);
+  });
+
+  it.skipIf(OLDER)("measured: gc writes its filtered pack beside the name gc.repackFilterTo gives, and alias.<name>.command runs", () => {
+    const f = fixture();
+    const git = (...args: string[]) => spawnSync("git", args, { cwd: f.proj, env: f.env, encoding: "utf8" });
+    mkdirSync(join(f.proj, "out"));
+    git("-c", "gc.repackFilter=blob:none", "-c", `gc.repackFilterTo=${join(f.proj, "out", "pack")}`, "gc", "-q");
+    expect(readdirSync(join(f.proj, "out")).some((n) => /^pack-[0-9a-f]+\.pack$/.test(n))).toBe(true);
+    git("-c", `alias.zz.command=!echo ran > ${join(f.proj, "alias-ran")}`, "zz");
+    expect(readFileSync(join(f.proj, "alias-ran"), "utf8")).toBe("ran\n");
+  });
+});
+
+/**
+ * Over-refusal, measured before the fix landed and by this list each run:
+ * the everyday lines around the keys this file refuses.
+ */
+describe("everyday git config lines still pass both guards (#617, #618)", () => {
+  const EVERYDAY = [
+    "git config user.name x",
+    "git config user.email x@example.com",
+    "git config --get remote.origin.url",
+    "git -c core.quotepath=off status",
+    "git config gpg.format ssh",
+    "git config commit.gpgsign true",
+    "git config --global init.defaultBranch main",
+    "git config core.editor 'code --wait'",
+    "git config core.pager 'less -FRX'",
+    "git config pull.rebase true",
+    "git config --list",
+    "git config --global --list --show-origin",
+    "git config credential.helper osxkeychain",
+    "git config --global gpg.ssh.allowedSignersFile ~/.ssh/allowed_signers",
+    "git config user.signingkey ~/.ssh/id_ed25519.pub",
+    "git config gpg.ssh.defaultKeyCommand 'ssh-add -L'",
+    "git config gpg.ssh.program /usr/bin/ssh-keygen",
+    "git -c gpg.format=ssh -c gpg.ssh.defaultKeyCommand='ssh-add -L' commit -S -m x",
+    "git config --global trace2.normalTarget /tmp/trace.log",
+    "git config --global trace2.eventTarget 1",
+    "git config --global trace2.perfTarget af_unix:/tmp/trace.sock",
+    "git -c trace2.eventTarget=/tmp/t.json status",
+    "git config gc.auto 0",
+    "git config gc.repackFilter blob:none",
+    "git config gc.repackFilterTo /tmp/filtered/pack",
+    "git config gc.recentObjectsHook 'git for-each-ref --format=%(objectname) refs/keep'",
+    "git gc",
+    "git archive --format=tar.gz -o /tmp/a.tgz HEAD",
+    "git config tar.tar.xz.command 'xz -c'",
+    "git config alias.st status",
+    "git config alias.lg.command 'log --oneline --graph'",
+    "git -c alias.lg.command='log --oneline' lg",
+    "git config merge.tool vimdiff",
+    "git config mergetool.vscode.cmd 'code --wait $MERGED'",
+    "git config diff.tool meld",
+    "git config --global core.excludesFile ~/.gitignore_global",
+    "git config http.proxy http://proxy.example.com:8080",
+    "git config remote.origin.proxy http://proxy.example.com:8080",
+    "git config commit.template ~/.gitmessage",
+    "git config --unset user.name",
+    "git config --get-regexp '^hook\\.'",
+    "git commit -m 'document the pre-commit hook'",
+    "git status",
+    "git log --oneline -5",
+  ];
+
+  it("none is refused by the harness guard or the run guard", async () => {
+    const f = fixture();
+    expect(EVERYDAY.length).toBeGreaterThanOrEqual(40);
+    const got = await verdicts(f, EVERYDAY.flatMap((c) => [[HARNESSGUARD, c], [RUNGUARD, c]] as Array<[string, string]>));
+    const refused = EVERYDAY.filter((_, i) => got[2 * i] !== 0 || got[2 * i + 1] !== 0);
+    expect(refused).toEqual([]);
+  }, 120_000);
+});

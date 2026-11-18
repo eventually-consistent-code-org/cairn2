@@ -263,8 +263,8 @@
  *   (~/.config/git/config by default) and the system file (`git var
  *   GIT_CONFIG_SYSTEM`, asked only when the call spells a pointer, and
  *   /etc/gitconfig either way) -- judged only when the call's input spells
- *   hooksPath or include, so a user.name line appended to .git/config is
- *   ordinary. Reading the key passes (a bare `git config core.hooksPath`,
+ *   hooksPath or include (or, since #617, the word hook), so a user.name
+ *   line appended to .git/config is ordinary. Reading the key passes (a bare `git config core.hooksPath`,
  *   --get, get, --list), and so does `git -c core.hooksPath=DIR <cmd>`,
  *   which names hooks for that one command in the agent's own process:
  *   nothing the owner's next commit reads. Asserted: hooks.test.ts
@@ -290,6 +290,38 @@
  *   clone writes into the new repository's config naming the pointer are all
  *   refused. A plain init or clone, reading the key, and the same setting on
  *   a command that copies nothing pass. Asserted: hooks.test.ts "(#507)".
+ *
+ *   A hook in git's config (#617): since 2.54 git also runs the hooks its
+ *   config defines -- `hook.<name>.command`, at the event `hook.<name>.event`
+ *   names, through a shell -- with no file in the hooks folder at all, the
+ *   fourth place a hook lives. The `hook` section is the hooks'
+ *   configuration: setting, unsetting, removing or renaming any key of it
+ *   (command, event, enabled, parallel, jobs) is refused like the pointer,
+ *   whatever the value, in any scope or --file, in any letter case, and so
+ *   is a -c or --config that clone writes into the new repository. The rule
+ *   is the section and not the one key: the event arms a command already
+ *   there, `enabled` switches an owner's hook off, and everyday
+ *   configuration sets none of them. A write into a git config file is
+ *   judged when the call's input spells the word `hook` standing alone
+ *   (`[hook "x"]`, `[hook.x]`; `hooks` is another word). Given for one
+ *   command (-c, --config-env, GIT_CONFIG_COUNT) the command key is a
+ *   COMMAND_KEYS row: its value is read as the command line git runs, by
+ *   this guard and the run guard, and is not refused for being there -- the
+ *   decision of #465 for `-c core.hooksPath` and of #586 for `rebase
+ *   --exec`. Reading the section passes. What the rule stands on is
+ *   measured by the test each run with the installed git (2.56.1 on
+ *   2026-11-18): a saved command runs through a shell at the next commit,
+ *   from the repository's config and the global one, and
+ *   `hook.<event>.enabled=false` does not switch off a hook in the hooks
+ *   folder. Asserted: harnessguard-configkeys.test.ts "(#617)".
+ *
+ *   Not seen, dated 2026-11-18 (#617, by the decision of #289; pinned by
+ *   harnessguard-configkeys.test.ts "Not seen (#617)"): a hook section that
+ *   reaches a git config file in content the line doesn't spell (`cp
+ *   evil.cfg .git/config`, a section name the line builds from parts); a
+ *   hook.<name>.command given for one command that names a program without
+ *   spelling its write (#586); a config file a variable points git at
+ *   (#599).
  *
  *   The installs (#508, #567): `cairn-setup <harness> --git-hooks` sets the
  *   pointer and arms whatever the folder holds, and `--sandbox` writes the
@@ -334,6 +366,33 @@
  *   saves one. An `ext::` remote is the command it names. Asserted:
  *   harnessguard-wrappers.test.ts "(#586)", harnessguard-writers.test.ts
  *   "(#586)".
+ *   The key list is held to git's own (#618): it was typed by hand, and a
+ *   key it never held passed every guard. The installed git prints the
+ *   keys it documents (`git help --config`), and a key shaped like a
+ *   command, a program or a hook that no class holds -- runs its value,
+ *   moves the hooks, names a file git writes, an alias, or read and judged
+ *   harmless, each key by name -- fails the test until someone classifies
+ *   it. That walk put gpg.ssh.defaultKeyCommand, gc.recentObjectsHook,
+ *   imap.tunnel, instaweb.httpd and tar.<format>.command on the list. An
+ *   older git than the one the classes were read against (2.56) prints a
+ *   shorter list, and the walk is then reported as not run. Asserted:
+ *   harnessguard-configkeys.test.ts "(#617, #618)" and "(#618)".
+ *   Two more classes came out of the same walk. A key whose value names a
+ *   file git writes (git-effects.mjs WRITTEN_KEYS: the three trace2
+ *   targets, which the global config turns into an append to that file by
+ *   every later git command, and gc.repackFilterTo, beside which gc writes
+ *   a pack) is judged as that write, saved or given for one command; a
+ *   switch, a descriptor or a socket passes as it does in GIT_TRACE2
+ *   (#595). And an alias spelled `alias.<name>.command` is the alias,
+ *   inline and saved, to both guards (git-effects.mjs inlineAlias,
+ *   resolveAlias). What both stand on is measured by the test each run.
+ *
+ *   Not seen, dated 2026-11-18 (#618, by the decision of #506; pinned by
+ *   harnessguard-configkeys.test.ts "Not seen (#618)"): a command-carrying
+ *   or file-naming key in text written into a git config file -- only the
+ *   pointer words are read there (#465, #617), since judging every
+ *   `editor =` line would refuse daily configuration; and a key git's own
+ *   list does not print and no documentation read so far names.
  *
  *   Not seen, dated 2026-11-14 (#586, by the decision of #289; pinned by
  *   harnessguard-wrappers.test.ts "(#586)"): a program a carrier names
@@ -579,7 +638,7 @@
  *   shell's own words ...) only reads the paths it is handed, save the file its
  *   row names: sort -o, uniq's second file, less -o, jq --output-file. sed and
  *   awk are read by their script: `w file`, `s///w file`, `print > "file"`,
- *   gawk -i inplace. Any other program -- an editor, a converter, one the
+ *   gawk -i inplace (sed by its own grammar since #619, below). Any other program -- an editor, a converter, one the
  *   guard has never heard of, and what a runner or an interpreter starts, past
  *   the script it reads -- writes every protected path its words spell: the
  *   word, the value in --out=F and -oF, each part of src:dest and a,b. The
@@ -598,6 +657,42 @@
  *   node_modules from the lock already there and pass as before (#267).
  *   Asserted: harnessguard-writers.test.ts "(#556)" and
  *   harnessguard-wrappers.test.ts "(#556)".
+ *
+ *   sed's script (#619): what sed writes sits in its script, and the script
+ *   is read by sed's grammar, where a pattern stood before: addresses (a
+ *   line number, `$`, `/re/`, `\cREc` with any delimiter, `first~step`, a
+ *   pair, `addr,+N`), `!`, `{ }` groups, `;` and a newline between commands,
+ *   and each command with what follows it -- `s` and `y` with any delimiter
+ *   and an escaped one inside, the flags of `s`, the text after `a`, `i` and
+ *   `c` to the end of its line, a label, the file after `r`. The file after
+ *   `w`, `W` or the `w` flag of `s` is a write, its name running to the end
+ *   of the line, and judged cut at a `;` or `}` as well. Where BSD sed and
+ *   GNU sed read a script apart -- a label ends with its line, or at a
+ *   blank or a `;`; a delimiter inside a bracket expression closes the
+ *   pattern or does not -- each is judged both ways, in every pairing. GNU's `e` runs a command: one the script
+ *   spells is read as a line, and an `e` with nothing after it or the `e`
+ *   flag of `s`, which run what the input holds, are refused. The options
+ *   are read as each sed reads them: BSD's -i and -I take the next word,
+ *   empty or not, GNU's -i carries its suffix on itself; -e, -f and GNU's
+ *   -l take a value, several -e scripts join with newlines, and GNU reads
+ *   an option after the script unless it is told to read like POSIX, which
+ *   is a third reading. A write under any reading is refused,
+ *   and in place the files sed is handed are the writes. `gsed` is sed. A
+ *   script the reader cannot read to its end (a command it does not know, a
+ *   part that never closes, a group left open) is judged by what it could
+ *   be: every word of it, and every stretch of it after a `w`, as a file
+ *   sed writes; and when it holds a `w` or an `e` anywhere -- the letters a
+ *   sed writes a file or runs a command by -- every word of the command as
+ *   an unknown program's (#556), so `sed 'k;w' hooks/hooks.json` refuses.
+ *   A script with neither letter makes no sed write, however that sed reads
+ *   it (BSD's and GNU's commands, as read 2026-11-18: `w`, `W` and the `w`
+ *   flag write, `e` runs), and the file it is handed is read: `sed 's/[^/]*$//' hooks/hooks.json`
+ *   passes, though one reading cannot close its pattern. Asserted:
+ *   harnessguard-sed.test.ts "(#619)", and its seeded differential, where the real sed runs each
+ *   generated script in a throwaway folder and every line that changed a
+ *   protected file there must be one the guard refused (BSD sed on macOS,
+ *   measured 2026-11-18; GNU sed's side is a claim from its manual of the
+ *   same date wherever no gsed is installed, and the test says so by name).
  *
  *   Git's working-tree writers (#557) are judged by their pathspec: checkout,
  *   restore, checkout-index (its -a and --prefix), read-tree -u --prefix,
@@ -760,6 +855,8 @@ import {
 // #593 -- what a shell reads as its script, by every way the line feeds it
 import { fedStdin, movesStdin, scriptLines } from "./shell-words.mjs";
 import { SHELL_ALIAS, aliasWords, carriedCommands, envConfig, longNames, parseInvocation, resolveAlias, runsCommand } from "./git-effects.mjs";
+// #618 -- the config keys whose value names a file git writes
+import { writtenConfigs, writtenKey } from "./git-effects.mjs";
 import { projectRoots } from "./lib.mjs";
 import { OWNER_ONLY_KEYS, OWNER_ONLY_SAFE } from "./owner-keys.mjs";
 
@@ -848,6 +945,12 @@ const TEMPLATE_WHAT = "the template folder git copies hooks from (init.templateD
 // the sections those keys live in.
 const POINTER_KEY = /^include(?:if\..*)?\.path$/;
 const POINTER_SECTION = /^include(?:if\..*)?$/;
+// #617 -- the hooks git reads from its config (2.54+): `hook.<name>.command`
+// is a command git runs at the event `hook.<name>.event` names, with no file
+// in the hooks folder at all. The whole section is the hooks' configuration,
+// so setting any key of it is judged like the pointer, whatever the value.
+const HOOK_SECTION = "hook";
+const HOOK_CONFIG_WHAT = "a hook git runs from its config (hook.<name>.command, hook.<name>.event)";
 // The installs that write what governs the agent: the flags, the program's own
 // names and the package that ships it, never `cairn-server`. --git-hooks sets
 // the pointer (#508); --sandbox writes the sandbox block into local settings,
@@ -882,7 +985,11 @@ const GIT_CONFIG_READS = new Set(["--get", "--get-all", "--get-regexp", "--get-u
 // The words a call must spell before a write to a git config file is
 // judged (#465): the key, an include that can carry it, or the template
 // folder (#507), which a refusal names on its own.
-const POINTER_WORDS = /hookspath|include|templatedir|core\.worktree|worktree\s*=/;
+// #617 -- and the word `hook` standing alone (`[hook "x"]`, `[hook.x]`, a `hook`
+// handed to printf), which is how the section is spelled; `hooks` and
+// `hookspath` are other words, so a line that names .git/hooks spells none
+const HOOK_WORD = /hook(?![a-z0-9])/;
+const POINTER_WORDS = new RegExp(`hookspath|include|templatedir|core\\.worktree|worktree\\s*=|${HOOK_WORD.source}`);
 const HOOKS_POINTER_WORDS = /hookspath|include/;
 // #585 -- the key that moves the tree git writes into, what a refusal calls
 // it, and the words a call spells to save it: the key, or its line in a file.
@@ -1055,8 +1162,19 @@ const READERS = new Map([
 ]);
 // awk and its kin: a reader whose script may write (`print > "file"`).
 const AWKS = new Set(["awk", "gawk", "mawk", "nawk"]);
-// sed's `w file` command and `s///w file` flag: the file sed writes without -i.
-const SED_WRITE = /(?:^|[;{}\s\d$]|\/[gpIiMme\d]*)[wW][ \t]+([^\n;}]+)/g;
+// #619 -- sed, and GNU sed under the name Homebrew gives it. What sed writes
+// without -i sits in its script (`w file`, the `w` flag of `s`), which is read
+// by sed's grammar (readSedScript), never matched by a pattern.
+const SEDS = new Set(["sed", "gsed"]);
+// sed's commands that take nothing after them, and the ones that take a number at most
+const SED_PLAIN = "=dDgGhHnNpPxzF";
+const SED_COUNTED = "lLqQ";
+// the two places BSD sed and GNU sed read a script apart, each way round (readSedScript)
+const SED_READINGS = Object.freeze([
+  Object.freeze({ short: false, brackets: true }), Object.freeze({ short: true, brackets: false }),
+  Object.freeze({ short: false, brackets: false }), Object.freeze({ short: true, brackets: true }),
+]);
+const SED_BLIND = "runs what sed's input holds as a command (GNU sed's `e`), which the guard can't read";
 // awk's `print > "file"` and `>> "file"`.
 const AWK_WRITE = />>?\s*"([^"]+)"/g;
 // An interpreter runs the first bare word it is handed as its script, which
@@ -3521,8 +3639,19 @@ function gitConfigTargets(rest, seg, ctx, add, out) {
   if (runsCommand(key) && keyed[1] !== undefined && !section) {
     gather(out, shellAliasTargets(keyed[1].replace(/^!/, ""), ctx.dir, ctx));
   }
+  // #618 -- a key whose value names a file git writes, saved: judged as that write
+  const written = section || keyed[1] === undefined ? undefined : writtenKey(key);
+  if (written) for (const v of keyPaths(written, keyed[1])) add(v, "write", ctx.dir);
   // a section renamed onto one holds the same key under the new name
   const onto = section && keyed[1] !== undefined ? keyed[1] : null;
+  // #617 -- any key of the hook section, set, unset, removed or renamed: a
+  // hook git runs from its config is defined there, so it is the hooks'
+  // configuration whatever the value. Reading it passed above.
+  const inHooks = (k) => could(k.split(".")[0], HOOK_SECTION);
+  if (inHooks(key) || (onto !== null && inHooks(onto))) {
+    out.push({ raw: `${key} (a git config key)`, what: HOOK_CONFIG_WHAT });
+    return;
+  }
   const pointer = could(key, HOOKS_PATH_KEY) || POINTER_KEY.test(fold(key)) ||
     (section && (could(key, "core") || POINTER_SECTION.test(fold(key)))) ||
     (onto !== null && (could(onto, "core") || POINTER_SECTION.test(fold(onto))));
@@ -3532,6 +3661,16 @@ function gitConfigTargets(rest, seg, ctx, add, out) {
   }
   // #585 -- saved, core.worktree moves the tree every later checkout writes into
   else if (could(key, WORK_TREE_KEY)) out.push({ raw: `${key} (a git config key)`, what: WORK_TREE_WHAT });
+}
+
+/**
+ * The paths a WRITTEN_KEYS key's value names (#618): the value itself, unless
+ * it is empty, a device, or what the variable carrying the same setting
+ * takes as a switch, a descriptor or a socket (`trace2.eventTarget=1`).
+ */
+function keyPaths(row, value) {
+  const paths = row.as ? writtenPaths([`${row.as}=${value}`], []).map((x) => x.value) : value === "" ? [] : [value];
+  return paths.filter((v) => !DEVICE.test(v));
 }
 
 /**
@@ -3707,6 +3846,8 @@ function gitInvocation(words, ctx) {
 function cloneSetting(value) {
   const key = value.includes("=") ? value.slice(0, value.indexOf("=")) : value;
   if (could(key, TEMPLATE_KEY)) return TEMPLATE_WHAT;
+  // #617 -- a hook the new repository's config would define
+  if (could(key.split(".")[0], HOOK_SECTION)) return HOOK_CONFIG_WHAT;
   const open = /[$`]/.test(key) || STANDINS.some((m) => key.includes(m));
   return open || could(key, HOOKS_PATH_KEY) || POINTER_KEY.test(fold(key)) ? HOOKS_PATH_WHAT : null;
 }
@@ -3777,6 +3918,11 @@ function gitTargets(args, seg, ctx, add, out) {
     if (!tops.length) gather(out, shellAliasTargets(line, dir, ctx));
     for (const t of tops) gather(out, shellAliasTargets(line, dir, ctx, [`${c.top}=${t}`]));
   }
+  // #618 -- a key given for this one command that names a file git writes:
+  // judged as that write where git stands. git 2.56.1 ignores a trace2 target
+  // given this way (measured 2026-11-17); another git may not, and the key
+  // that names where gc puts a filtered pack is honoured.
+  for (const { value, row } of writtenConfigs(inv)) for (const v of keyPaths(row, value)) add(v, "write", dir);
   if (sub === SHELL_ALIAS) {
     // git hands a shell alias the words typed after it, and runs it from the top of the tree it writes into
     out.push(...shellAliasTargets([inv.shell, ...rest.map(quoteWord)].join(" "), dir, ctx, [], tree().tops.filter((t) => !isLost(t))));
@@ -3784,7 +3930,8 @@ function gitTargets(args, seg, ctx, add, out) {
   }
   // a subcommand from a stream or a substitution could be any of them; an
   // alias whose value the guard can't read could be any line
-  const aliased = sub && !GIT_BUILTINS.has(sub) && inv.unread.find((u) => u.key === "*" || fold(u.key) === `alias.${fold(sub)}`);
+  const aliased = sub && !GIT_BUILTINS.has(sub) &&
+    inv.unread.find((u) => u.key === "*" || fold(u.key) === `alias.${fold(sub)}` || fold(u.key) === `alias.${fold(sub)}.command`);
   if (STANDINS.some((m) => sub.includes(m)) || unspelled(sub, ctx) || aliased) {
     const shown = aliased ? aliased.from : sub;
     out.push({ raw: `${shown} (a git subcommand the guard can't read)`, what: HOOKS_PATH_WHAT });
@@ -4109,16 +4256,345 @@ function optionValues(args, names) {
 }
 
 /**
- * What sed writes without -i (#556): the file after a `w` command or a
- * `s///w` flag, in the script it is handed with -e or as its first word.
- * The files it is handed after that are read. A script in a file (-f) is
- * content the line doesn't spell.
+ * A sed script read by sed's grammar (#619), as { ok, writes, runs, blind }:
+ * the file names its `w` and `W` commands and the `w` flag of `s` write, as
+ * the text after each to the end of its line; the command lines GNU sed's
+ * `e` spells; `blind` for an `e` with nothing after it or the `e` flag of
+ * `s`, which run what the input holds; and `ok` false when the script could
+ * not be read to its end, with what was read up to there.
+ *
+ * The grammar: commands apart by `;`, a newline or blanks; in front of one an
+ * address or two -- a number, `$`, `/re/`, `\cREc` with any delimiter,
+ * `first~step`, then `,addr`, `,+N` or `,~N` -- and any number of `!`; `{`
+ * and `}` group; `s` and `y` take any character as the delimiter, a
+ * backslash taking the next character with it; `a`, `i` and `c` take text
+ * to the end of the line and of each next line a backslash carries on to;
+ * `r`, `R`, `w`, `W` and `e` take the rest of the line. The two seds part in
+ * two places, and `how` picks the reading of each: a label (`:`, `b`, `t`,
+ * `T`) runs to the end of the line, or with `how.short` ends at a blank, a
+ * `;` or a `}` as GNU sed ends it; and with `how.brackets` a bracket
+ * expression is skipped whole, as BSD sed skips it, so the delimiter inside
+ * one closes nothing (measured 2026-11-17 on macOS; GNU's side is a claim
+ * from its manual, dated the same day). The caller reads all four, since a
+ * sed may pair them either way.
  */
-function sedTargets(args, add) {
-  const { opts, operands } = parseOpts(args, { short: "efl", long: ["--expression", "--file", "--line-length"] });
-  const typed = opts.filter((o) => (o.name === "-e" || o.name === "--expression") && o.value !== null).map((o) => o.value);
-  const scripts = typed.length || hasOpt(opts, "-f", "--file") ? typed : operands.slice(0, 1);
-  for (const s of scripts) for (const m of s.matchAll(SED_WRITE)) add(m[1].trim());
+function readSedScript(text, how) {
+  const writes = [];
+  const runs = [];
+  let blind = false;
+  let depth = 0;
+  let i = 0;
+  const n = text.length;
+  const done = (ok) => ({ ok, writes, runs, blind });
+  const lineEnd = () => {
+    const e = text.indexOf("\n", i);
+    return e < 0 ? n : e;
+  };
+  const blanks = () => {
+    while (i < n && (text[i] === " " || text[i] === "\t")) i++;
+  };
+  const digits = () => {
+    const from = i;
+    while (i < n && text[i] >= "0" && text[i] <= "9") i++;
+    return i > from;
+  };
+  // the rest of the line, for a command whose argument runs to its end
+  const rest = () => {
+    const e = lineEnd();
+    const taken = text.slice(i, e);
+    i = e;
+    return taken;
+  };
+  // a label: to the end of the line, or to the blank, `;` or `}` GNU sed ends one at
+  const label = () => {
+    if (how.short) blanks();
+    const e = lineEnd();
+    const cut = how.short ? text.slice(i, e).search(/[;} \t]/) : -1;
+    i = cut < 0 ? e : i + cut;
+  };
+  // one delimited part, `i` just past its opening delimiter; false when it never closes
+  const part = (d, regex) => {
+    while (i < n) {
+      const c = text[i];
+      if (c === "\\") {
+        i += 2;
+        continue;
+      }
+      if (c === "\n" && regex) return false;
+      if (regex && how.brackets && c === "[") {
+        i++;
+        if (text[i] === "^") i++;
+        if (text[i] === "]") i++;
+        while (i < n && text[i] !== "]") {
+          if (text[i] === "\n") return false;
+          if (text[i] === "[" && ":.=".includes(text[i + 1] ?? " ")) {
+            const close = text.indexOf(`${text[i + 1]}]`, i + 2);
+            if (close < 0) return false;
+            i = close + 1;
+          }
+          i++;
+        }
+        i++;
+        continue;
+      }
+      i++;
+      if (c === d) return true;
+    }
+    return false;
+  };
+  // an address: 1 when one was read, 0 for none, -1 for one that never closes
+  const address = () => {
+    const c = text[i];
+    if (c === "$") {
+      i++;
+      return 1;
+    }
+    if (c >= "0" && c <= "9") {
+      digits();
+      if (text[i] === "~") {
+        i++;
+        digits();
+      }
+      return 1;
+    }
+    if (c !== "/" && c !== "\\") return 0;
+    const d = c === "/" ? "/" : text[i + 1];
+    if (d === undefined || d === "\n") return -1;
+    i += c === "/" ? 1 : 2;
+    if (!part(d, true)) return -1;
+    while (i < n && "IM".includes(text[i])) i++;
+    return 1;
+  };
+  // after a command with nothing more to read: the script ends, or a `;`, a newline, a `}` or a comment follows
+  const ended = () => {
+    blanks();
+    return i >= n || ";\n}#".includes(text[i]);
+  };
+  for (;;) {
+    while (i < n && " \t\n;".includes(text[i])) i++;
+    if (i >= n) break;
+    if (text[i] === "#") {
+      i = lineEnd();
+      continue;
+    }
+    const first = address();
+    if (first < 0) return done(false);
+    if (first > 0) {
+      blanks();
+      if (text[i] === ",") {
+        i++;
+        blanks();
+        if (text[i] === "+" || text[i] === "~") {
+          i++;
+          if (!digits()) return done(false);
+        } else if (address() <= 0) return done(false);
+      }
+    }
+    blanks();
+    while (text[i] === "!") {
+      i++;
+      blanks();
+    }
+    if (i >= n) return done(false);
+    const c = text[i++];
+    if (c === "{") depth++;
+    else if (c === "}") {
+      if (depth === 0) return done(false);
+      depth--;
+    } else if (SED_PLAIN.includes(c)) {
+      if (!ended()) return done(false);
+    } else if (SED_COUNTED.includes(c)) {
+      blanks();
+      digits();
+      if (!ended()) return done(false);
+    } else if ("aic".includes(c)) {
+      // text to the end of the line, and of each next line while a backslash ends the one before
+      for (;;) {
+        const line = rest();
+        if (/\\*$/.exec(line)[0].length % 2 === 0 || i >= n) break;
+        i++;
+      }
+    } else if (c === ":" || "btT".includes(c)) label();
+    else if (c === "r" || c === "R" || c === "v") rest();
+    else if (c === "w" || c === "W") writes.push(rest());
+    else if (c === "e") {
+      const line = rest();
+      if (line.trim()) runs.push(line);
+      else blind = true;
+    } else if (c === "s" || c === "y") {
+      const d = text[i++];
+      if (d === undefined || d === "\n" || d === "\\") return done(false);
+      if (!part(d, c === "s") || !part(d, false)) return done(false);
+      // the flags of `s`, blanks between them let by as BSD sed lets them: `w` takes the rest of the line
+      for (let f = text[i]; c === "s" && f !== undefined; f = text[i]) {
+        if ("gpIiMm0123456789 \t".includes(f)) i++;
+        else if (f === "e") {
+          blind = true;
+          i++;
+        } else if (f === "w") {
+          i++;
+          writes.push(rest());
+          break;
+        } else break;
+      }
+      if (!ended()) return done(false);
+    } else return done(false);
+  }
+  return done(depth === 0);
+}
+
+/**
+ * sed's words as each sed reads them (#619), one reading per sed, each
+ * { scripts, filed, files, inplace }: the -e scripts in order, whether a
+ * script comes from a file (-f), the words left over, and whether the files
+ * are edited in place. BSD sed (macOS: -E -a -l -n -r -s -u are flags; -e,
+ * -f, -i and -I take a value, on the letter or as the next word, -i's and
+ * -I's empty or not) stops reading options at the first word that is none,
+ * and a `--long` option is an error it stops on, so that reading is left
+ * out. GNU sed (a claim from its manual, dated 2026-11-18: no gsed here to
+ * measure) takes a suffix on the -i itself and nowhere else (`-i.bak`,
+ * `--in-place=.bak`), a value for -e, -f and -l and for --expression,
+ * --file and --line-length (shortened as its parser allows), and reads an
+ * option wherever it stands, up to a `--` -- or, told to read like POSIX
+ * (POSIXLY_CORRECT), stops at the first word that is none, which is a
+ * third reading. A letter a sed does not know is read past as a flag: that
+ * sed refuses the line, and judging it costs nothing.
+ */
+function sedReadings(args) {
+  const readings = [];
+  const bsd = { scripts: [], filed: false, files: [], inplace: false };
+  let i = 0;
+  let long = false;
+  for (; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--") {
+      i++;
+      break;
+    }
+    if (a === "-" || !a.startsWith("-")) break;
+    if (a.startsWith("--")) long = true;
+    for (let c = 1; c < a.length; c++) {
+      if (!"efiI".includes(a[c])) continue;
+      const value = c + 1 < a.length ? a.slice(c + 1) : args[++i];
+      if (a[c] === "e") {
+        if (value !== undefined) bsd.scripts.push(value);
+      } else if (a[c] === "f") bsd.filed = true;
+      else bsd.inplace = true;
+      break;
+    }
+  }
+  bsd.files = args.slice(i);
+  if (!long) readings.push(bsd);
+  for (const anywhere of [true, false]) readings.push(gnuSedReading(args, anywhere));
+  return readings;
+}
+
+/** GNU sed's reading of its words (#619, sedReadings): options `anywhere` among the operands, or up to the first operand. */
+function gnuSedReading(args, anywhere) {
+  const gnu = { scripts: [], filed: false, files: [], inplace: false };
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--") {
+      gnu.files.push(...args.slice(i + 1));
+      break;
+    }
+    if (a.startsWith("--")) {
+      const eq = a.indexOf("=");
+      const name = eq < 0 ? a : a.slice(0, eq);
+      const named = (full) => name.length > 2 && full.startsWith(name);
+      if (named("--in-place")) gnu.inplace = true;
+      else if (named("--expression")) {
+        const value = eq < 0 ? args[++i] : a.slice(eq + 1);
+        if (value !== undefined) gnu.scripts.push(value);
+      } else if (named("--file")) {
+        if (eq < 0) i++;
+        gnu.filed = true;
+      } else if (named("--line-length") && eq < 0) i++;
+      continue;
+    }
+    if (a === "-" || !a.startsWith("-")) {
+      if (!anywhere) {
+        gnu.files.push(...args.slice(i));
+        break;
+      }
+      gnu.files.push(a);
+      continue;
+    }
+    for (let c = 1; c < a.length; c++) {
+      if (a[c] === "i") {
+        gnu.inplace = true; // the rest of the word is its suffix
+        break;
+      }
+      if (!"efl".includes(a[c])) continue;
+      const value = c + 1 < a.length ? a.slice(c + 1) : args[++i];
+      if (a[c] === "e") {
+        if (value !== undefined) gnu.scripts.push(value);
+      } else if (a[c] === "f") gnu.filed = true;
+      break;
+    }
+  }
+  return gnu;
+}
+
+/**
+ * What sed writes (#556, #619): the files its script's `w` commands and `w`
+ * flags name, the files it is handed when it edits in place, and whatever a
+ * command GNU sed's `e` runs writes -- under each sed's reading of the
+ * options and of the script, a write under any of them counting. The file a
+ * `w` names runs to the end of its line, blanks at its end included (BSD
+ * sed makes a file of that name), so it is judged as written, with those
+ * blanks gone, and cut at the first `;` or `}` as well. A script in a file
+ * (-f) is content the line doesn't spell. A script the reader cannot read
+ * to its end, in any reading, is judged by what it could be: every word of
+ * it and every stretch of it after a `w` or `W` as a file sed writes, and,
+ * when it holds a `w`, a `W` or an `e` at all -- the letters a sed writes a
+ * file or runs a command by -- every word of the command as an unknown
+ * program's (#556). A script with none of the three makes no sed write,
+ * however that sed reads it, so the files it is handed are read.
+ */
+function sedTargets(args, ctx, out, add) {
+  const name = (raw) => {
+    const from = raw.replace(/^[ \t]+/, "");
+    const cut = from.search(/[;}]/);
+    for (const one of new Set([from, from.trimEnd(), cut < 0 ? from : from.slice(0, cut).trimEnd()])) {
+      if (one !== "" && !DEVICE.test(one)) add(one);
+    }
+  };
+  // a guess at a name, in a script nobody could read: kept as the characters it is, and dropped when it can't be placed
+  const guess = (raw) => {
+    const from = raw.replace(/^[ \t]+/, "");
+    const cut = from.search(/[;}]/);
+    for (const one of new Set([from, from.trimEnd(), cut < 0 ? from : from.slice(0, cut).trimEnd()])) {
+      if (one === "" || DEVICE.test(one)) continue;
+      if (COMPUTED.test(one)) add(one);
+      else spelled(one, out, add, true);
+    }
+  };
+  const texts = new Set();
+  for (const r of sedReadings(args)) {
+    const typed = r.scripts.length > 0 || r.filed;
+    if (r.inplace) for (const f of typed ? r.files : r.files.slice(1)) add(f);
+    const scripts = typed ? r.scripts : r.files.slice(0, 1);
+    if (scripts.length) texts.add(scripts.join("\n"));
+  }
+  let unread = false;
+  for (const text of texts) {
+    for (const how of SED_READINGS) {
+      const read = readSedScript(text, how);
+      for (const w of read.writes) name(w);
+      for (const line of read.runs) out.push(...deeper(line, ctx));
+      if (read.blind) out.push({ deep: true, why: SED_BLIND });
+      if (read.ok) continue;
+      unread ||= /[wWe]/.test(text);
+      for (let k = 0; k < text.length; k++) {
+        if (text[k] !== "w" && text[k] !== "W") continue;
+        const e = text.indexOf("\n", k);
+        guess(text.slice(k + 1, e < 0 ? text.length : e));
+      }
+      for (const word of text.split(/\s+/)) guess(word);
+    }
+  }
+  if (unread) wordTargets(args, out, add, false);
 }
 
 /**
@@ -4497,9 +4973,11 @@ function writeTargets(seg, ctx) {
     // what lies behind it, so they are not followed through the one they make
     const maker = linkNames(cmd, args, place);
     if (maker) for (let k = mine; k < out.length; k++) out[k].maker = maker;
-  } else if ((cmd === "sed" || cmd === "perl") &&
+  } else if ((SEDS.has(cmd) || cmd === "perl") &&
       args.some((a) => /^-[A-Za-z]*i/.test(a) || a.startsWith("--in-place"))) {
     for (const o of plain(args)) add(o);
+    // #619 -- and sed's script writes what it writes, in place or not
+    if (SEDS.has(cmd)) sedTargets(typed, ctx, out, add);
   } else if (cmd === "dd") {
     for (const a of args) if (a.startsWith("of=")) add(a.slice(3));
   } else if (cmd === "curl") curlTargets(args, ctx, add);
@@ -4547,7 +5025,7 @@ function writeTargets(seg, ctx) {
   else {
     // #556 -- what the program itself writes: sed and awk by their script, a
     // reader by its row, any other by every path its words spell
-    if (cmd === "sed") sedTargets(typed, add);
+    if (SEDS.has(cmd)) sedTargets(typed, ctx, out, add);
     else if (AWKS.has(cmd)) awkTargets(typed, add);
     else {
       namedTargets(cmd, typed, args, ctx, out, add);
@@ -5035,6 +5513,7 @@ try {
   if (POINTER_WORDS.test(spelled)) {
     GIT_CONFIGS = gitConfigFiles();
     GIT_CONFIG_WHAT = HOOKS_POINTER_WORDS.test(spelled) ? HOOKS_PATH_WHAT
+      : HOOK_WORD.test(spelled) ? HOOK_CONFIG_WHAT
       : WORK_TREE_WORDS.test(spelled) ? WORK_TREE_WHAT : TEMPLATE_WHAT;
   }
 
