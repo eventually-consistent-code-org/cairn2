@@ -639,6 +639,53 @@
  *   config file in content the line doesn't spell, until the next call asks
  *   git; the key `git clone -c` writes into the repository it makes.
  *
+ *   Readers, not writers, for git too (#600, #601, #602): the reader list is
+ *   the list kept for git's subcommands, and for their options. A subcommand
+ *   on it (status, log, diff, add, commit ...) writes its row and no more:
+ *   --output, the -o of archive and format-patch, gc --expire-to. Any other
+ *   writes every protected path an option's value spells, however the option
+ *   is written -- `--opt=FILE`, `-oFILE` and each later start in a cluster,
+ *   each part of a,b and src:dest -- judged where git stands and at the top
+ *   of the tree, beside its operands (#557). The word after an option (`--opt
+ *   FILE`) is one of those operands, and a value on the four legs that take
+ *   one (clone, init, worktree, submodule). The options kept are the few that
+ *   only read their value (GIT_OPT_READS, GIT_SHORT_READS: --source,
+ *   --message, --onto, --import-marks ...), and on git's own subcommands
+ *   alone (GIT_OWN). git config writes the file -f or --file names unless the
+ *   line only reads it. A list of paths in a file refuses as unreadable on
+ *   each of them. pack-objects and repack left the reader list.
+ *   A patch git is handed is read file by file whichever subcommand applies
+ *   it: git apply, git am (a mail on disk, on stdin, behind cat, a Maildir, a
+ *   StGit series and the patches it names) and git quiltimport (the files in
+ *   its patches folder) -- under --directory in any spelling git takes, a
+ *   quoted name unescaped, a rename line's name stripped as git strips it. A
+ *   mail whose body git decodes first (base64, quoted-printable, a charset
+ *   it converts) refuses unread. Where a patch lands comes from the one
+ *   reading of the tree (#585): git am lays it from the top; git apply does
+ *   too inside the tree, and writes relative to where it stands when that is
+ *   outside it -- in git's own folder, where it has no tree, or beside a tree
+ *   the line names (claims about git 2.56.1, measured 2026-11-17). The cost,
+ *   measured 2026-11-17 by replaying the 9,761 distinct Bash lines this
+ *   project's sessions ran (3,079 of them naming git) through the guard
+ *   before and after, and 210 everyday git lines written for the measure (a
+ *   measurement of one machine's transcripts, not a test): none refuses that
+ *   passed. What it costs by rule: a branch, a message or a pattern that
+ *   spells a protected path in an option off the short list refuses (`git
+ *   subtree add --prefix=hooks/x`), as the same word after the option did.
+ *   Asserted: harnessguard-writers.test.ts "(#600)", "(#601)", "(#602)", and
+ *   its seeded lines, which real bash and real git run.
+ *
+ *   Not seen, dated 2026-11-17 (#600, #601, #602; pinned by
+ *   harnessguard-writers.test.ts "(#601)"): a patch the guard can't read --
+ *   piped from a program, or a file the same line writes first -- judged by
+ *   what feeds it and no further (#289); a reader's option off its row, as
+ *   for any reader (#556); the file `git config -e` opens in an editor;
+ *   git's own config file named by an option, judged as any write to it is,
+ *   by the content the line spells; a ref named outside refs/ (`git
+ *   update-ref cairn/x HEAD`), which git writes as a file of that name under
+ *   its own folder; `git am --continue`, `--skip` and `--abort`, which move
+ *   the tree from a run already started (#557).
+ *
  *   A symbolic link the line makes (#546): the disk has no such link when
  *   the guard reads the line, so the real path can't show where a write
  *   through the new name lands, and the guard follows it itself -- `ln -s
@@ -712,7 +759,7 @@ import {
 } from "./shell-words.mjs";
 // #593 -- what a shell reads as its script, by every way the line feeds it
 import { fedStdin, movesStdin, scriptLines } from "./shell-words.mjs";
-import { SHELL_ALIAS, aliasWords, carriedCommands, envConfig, parseInvocation, resolveAlias, runsCommand } from "./git-effects.mjs";
+import { SHELL_ALIAS, aliasWords, carriedCommands, envConfig, longNames, parseInvocation, resolveAlias, runsCommand } from "./git-effects.mjs";
 import { projectRoots } from "./lib.mjs";
 import { OWNER_ONLY_KEYS, OWNER_ONLY_SAFE } from "./owner-keys.mjs";
 
@@ -1046,27 +1093,56 @@ const EXPORTS = /^(?:export|declare|typeset)$/;
 // tree (#557): they read it, or write the index, the object store or a ref.
 // Each may still write a file of its own with --output. Any subcommand off
 // this list, and off the legs with a reading of their own, lays its operands
-// over the working tree.
+// over the working tree, and since #601 writes the file any of its options
+// names. A member is here because each option of its own whose value is a
+// file, a path or a folder was found to read it, save the rows below (a claim
+// about git 2.56.1, from each subcommand's manual page, read 2026-11-17):
+// pack-objects, whose operand is the pack it writes, and repack (--expire-to,
+// --filter-to) left the list, and gc --expire-to got a row.
 const GIT_READS = new Set(["status", "log", "diff", "show", "add", "commit", "branch", "fetch", "push", "tag",
   "remote", "rev-parse", "ls-files", "ls-tree", "ls-remote", "blame", "annotate", "grep", "describe", "gc",
   "notes", "reflog", "hash-object", "cat-file", "rev-list", "for-each-ref", "symbolic-ref", "update-ref", "var",
   "version", "help", "shortlog", "whatchanged", "diff-tree", "diff-files", "diff-index", "merge-base",
   "name-rev", "show-ref", "show-branch", "count-objects", "fsck", "prune", "check-ignore", "check-attr",
   "check-ref-format", "check-mailmap", "update-index", "reset", "range-diff", "cherry", "verify-commit",
-  "verify-tag", "verify-pack", "pack-refs", "pack-objects", "repack", "commit-tree", "write-tree", "mktree",
+  "verify-tag", "verify-pack", "pack-refs", "commit-tree", "write-tree", "mktree",
   "mktag", "merge-tree", "stripspace", "archive", "format-patch"]);
 // #585 -- which subcommands move a whole tree with no pathspec: every one off
 // GIT_READS, and reset, save the ones whose leg lays no tree and the ones
 // that place what they write by the pathspecs they are handed. checkout takes
 // a branch where a path goes, so only the paths past its `--` count as placed.
+// apply places what it writes by the paths its patch names, under the tree
+// the one reading gives (#602); a patch it can't read, into a tree the line
+// names, is judged as the whole tree there (gitTargets).
 const GIT_NO_TREE = new Set(["config", "clone", "init", "worktree", "submodule", "apply"]);
 const GIT_BY_PATHSPEC = new Set(["restore", "checkout-index", "clean", "rm", "mv"]);
 // The two whose -o is a file or folder they write; elsewhere -o is a switch (grep -o, ls-files -o).
 const GIT_SHORT_OUT = new Set(["archive", "format-patch"]);
+// A reader's row beside --output: gc writes the pack of what it expires into the folder --expire-to names.
+const GIT_READER_ROWS = new Map([["gc", ["--expire-to"]]]);
 const GIT_RESTORE = { short: "s", long: ["--source", "--pathspec-from-file", "--conflict", "--unified",
   "--inter-hunk-context"] };
 const GIT_CHECKOUT_INDEX = { short: "", long: ["--prefix", "--stage"] };
+// #601 -- git's own subcommands off the reader list whose options the guard
+// has read: on these, and no other, an option below only reads its value (a
+// ref, a message, a strategy, a file of marks or patterns git reads), in the
+// one-word spelling and the glued one. On a subcommand git doesn't ship (an
+// external git-x, an alias the guard can't read) no option is known to read.
+const GIT_OWN = new Set(["checkout", "restore", "switch", "merge", "rebase", "pull", "stash", "cherry-pick", "revert",
+  "clean", "rm", "mv", "apply", "am", "clone", "init", "worktree", "submodule", "bisect", "bundle", "fast-export",
+  "fast-import", "read-tree", "checkout-index", "sparse-checkout", "difftool", "mergetool", "quiltimport"]);
+const GIT_OPT_READS = new Set(["--source", "--pathspec-from-file", "--message", "--strategy", "--strategy-option",
+  "--onto", "--branch", "--origin", "--track", "--reference", "--reference-if-able", "--import-marks",
+  "--import-marks-if-exists", "--include", "--exclude", "--conflict", "--tool", "--exec"]);
+const GIT_SHORT_READS = "mXsSbB";
+// The legs that take an option's value as its next word and never judge it
+// (GIT_CLONE and kin): there the word after an option is a value too. On any
+// other subcommand that word is an operand, which its own leg judges.
+const GIT_VALUE_LEGS = new Set(["clone", "init", "worktree", "submodule"]);
+// The two that are handed a patch, which is read file by file (#600).
+const GIT_PATCH_SUBS = new Set(["apply", "am"]);
 const PATHSPEC_FILE = "hands git a list of paths in a file, which the guard can't read";
+const MAIL_ENCODED = "hands git a mail in an encoding the guard doesn't read";
 const PATHSPEC_STDIN = "hands git a list of paths on stdin, which the guard can't read";
 
 // Commands that read their sources and write a destination (or -t DIR),
@@ -1141,6 +1217,15 @@ const PATCH = {
 };
 const GIT_APPLY = { short: "pC", long: ["--directory", "--include", "--exclude", "--whitespace",
   "--build-fake-ancestor"] };
+const GIT_AM = { short: "pC", long: ["--directory", "--include", "--exclude", "--whitespace", "--patch-format",
+  "--empty", "--quoted-cr", "--resolvemsg"] };
+// git am's words that go on with, or drop, a run already started: they are handed no patch
+const AM_RESUMES = ["--continue", "--resolved", "-r", "--skip", "--abort", "--quit", "--retry", "--show-current-patch",
+  "--allow-empty"];
+// The first line of a file git am reads as a list of patch files, by name (StGit's series)
+const AM_SERIES = /^# This series applies on GIT commit/;
+const MAIL_HEADER = /^(content-transfer-encoding|content-type):(.*(?:\r?\n[ \t]+.*)*)/gim;
+const GIT_QUILT = { short: "", long: ["--patches", "--series", "--author"] };
 
 // git's global options that take the next word as their value.
 const GIT_VALUE_OPTS = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace",
@@ -2459,26 +2544,62 @@ function repoName(url, bare = false) {
 }
 
 /**
- * Every path a patch names: `diff --git` pairs, ---/+++ (and context-diff
- * ***) header pairs, rename/copy lines, and Index: lines.
+ * A name as a patch spells it, read the way git reads one (#600): past a tab
+ * the rest is a date, and a name in double quotes carries C escapes -- `\t`,
+ * `\"`, and a byte in octal, so `"a/\150ooks/x"` is a/hooks/x.
+ */
+function patchName(s) {
+  const name = s.trim();
+  if (!/^".*"$/.test(name)) return name.replace(/\t.*$/, "").trim();
+  const simple = { a: 7, b: 8, f: 12, n: 10, r: 13, t: 9, v: 11 };
+  const body = name.slice(1, -1);
+  const bytes = [];
+  let last = 0;
+  for (const m of body.matchAll(/\\([0-7]{1,3}|[^])/g)) {
+    bytes.push(Buffer.from(body.slice(last, m.index)));
+    const e = m[1];
+    bytes.push(/^[0-7]/.test(e) ? Buffer.from([parseInt(e, 8) & 255]) : Buffer.from(e in simple ? String.fromCharCode(simple[e]) : e));
+    last = m.index + m[0].length;
+  }
+  bytes.push(Buffer.from(body.slice(last)));
+  return Buffer.concat(bytes).toString("utf8");
+}
+
+/**
+ * Every path a patch names, as { path, bare }: `diff --git` pairs, ---/+++
+ * (and context-diff ***) header pairs, rename/copy lines, and Index: lines.
+ * `bare` marks a rename or copy line, whose name carries no a/ or b/ in
+ * front: git strips one folder less from it than from a header's (#600).
  */
 function patchPaths(text) {
-  const clean = (s) => s.replace(/\t.*$/, "").trim().replace(/^"(.*)"$/, "$1");
   const lines = text.split(/\r?\n/);
   const paths = [];
+  const push = (bare, ...names) => paths.push(...names.map((n) => ({ path: patchName(n), bare })));
   for (let i = 0; i < lines.length; i++) {
     const l = lines[i];
     let m;
     if ((m = /^diff --git (.+)$/.exec(l))) {
-      paths.push(...(m[1].match(/"(?:[^"\\]|\\.)*"|\S+/g) ?? []).map(clean));
-    } else if ((m = /^(?:rename|copy) (?:from|to) (.+)$/.exec(l)) || (m = /^Index: (.+)$/.exec(l))) {
-      paths.push(clean(m[1]));
+      push(false, ...(m[1].match(/"(?:[^"\\]|\\.)*"|\S+/g) ?? []));
+    } else if ((m = /^(?:rename|copy) (?:from|to) (.+)$/.exec(l))) {
+      push(true, m[1]);
+    } else if ((m = /^Index: (.+)$/.exec(l))) {
+      push(false, m[1]);
     } else if ((m = /^(?:---|\*\*\*) (.+)$/.exec(l)) && /^(?:\+\+\+|---) /.test(lines[i + 1] ?? "")) {
-      paths.push(clean(m[1]), clean(lines[i + 1].slice(4)));
+      push(false, m[1], lines[i + 1].slice(4));
       i++;
     }
   }
-  return paths.filter((p) => p && p !== "/dev/null");
+  return paths.filter((p) => p.path && p.path !== "/dev/null");
+}
+
+/**
+ * A patch path as each way of stripping it leaves it: `n` leading folders,
+ * and one less for a rename or copy line's bare name. Both are judged for a
+ * bare name, since which one the applying program takes is its business.
+ */
+function strippedPaths({ path, bare }, n) {
+  if (!bare || n === null || !Number.isFinite(n)) return stripped(path, n);
+  return [...new Set([...stripped(path, n), ...stripped(path, n - 1)])];
 }
 
 /**
@@ -2551,6 +2672,19 @@ function gitRoot(dir) {
   for (let d = dir; ; d = dirname(d)) {
     if (existsSync(join(d, ".git"))) return d;
     if (dirname(d) === d) return dir;
+  }
+}
+
+/**
+ * True when `dir` is a git folder or lies inside one (#602): a folder with a
+ * HEAD beside its objects, or beside the commondir file a linked worktree's
+ * and a submodule's own folder carry. Git standing there has no working tree
+ * above it, whatever .git the path climbs past.
+ */
+function inGitFolder(dir) {
+  for (let d = dir; ; d = dirname(d)) {
+    if (existsSync(join(d, "HEAD")) && (existsSync(join(d, "objects")) || existsSync(join(d, "commondir")))) return true;
+    if (dirname(d) === d) return false;
   }
 }
 
@@ -3085,35 +3219,210 @@ function patchTargets(args, seg, ctx, add) {
     return;
   }
   const p = optValue(opts, "-p", "--strip");
-  for (const path of patchPaths(text)) {
-    for (const s of stripped(path, p === undefined ? null : Number(p))) add(s, "write", dir);
+  for (const named of patchPaths(text)) {
+    for (const s of strippedPaths(named, p === undefined ? null : Number(p))) add(s, "write", dir);
   }
 }
 
-/** git apply: every file the patch names, from the repo root, stripped by -p (default 1). */
-function applyTargets(rest, seg, ctx, add) {
-  const { opts, operands } = parseOpts(rest, GIT_APPLY);
-  if (hasOpt(opts, "--check", "--stat", "--numstat", "--summary") && !hasOpt(opts, "--apply")) return;
-  const fake = optValue(opts, "--build-fake-ancestor");
-  if (fake) add(fake);
-  const n = Number(optValue(opts, "-p") ?? 1);
-  const prefix = optValue(opts, "--directory");
-  const root = gitRoot(ctx.dir);
-  const piped = () => stdinText(seg, ctx.shellDir ?? ctx.dir, ctx.up);
-  const texts = operands.length
-    ? operands.map((o) => (o === "-" ? piped() : readText(resolveIn(ctx.dir, o))))
-    : [piped()];
-  for (const t of texts) {
-    if (t === null) {
-      add(STDIN, "write", ctx.dir, true); // a patch we can't read: check what feeds it (#258)
+/**
+ * A git subcommand's words with each shortened long option spelled out, the
+ * way git's parser reads one (#600): `--dir=hooks` is `--directory=hooks`.
+ * Only the names in `longs` are spelled out, up to a `--`.
+ */
+function fullNames(args, longs) {
+  const k = args.indexOf("--");
+  return args.map((a, i) => {
+    if ((k >= 0 && i >= k) || !a.startsWith("--") || a.length < 3) return a;
+    const eq = a.indexOf("=");
+    const name = eq < 0 ? a : a.slice(0, eq);
+    const full = longNames(name, longs)[0];
+    return full === undefined || full === name ? a : full + (eq < 0 ? "" : a.slice(eq));
+  });
+}
+
+/**
+ * What one operand of `git apply` or `git am` hands git, as { text, abs }
+ * with text null for what can't be read: a file, or a Maildir's mails (cur
+ * and new), which git am takes as a folder. A word the shell expands (`*.patch`,
+ * `{a,b}.mbox`) is every file it names.
+ */
+function patchFiles(operand, dir) {
+  const out = [];
+  for (const one of braceExpand(operand, ANY)) {
+    const names = /[*?[]/.test(one) ? expandGlob(dir, one) : [resolveIn(dir, one)];
+    if (names === null || !names.length) out.push({ text: null, abs: null });
+    else for (const abs of names) out.push(...patchFile(abs));
+  }
+  return out;
+}
+
+/** One file or Maildir git is handed as a patch, as patchFiles returns it. */
+function patchFile(abs) {
+  let folder = false;
+  try {
+    folder = statSync(abs).isDirectory();
+  } catch {
+    return [{ text: null, abs }];
+  }
+  if (!folder) return [{ text: readText(abs), abs }];
+  const mails = [];
+  for (const sub of ["cur", "new"]) {
+    let names = [];
+    try {
+      names = readdirSync(join(abs, sub));
+    } catch {
       continue;
     }
-    for (const path of patchPaths(t)) {
-      for (const s of stripped(path, Number.isFinite(n) ? n : 1)) {
-        add(prefix ? join(prefix, s) : s, "write", root);
+    for (const n of names.slice(0, LIST_CAP)) mails.push({ text: readText(join(abs, sub, n)), abs: join(abs, sub, n) });
+    if (names.length > LIST_CAP) mails.push({ text: null, abs });
+  }
+  return mails.length ? mails : [{ text: null, abs }];
+}
+
+/**
+ * True for a mail whose body git decodes before it reads the patch (#600):
+ * base64, quoted-printable, or a charset it converts. The guard reads the
+ * text as it lies on disk, where such a body names no path.
+ */
+function encodedMail(text) {
+  for (const [, name, raw] of text.matchAll(MAIL_HEADER)) {
+    const value = raw.replace(/\s+/g, " ").trim().toLowerCase();
+    if (name.toLowerCase() === "content-transfer-encoding") {
+      if (!/^(?:7bit|8bit|binary)$/.test(value)) return true;
+    } else {
+      const charset = /charset\s*=\s*"?([^\s";]+)/.exec(value);
+      if (charset && !/^(?:utf-?8|us-ascii|ascii)$/.test(charset[1])) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * git apply and git am (#600): every file a patch they are handed names,
+ * stripped by -p (default 1), under --directory, at each folder in `lands`
+ * -- where git lays a patch is the caller's to say (gitTargets, #602). A
+ * patch is a file operand, a Maildir or StGit series git am is handed, or
+ * stdin. One the guard can't read is judged by what feeds it (#258) and no
+ * further, as before; an encoded mail refuses. `dir` is where git stands.
+ * Returns false when a patch went unread.
+ */
+function gitPatchTargets(sub, rest, seg, ctx, dir, lands, add, out) {
+  const am = sub === "am";
+  const spec = am ? GIT_AM : GIT_APPLY;
+  const { opts, operands } = parseOpts(fullNames(rest, spec.long), spec);
+  if (am && hasOpt(opts, ...AM_RESUMES)) return true;
+  if (!am && hasOpt(opts, "--check", "--stat", "--numstat", "--summary") && !hasOpt(opts, "--apply")) return true;
+  const fake = optValue(opts, "--build-fake-ancestor");
+  if (fake) add(fake, "write", dir);
+  const p = Number(optValue(opts, "-p") ?? 1);
+  const n = Number.isFinite(p) ? p : 1;
+  const prefix = optValue(opts, "--directory");
+  const piped = () => [{ text: stdinText(seg, ctx.shellDir ?? ctx.dir, ctx.up), abs: null }];
+  const handed = operands.length ? operands.flatMap((o) => (o === "-" ? piped() : patchFiles(o, dir))) : piped();
+  // a series names the patches git am reads, each beside it
+  const series = fold(optValue(opts, "--patch-format") ?? "") === "stgit-series";
+  for (const { text, abs } of am ? [...handed] : []) {
+    if (text === null || abs === null || !(series || AM_SERIES.test(text))) continue;
+    for (const line of text.split(/\r?\n/)) {
+      const name = line.replace(/#.*$/, "").trim();
+      if (name) handed.push({ text: readText(resolve(dirname(abs), name)), abs: null });
+    }
+  }
+  let read = true;
+  for (const { text } of handed) {
+    if (text === null) {
+      read = false;
+      add(STDIN, "write", ctx.dir, true); // a patch we can't read: check what feeds it (#258)
+    } else if (am && encodedMail(text)) {
+      out.push({ deep: true, why: MAIL_ENCODED });
+    } else {
+      for (const named of patchPaths(text)) {
+        for (const s of strippedPaths(named, n)) for (const at of lands) add(prefix ? join(prefix, s) : s, "write", at);
       }
     }
   }
+  return read;
+}
+
+/**
+ * git quiltimport (#600): it applies every patch a quilt series names, from
+ * the folder --patches or QUILT_PATCHES gives (`patches` by default), read
+ * from where git stands and from the top of the tree. Each file in that
+ * folder is read as a patch, and each the series names; the series may strip
+ * any number of folders, so none, one and two are judged.
+ */
+function quiltTargets(rest, ctx, dir, lands, add) {
+  const { opts } = parseOpts(fullNames(rest, GIT_QUILT.long), GIT_QUILT);
+  if (hasOpt(opts, "-n", "--dry-run")) return;
+  const named = optValue(opts, "--patches");
+  const held = named !== undefined ? [named] : heldEnv("QUILT_PATCHES", ctx);
+  const folders = held.length ? held : ["patches"];
+  const series = optValue(opts, "--series");
+  for (const at of new Set([dir, ...lands])) {
+    for (const f of folders) {
+      if (f === UNREADABLE || isLost(at)) {
+        add(STDIN, "write", ctx.dir, true);
+        continue;
+      }
+      const folder = resolveIn(at, expandHome(f));
+      const files = [];
+      try {
+        files.push(...readdirSync(folder).slice(0, LIST_CAP).map((n) => join(folder, n)));
+      } catch {
+        // no folder to read: nothing it holds is applied
+      }
+      const list = readText(series === undefined ? join(folder, "series") : resolveIn(at, series)) ?? "";
+      for (const line of list.split(/\r?\n/)) {
+        const name = line.replace(/#.*$/, "").trim().split(/\s+/)[0];
+        if (name) files.push(resolve(folder, name));
+      }
+      for (const file of new Set(files)) {
+        for (const one of patchPaths(readText(file) ?? "")) {
+          for (const n of [0, 1, 2]) for (const s of strippedPaths(one, n)) for (const to of lands) add(s, "write", to);
+        }
+      }
+    }
+  }
+}
+
+/**
+ * The values a git subcommand off the reader list is handed by its options
+ * (#601), each a file it may write: after the `=` of `--opt=FILE`, glued to
+ * a short letter (`-oFILE`, and each later start in a cluster), the word
+ * after an option when `after` is set (`--opt FILE`), and each part of a
+ * value that carries more than one (a,b and src:dest). The reader list flipped
+ * for options as #556 flipped it for programs: the list kept is the options
+ * that only read, GIT_OPT_READS and GIT_SHORT_READS, and those count on git's
+ * own subcommands alone (`own`).
+ */
+function optionWrites(args, own, after) {
+  const out = [];
+  const value = (v) => {
+    if (!v) return;
+    out.push(v);
+    const parts = v.split(/[:,]/);
+    if (parts.length > 1 && !URL_WORD.test(v)) out.push(...parts);
+  };
+  let taken = false; // the word before this one was an option that may take it
+  for (const a of args) {
+    if (a === "--") break;
+    if (a === "-" || !a.startsWith("-")) {
+      if (taken && after) value(a);
+      taken = false;
+      continue;
+    }
+    if (a.startsWith("--")) {
+      const eq = a.indexOf("=");
+      const reads = own && GIT_OPT_READS.has(eq < 0 ? a : a.slice(0, eq));
+      if (eq >= 0 && !reads) value(a.slice(eq + 1));
+      taken = eq < 0 && !reads;
+    } else {
+      const reads = own && GIT_SHORT_READS.includes(a[1]);
+      if (!reads) for (let k = 2; k < a.length; k++) value(a.slice(k));
+      taken = !reads;
+    }
+  }
+  return [...new Set(out)];
 }
 
 /**
@@ -3174,7 +3483,7 @@ function degitTargets(words, add) {
  * the guard can't see (Not seen).
  */
 function gitConfigTargets(rest, seg, ctx, add, out) {
-  const words = ctx.positional ? rest.map((a) => a.replace(POSITIONAL, ctx.positional)) : rest;
+  const words = fullNames(ctx.positional ? rest.map((a) => a.replace(POSITIONAL, ctx.positional)) : rest, ["--file"]);
   const { opts, operands } = parseOpts(words, GIT_CONFIG);
   const names = opts.map((o) => o.name);
   const sub = fold(operands[0] ?? "");
@@ -3183,6 +3492,12 @@ function gitConfigTargets(rest, seg, ctx, add, out) {
   const section = flagged(GIT_CONFIG_SECTIONS) || GIT_CONFIG_SECTIONS.has(sub);
   const writes = section || flagged(GIT_CONFIG_WRITES) || GIT_CONFIG_WRITES.has(sub);
   const keyed = GIT_CONFIG_WRITES.has(sub) || GIT_CONFIG_SECTIONS.has(sub) ? operands.slice(1) : operands;
+  // #601 -- the file a write is pointed at is a file git writes: -f and --file,
+  // in one word or two, opened from where git stands. A read of it passes above
+  // and below, as a read of any file does.
+  if (writes || keyed.length >= 2) {
+    for (const o of opts) if ((o.name === "-f" || o.name === "--file") && o.value !== null) add(o.value, "write", ctx.dir);
+  }
   const streamed = words.find((a) => STANDINS.some((m) => a.includes(m)));
   if (streamed !== undefined) {
     out.push({ raw: `${streamed} (a git config key)`, what: HOOKS_PATH_WHAT });
@@ -3286,6 +3601,7 @@ function writeTrees(inv, dir, ctx) {
   const pwd = ctx.shellDir ?? ctx.dir;
   const typed = inv.opts.GIT_WORK_TREE !== undefined ? [inv.opts.GIT_WORK_TREE] : heldEnv("GIT_WORK_TREE", ctx);
   let tops = typed.flatMap((v) => (v === UNREADABLE ? [LOST] : dirTarget(v, dir, pwd)));
+  let treeless = false;
   if (!typed.length) {
     // whose config: the git folder the line names, the option before the variable
     const env = {};
@@ -3299,7 +3615,10 @@ function writeTrees(inv, dir, ctx) {
     else {
       const key = `${dir}\0${JSON.stringify(env)}`;
       if (!GIT_TOPS.has(key)) GIT_TOPS.set(key, ask("rev-parse", "--show-toplevel").split("\n")[0]);
-      tops = [GIT_TOPS.get(key) ? resolve(GIT_TOPS.get(key)) : gitRoot(dir)];
+      // #602 -- git names no tree from inside its own folder: there it has none,
+      // and a write lands relative to where it stands, never at the .git above
+      treeless = !GIT_TOPS.get(key) && !isLost(dir) && inGitFolder(dir);
+      tops = [GIT_TOPS.get(key) ? resolve(GIT_TOPS.get(key)) : treeless ? dir : gitRoot(dir)];
     }
     const name = (c) => fold(c.includes("=") ? c.slice(0, c.indexOf("=")) : c);
     const inline = inv.configs.filter((c) => c.includes("=") && name(c) === WORK_TREE_KEY).map((c) => c.slice(c.indexOf("=") + 1));
@@ -3311,7 +3630,9 @@ function writeTrees(inv, dir, ctx) {
   }
   tops = [...new Set(tops.map((t) => (isLost(t) ? LOST : t)))];
   const own = [gitRoot(dir), ...ROOTS, ...PROJECTS.flatMap(gitWorktrees)].flatMap((d) => spellings(d));
-  return { tops, named: tops.filter((t) => isLost(t) || !own.some((o) => same(o, t))) };
+  // a folder git merely stands in, inside its own, is no tree the line named
+  const stood = treeless ? spellings(dir) : [];
+  return { tops, named: tops.filter((t) => isLost(t) || ![...own, ...stood].some((o) => same(o, t))) };
 }
 
 /** True for a word the shell works out as the line runs, a substitution or a name the line set from one (#506). */
@@ -3328,12 +3649,14 @@ function unspelled(word, ctx) {
  * top of the worktree, so it is judged there and from the folder the command
  * stands in, under the variables the line gave it. Any other command line
  * git carries is read the same way (#586); `more` holds the assignments git
- * itself makes for it (`toplevel` in a `submodule foreach`).
+ * itself makes for it (`toplevel` in a `submodule foreach`). `tops` is the
+ * tree the command itself names (writeTrees, #602), where the line is in hand
+ * to say; a line saved for later is read from the nearest .git above.
  */
-function shellAliasTargets(line, dir, ctx, more = []) {
+function shellAliasTargets(line, dir, ctx, more = [], tops = []) {
   if (ctx.depth >= MAX_NEST) return [{ deep: true }];
   const out = [];
-  for (const at of new Set([dir, gitRoot(dir)])) {
+  for (const at of new Set([dir, gitRoot(dir), ...tops])) {
     out.push(...lineTargets(line, at, ctx.depth + 1, {
       walk: ctx.walk, vars: assignVars([...(ctx.assigns ?? []), ...more], ctx.vars, SPELL), handed: ctx.handed,
     }));
@@ -3421,7 +3744,8 @@ function gitSeedTargets(inv, ctx, out) {
 }
 
 /**
- * git: checkout/restore pathspecs, rm/mv operands, apply's patch, the tree
+ * git: checkout/restore pathspecs, rm/mv operands, the patch apply, am and
+ * quiltimport are handed (#600), the file an option names (#601), the tree
  * clone and kin plant (#317), the config key that moves the hooks folder
  * (#465) -- each read on the subcommand git runs, its aliases walked (#506)
  * -- from its -C folder (#258), read the way a
@@ -3454,8 +3778,8 @@ function gitTargets(args, seg, ctx, add, out) {
     for (const t of tops) gather(out, shellAliasTargets(line, dir, ctx, [`${c.top}=${t}`]));
   }
   if (sub === SHELL_ALIAS) {
-    // git hands a shell alias the words typed after it
-    out.push(...shellAliasTargets([inv.shell, ...rest.map(quoteWord)].join(" "), dir, ctx));
+    // git hands a shell alias the words typed after it, and runs it from the top of the tree it writes into
+    out.push(...shellAliasTargets([inv.shell, ...rest.map(quoteWord)].join(" "), dir, ctx, [], tree().tops.filter((t) => !isLost(t))));
     return;
   }
   // a subcommand from a stream or a substitution could be any of them; an
@@ -3485,8 +3809,21 @@ function gitTargets(args, seg, ctx, add, out) {
   // #556 -- a file git writes for itself, on any subcommand: --output, and
   // the -o of the two that have one; opened where git stands, or in the tree
   // it moved to, so both are judged (#585)
-  const outs = GIT_SHORT_OUT.has(sub) ? ["--output", "--output-directory", "-o"] : ["--output"];
-  for (const f of optionValues(inv.args, outs)) for (const at of new Set([dir, ...from()])) add(f, "write", at);
+  const outs = GIT_SHORT_OUT.has(sub) ? ["--output", "--output-directory", "-o"] : ["--output", ...(GIT_READER_ROWS.get(sub) ?? [])];
+  const longOuts = outs.filter((o) => o.startsWith("--"));
+  for (const f of optionValues(fullNames(inv.args, longOuts), outs)) for (const at of new Set([dir, ...from()])) add(f, "write", at);
+  // #601 -- readers, not writers, for git's options too: a subcommand off the
+  // reader list writes the file any of its options names, however the option
+  // is spelled, save the short list of options that only read. git config's
+  // leg reads its own (--file), and a patch handed to apply or am is read.
+  if (sub && !GIT_READS.has(sub) && sub !== "config") {
+    const values = optionWrites(inv.args, GIT_OWN.has(sub), GIT_VALUE_LEGS.has(sub));
+    // opened where git stands or from the top of the tree, by the option: --export-marks is the second (measured, git 2.56.1)
+    if (values.length) for (const at of new Set([dir, ...tree().tops])) for (const v of values) spelled(v, out, add, true, "write", at);
+    // a list of paths in a file is one the guard can't read, on any of them (#557)
+    const listed = inv.args.some((a) => /^--pathspec-fr/.test(a) && "--pathspec-from-file".startsWith(a.split("=")[0]));
+    if (listed && sub !== "checkout" && sub !== "restore") out.push({ deep: true, why: PATHSPEC_FILE });
+  }
   if (sub === "checkout" || sub === "restore") {
     const { opts } = parseOpts(inv.args, GIT_RESTORE);
     // `git restore --staged` alone writes the index, never the working tree
@@ -3537,7 +3874,19 @@ function gitTargets(args, seg, ctx, add, out) {
         add(join(dest, basename(s)), "write", at);
       }
     }
-  } else if (sub === "apply") for (const at of new Set([dir, ...from()])) applyTargets(rest, seg, { ...ctx, dir: at }, add);
+  } else if (GIT_PATCH_SUBS.has(sub)) {
+    // #602 -- where a patch lands, from the one reading of the tree (#585):
+    // git am lays it from the top of the tree wherever it stands. git apply
+    // does too from inside the tree; standing outside it -- in its own folder,
+    // or beside a tree the line names -- it writes relative to where it stands
+    // (a claim about git 2.56.1, measured 2026-11-17), and the named tree is
+    // judged beside that, since --index and --3way need a tree to work in.
+    const lands = sub === "am" ? from(true)
+      : [...new Set(tree().tops.flatMap((t) => (!isLost(t) && inTree(t, dir) ? [t] : [t, dir])))];
+    const read = gitPatchTargets(sub, rest, seg, ctx, dir, lands, add, out);
+    // a patch the guard can't read, into a tree the line names: the tree, and whatever lands in it
+    if (!read) for (const t of tree().named) for (const what of [".", ANY]) add(what, "write", t);
+  } else if (sub === "quiltimport") quiltTargets(rest, ctx, dir, from(true), add);
   else if (["clone", "init", "worktree", "submodule"].includes(sub)) gitTreeTargets(sub, rest, dir, add);
   else if (sub === "config") gitConfigTargets(rest, seg, { ...ctx, dir }, add, out);
   // #557 -- any other subcommand off the reader list (stash, merge-file,

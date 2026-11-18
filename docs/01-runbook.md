@@ -2310,12 +2310,17 @@ remove, create or change files (`rm`, `touch`, `tee`, `chmod`, `sed -i`,
 `dd of=`); `cp`, `mv`, `ln`, `install` or `rsync` into a protected
 folder, reached by its own name or through a symbolic link the same
 line makes (`ln -s hooks H && cp x H/hooks.json`, #546); downloads (`curl -o` / `-O`, `wget -O`); archives unpacked there
-(`tar -C`, `unzip -d`); patch tools (`git apply`, `patch`), judged by
-the files the patch touches; `git checkout`, `restore`, `rm` and `mv` on
+(`tar -C`, `unzip -d`); patch tools (`git apply`, `git am`,
+`git quiltimport`, `patch`), judged by the files the patch touches, placed
+where git lays them — from inside git's own folder that is where it
+stands (#600, #602); `git checkout`, `restore`, `rm` and `mv` on
 those paths, and since #557 every git command that lays paths over the
 working tree, judged by its pathspec — `checkout-index`, `stash`, a
 folder that holds a protected place (`git checkout other -- .cairn`), the
-whole tree (`.`, `:/`), and the file `--output` names on any subcommand,
+whole tree (`.`, `:/`), the file `--output` names on any subcommand, and
+the file any option names on a subcommand off the guard's list of readers,
+however the option is spelled (`--export-marks=FILE`, `-oFILE`,
+`git config --file FILE` on a write, #601),
 each placed under the tree git writes into, however the line names it
 (`--work-tree`, `GIT_WORK_TREE`, a saved `core.worktree`, which git is
 asked for; a tree the guard can't work out refuses the write, and so

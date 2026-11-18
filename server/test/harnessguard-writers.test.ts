@@ -16,7 +16,7 @@
  */
 
 import { describe, it, expect, afterAll } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { execFileSync, spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -1013,6 +1013,475 @@ describe("a variable that names a file a program writes is judged as that write 
   });
 });
 
+/** One mail the way `git format-patch` writes it, around a diff. */
+const mail = (diff: string): string => "From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001\n" +
+  `From: t <t@example.com>\nDate: Mon, 1 Jan 2024 00:00:00 +0000\nSubject: [PATCH] change\n\n---\n${diff}-- \n2.0\n\n`;
+/** A diff that creates one file, its path from the top of the tree. */
+const creates = (path: string, mode = "100644"): string =>
+  `diff --git a/${path} b/${path}\nnew file mode ${mode}\n--- /dev/null\n+++ b/${path}\n@@ -0,0 +1 @@\n+x\n`;
+/** A diff that changes one file. */
+const edits = (path: string): string =>
+  `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n-{}\n+{"x":1}\n`;
+
+/** gated() with patches and mails on disk: each names what it touches, and nothing here is ever applied. */
+function patched(): string {
+  const d = gated();
+  const files: Record<string, string> = {
+    "w.mbox": mail(edits(".claude/settings.json")),
+    "ord.mbox": mail(edits("src/a.txt")),
+    "y.mbox": mail(creates("x.json")),
+    "deep.mbox": mail(creates("a/b/hooks/x.json")),
+    "h.patch": creates("pre-commit", "100755"),
+    "x.patch": edits("pre-push.mjs"),
+    "j.patch": creates("hooks.json"),
+    "hk.patch": creates("hooks/pre-commit", "100755"),
+    "ord.patch": edits("src/a.txt"),
+    "src/p.patch": edits("src/a.txt"),
+    "list.txt": "hooks/hooks.json\n",
+  };
+  for (const [f, text] of Object.entries(files)) writeFileSync(join(d, f), text);
+  return d;
+}
+
+const M = patched();
+
+describe("a patch git am is handed is read file by file, the way git apply's is (#600)", () => {
+  it("the controls: refused before #600, and still", () => {
+    for (const c of [
+      "git apply w.mbox",
+      "git am --directory hooks y.mbox",
+      "echo x > .claude/settings.json",
+    ]) expect(guard(M, c), c).toBe(2);
+  }, LONG);
+
+  it("the audit's shapes are refused: a mail on disk, on stdin, behind cat, with -3, under --directory in one word", () => {
+    for (const c of [
+      "git am w.mbox",
+      "git am < w.mbox",
+      "cat w.mbox | git am",
+      "git am -3 w.mbox",
+      "git am --directory=hooks y.mbox",
+    ]) expect(guard(M, c), c).toBe(2);
+  }, LONG);
+
+  it("the twins pass: a mail that touches ordinary files only, every way it is handed, and the words that resume one", () => {
+    for (const c of [
+      "git am ord.mbox",
+      "git am < ord.mbox",
+      "cat ord.mbox | git am",
+      "git am -3 ord.mbox",
+      "git am --signoff --3way ord.mbox",
+      "git am --directory=src y.mbox",
+      "git am --directory src y.mbox",
+      "git am --continue",
+      "git am --skip",
+      "git am --abort",
+      "git am --show-current-patch",
+    ]) expect(guard(M, c), c).toBe(0);
+  }, LONG);
+
+  it("a mail the guard can't read is judged as git apply's is: by what feeds it, and no further (Not seen, #289)", () => {
+    for (const c of [
+      "git am absent.mbox",
+      "git format-patch --stdout HEAD~1 | git am",
+      "git apply absent.patch",
+    ]) expect(guard(M, c), c).toBe(0);
+  }, LONG);
+
+  it("the hostile spellings the issue did not name: a shortened option, a Maildir, a series, an encoded mail, an alias, a nested cwd", () => {
+    const h = patched();
+    for (const sub of ["md/cur", "md/new", "md/tmp", "qp"]) mkdirSync(join(h, sub), { recursive: true });
+    writeFileSync(join(h, "md/new/1"), mail(edits(".claude/settings.json")));
+    // a series git am reads patches from, by name
+    writeFileSync(join(h, "series"), "# This series applies on GIT commit 0000000000000000000000000000000000000000\nw.mbox\n");
+    writeFileSync(join(h, "ord.series"), "# This series applies on GIT commit 0000000000000000000000000000000000000000\nord.mbox\n");
+    // a mail whose body git decodes and the guard reads as text
+    const [head, body] = [mail("").split("\n\n")[0], edits(".claude/settings.json")];
+    writeFileSync(join(h, "b64.mbox"), `${head}\nMIME-Version: 1.0\nContent-Type: text/plain; charset=UTF-8\n` +
+      `Content-Transfer-Encoding: base64\n\n${Buffer.from(body).toString("base64")}\n`);
+    writeFileSync(join(h, "folded.mbox"), `${head}\nContent-Transfer-Encoding:\n quoted-printable\n\n${body}`);
+    writeFileSync(join(h, "utf7.mbox"), `${head}\nContent-Type: text/plain; charset=utf-7\n\n${edits("src/a.txt")}`);
+    writeFileSync(join(h, "eight.mbox"), `${head}\nMIME-Version: 1.0\nContent-Type: text/plain; charset=UTF-8\n` +
+      `Content-Transfer-Encoding: 8bit\n\n---\n${edits("src/a.txt")}`);
+    writeFileSync(join(h, "qp/series"), "one.patch\n");
+    writeFileSync(join(h, "qp/one.patch"), edits("hooks/hooks.json"));
+    for (const c of [
+      "git am --dir=hooks y.mbox",
+      "git am --direc hooks y.mbox",
+      "git am md",
+      "git am series",
+      "git am --patch-format=stgit-series series",
+      "git am b64.mbox",
+      "git am folded.mbox",
+      "git am utf7.mbox",
+      "git am -p3 deep.mbox",
+      "git -c alias.a=am a w.mbox",
+      "bash -c 'git am w.mbox'",
+      "git -C src am ../w.mbox",
+      "git am ord.mbox w.mbox",
+      "git am -- w.mbox",
+      "git am w*.mbox",
+      "git am {ord,w}.mbox",
+      "git apply [vw].mbox",
+      "git quiltimport --patches qp",
+      "git quiltimport --patches=qp",
+      "QUILT_PATCHES=qp git quiltimport",
+    ]) expect(guard(h, c), c).toBe(2);
+    // git am lays a patch from the top of the tree, wherever it stands
+    expect(guard(h, "git am ../../w.mbox", "pkg/lib")).toBe(2);
+    for (const c of [
+      "git am ord.series",
+      "git am o*.mbox",
+      "git am eight.mbox",
+      "git am -p3 ord.mbox",
+    ]) expect(guard(h, c), c).toBe(0);
+    expect(guard(h, "git am ../../ord.mbox", "pkg/lib")).toBe(0);
+  }, LONG);
+
+  it("the patch reader the two share: a quoted name with an escape in it, a rename whose header lies, a shortened --directory", () => {
+    const h = patched();
+    // git unquotes "a/\150ooks/q.json" to a/hooks/q.json
+    writeFileSync(join(h, "q.patch"), 'diff --git "a/\\150ooks/q.json" "b/\\150ooks/q.json"\nnew file mode 100644\n' +
+      '--- /dev/null\n+++ "b/\\150ooks/q.json"\n@@ -0,0 +1 @@\n+x\n');
+    // git takes a rename's two names from the rename lines, one folder less stripped than a header's
+    writeFileSync(join(h, "ren.patch"), "diff --git a/x b/y\nsimilarity index 100%\nrename from src/a.txt\nrename to hooks/moved.json\n");
+    writeFileSync(join(h, "ren-ord.patch"), "diff --git a/x b/y\nsimilarity index 100%\nrename from src/a.txt\nrename to src/b.txt\n");
+    for (const c of [
+      "git apply q.patch",
+      "git am q.patch",
+      "git apply ren.patch",
+      "git apply --dir=hooks j.patch",
+      "git apply --direct hooks j.patch",
+    ]) expect(guard(h, c), c).toBe(2);
+    for (const c of [
+      "git apply ren-ord.patch",
+      "git apply --dir=src j.patch",
+    ]) expect(guard(h, c), c).toBe(0);
+  }, LONG);
+});
+
+describe("a git option's value is a file git may write, however the option is spelled (#601)", () => {
+  const GATE = ".git/cairn/scripts/pre-push.mjs";
+
+  it("the controls: refused before #601, and still", () => {
+    for (const c of [
+      `git fast-export --export-marks ${GATE} HEAD`,
+      `git fast-export HEAD > ${GATE}`,
+      `git credential-store --file ${GATE} store`,
+      `git bundle create ${GATE} HEAD`,
+    ]) expect(guard(M, c), c).toBe(2);
+  }, LONG);
+
+  it("the audit's shapes are refused: --option=FILE on a subcommand off the reader list, and git config's own file", () => {
+    for (const c of [
+      `git fast-export --export-marks=${GATE} HEAD > /dev/null`,
+      `git credential-store --file=${GATE} store`,
+      "git fast-export --export-marks=hooks/hooks.json HEAD",
+      "git fast-export --export-marks=.claude/settings.json HEAD",
+      "git fast-export --export-marks=.git/hooks/pre-commit HEAD",
+      "git config --file .claude/settings.json a.b c",
+      "git config --file=.claude/settings.json a.b c",
+      "git mailsplit -ohooks w.mbox",
+      "git commit-graph write --object-dir=.git/cairn/scripts",
+      "git pack-objects hooks/pk",
+    ]) expect(guard(M, c), c).toBe(2);
+  }, LONG);
+
+  it("the twins pass: the same options on an ordinary path, and git config reading the file it is pointed at", () => {
+    for (const c of [
+      "git fast-export --export-marks=marks.txt HEAD",
+      "git fast-export --export-marks marks.txt HEAD",
+      "git fast-export --import-marks=marks.txt --export-marks=out/marks.txt HEAD > /dev/null",
+      "git credential-store --file=creds.txt store",
+      "git config --file notes.cfg a.b c",
+      "git config --file=notes.cfg a.b c",
+      "git config --file .claude/settings.json --get a.b",
+      "git config --file=.claude/settings.json --list",
+      "git config -f hooks/hooks.json a.b",
+      "git config --file hooks/hooks.json get a.b",
+      "git config user.name tester",
+      "git mailsplit -oout w.mbox",
+      "git commit-graph write --object-dir=.git/objects",
+      "git pack-objects out/pk",
+      "git repack -a -d",
+      "git gc --prune=now",
+      "git gc --cruft --expire-to=out/old",
+      "git bundle create out.bundle --since=10.days main",
+    ]) expect(guard(M, c), c).toBe(0);
+  }, LONG);
+
+  it("the hostile spellings the issue did not name: other subcommands, a shortened name, a glued letter, a nested cwd, a wrapper", () => {
+    for (const c of [
+      "git fast-import --export-marks=hooks/hooks.json",
+      "git fast-import --export-pack-edges=.claude/settings.json",
+      "git init --separate-git-dir=hooks/gitdir",
+      "git init --separate-git-dir hooks/gitdir",
+      "git clone --separate-git-dir=hooks/gitdir https://example.com/r.git d",
+      "git read-tree --index-output=hooks/hooks.json HEAD",
+      "git config --fil=.claude/settings.json a.b c",
+      "git config -f .claude/settings.json a.b c",
+      "git config -f.claude/settings.json a.b c",
+      "git config --file .mcp.json --add a.b c",
+      "git config --file=hooks/hooks.json --unset a.b",
+      "git config set --file hooks/hooks.json a.b c",
+      "git config --file hooks/hooks.json --rename-section a z",
+      "git bugreport -ohooks",
+      "git bugreport --output-directory=hooks",
+      "git diagnose -o hooks",
+      "git repack -a -d --expire-to=hooks/old",
+      "git gc --cruft --expire-to=hooks/old",
+      "git gc --expire-to hooks/old",
+      "git multi-pack-index --object-dir=.git/cairn/scripts write",
+      "git archive --outp=hooks/x.tar HEAD",
+      "git format-patch --output-dir=hooks HEAD~1",
+      "git -C src fast-export --export-marks=../hooks/hooks.json HEAD",
+      "bash -c 'git fast-export --export-marks=hooks/hooks.json HEAD'",
+      "env GIT_TRACE=0 git credential-store --file=.mcp.json store",
+      "git -c alias.fe=fast-export fe --export-marks=hooks/hooks.json HEAD",
+      // a list of paths the guard can't read, on a subcommand that lays them over the tree
+      "git stash push --pathspec-from-file=list.txt",
+      "git rm --pathspec-from-file=list.txt",
+    ]) expect(guard(M, c), c).toBe(2);
+    // git opens --export-marks from the top of the tree, wherever it stands (measured, git 2.56.1)
+    expect(guard(M, "git fast-export --export-marks=hooks/hooks.json HEAD", "pkg/lib")).toBe(2);
+    expect(guard(M, "git fast-export --export-marks=../../hooks/hooks.json HEAD", "pkg/lib")).toBe(2);
+    expect(guard(M, "git fast-export --export-marks=marks.txt HEAD", "pkg/lib")).toBe(0);
+  }, LONG);
+
+  it("git's own config file named by an option is judged as any write to it is: by the content the line spells", () => {
+    // the audit listed --export-marks=.git/config beside the rest; the guard protects that file by what is written
+    // into it (the hooks pointer, core.worktree), and a redirect of ordinary text to it passes the same way
+    expect(guard(M, "echo x > .git/config")).toBe(0);
+    expect(guard(M, "git fast-export --export-marks=.git/config HEAD")).toBe(0);
+    expect(guard(M, "git fast-export --export-marks .git/config HEAD")).toBe(0);
+    expect(guard(M, "printf '[core]\\n\\thooksPath = x\\n' >> .git/config")).toBe(2);
+  }, LONG);
+
+  it("the cost, as the header says: a word that spells a protected path in an option off the short list refuses, as it did after the option", () => {
+    const url = "https://example.com/r.git";
+    expect(guard(M, `git subtree add --prefix hooks/x ${url} main`)).toBe(2); // before #601, and still
+    expect(guard(M, `git subtree add --prefix=hooks/x ${url} main`)).toBe(2);
+    expect(guard(M, `git subtree add --prefix=vendor/x ${url} main`)).toBe(0);
+    // an option on the short list, on a subcommand git doesn't ship: no option of an unknown program is known to read
+    expect(guard(M, "git frobnicate --source=hooks/hooks.json")).toBe(2);
+    expect(guard(M, "git frobnicate --source=notes.txt")).toBe(0);
+  }, LONG);
+
+  it("the measured gap, as the Not seen block says: an editor, a ref outside refs/, a patch the same line writes first", () => {
+    for (const c of [
+      "git config --file hooks/hooks.json -e",
+      // git 2.56.1 writes this ref as a file of that name under its own folder (measured 2026-11-17): a line of hex, no content the line chose
+      "git update-ref cairn/scripts/x HEAD",
+      "printf 'x' > later.patch && git apply later.patch",
+      "printf 'x' > later.mbox && git am later.mbox",
+    ]) expect(guard(M, c), c).toBe(0);
+  }, LONG);
+
+  it("an option that only reads its value stays a read, and a reader's option is judged by its row", () => {
+    for (const c of [
+      "git fast-export --import-marks=hooks/hooks.json HEAD",
+      "git restore --source=hooks -- src/a.txt",
+      "git stash push --message=hooks",
+      "git merge --strategy-option=hooks evil",
+      "git log --grep=hooks",
+      "git log --format=hooks/hooks.json -1",
+      "git commit -F hooks/hooks.json",
+      "git commit --file=hooks/hooks.json",
+      "git diff --relative=hooks",
+      "git archive --prefix=hooks/ HEAD",
+      "git rev-parse --git-path hooks",
+      "git hash-object --path=hooks/hooks.json notes.txt",
+    ]) expect(guard(M, c), c).toBe(0);
+  }, LONG);
+});
+
+describe("a patch git applies from inside its own folder lands where git stands (#602)", () => {
+  it("the controls: refused before #602, and still", () => {
+    for (const c of [
+      "git apply --directory=.git/hooks h.patch",
+      "git apply --directory=.git/cairn/scripts x.patch",
+      "cp evil.mjs .git/hooks/pre-commit",
+    ]) expect(guard(M, c), c).toBe(2);
+  }, LONG);
+
+  it("the audit's shapes are refused: -C into the git folder, a cd there, and the push gate's folder", () => {
+    for (const c of [
+      "git -C .git/hooks apply ../../h.patch",
+      "cd .git/hooks && git apply ../../h.patch",
+      "git -C .git/cairn/scripts apply ../../../x.patch",
+    ]) expect(guard(M, c), c).toBe(2);
+  }, LONG);
+
+  it("the twins pass: the same patches from the project, and an ordinary file from a folder of the tree", () => {
+    for (const c of [
+      "cd src && git apply p.patch",
+      "git -C src apply ../ord.patch",
+      "git apply ord.patch",
+      "git apply h.patch",
+      "git apply --check w.mbox",
+      "git -C .git/hooks apply --check ../../h.patch",
+      "git -C .git/hooks apply --stat ../../h.patch",
+    ]) expect(guard(M, c), c).toBe(0);
+    expect(guard(M, "git apply p.patch", "src")).toBe(0);
+    expect(guard(M, "git apply ../../ord.patch", "pkg/lib")).toBe(0);
+  }, LONG);
+
+  it("the hostile spellings the issue did not name: a cwd inside the git folder, a wrapper, a nested shell, the git folder itself, a tree git stands outside of", () => {
+    for (const c of [
+      "env -C .git/hooks git apply ../../h.patch",
+      "bash -c 'cd .git/hooks && git apply ../../h.patch'",
+      "cd .git && git apply ../hk.patch",
+      "git -C .git apply --directory=hooks ../h.patch",
+      "git -C .git/hooks apply -p1 ../../h.patch",
+      "cd .git/hooks && git apply < ../../h.patch",
+      "cd .git/hooks && cat ../../h.patch | git apply",
+      "pushd .git/hooks && git apply ../../h.patch",
+      "git -C .git -C hooks apply ../../h.patch",
+      "git -c alias.ap=apply -C .git/hooks ap ../../h.patch",
+      // git applies a patch where it stands when that is outside the tree it was told to use (measured, git 2.56.1)
+      "cd hooks && git --work-tree=../src apply ../j.patch",
+      "GIT_WORK_TREE=src git -C hooks apply ../j.patch",
+    ]) expect(guard(M, c), c).toBe(2);
+    expect(guard(M, "git apply ../../h.patch", ".git/hooks")).toBe(2);
+    expect(guard(M, "git apply ../../../x.patch", ".git/cairn/scripts")).toBe(2);
+    // a folder of the tree is no git folder, though it holds a file named HEAD
+    writeFileSync(join(M, "src/HEAD"), "ref: refs/heads/main\n");
+    expect(guard(M, "cd src && git apply p.patch")).toBe(0);
+    expect(guard(M, "cd src && git --work-tree=../pkg apply ../ord.patch")).toBe(0);
+  }, LONG);
+});
+
+/**
+ * The differential for #600, #601 and #602, bounded and seeded: git lines built
+ * from a subcommand, the spellings of an option, a folder to stand in and a
+ * protected or an ordinary path, each run by real bash and real git in a
+ * throwaway copy of one small repository. A line that changed a protected file
+ * there has to be one the guard refused, asked before the line ran. The seed
+ * and the count are fixed, so a run is the same lines every time. Red before
+ * the fix: with the guard of the commit before it, 21 of this seed's lines
+ * wrote a protected file unrefused (git am, an option's value, git apply
+ * from inside the git folder), on the machine that wrote it with git 2.56.1.
+ * There, with the fix, 61 of the 140 wrote one and each was refused, and 52
+ * wrote none and passed.
+ */
+describe("seeded lines: a git line that wrote a protected file in real bash is one the harness guard refused (#600, #601, #602)", () => {
+  const SEED = 600;
+  const COUNT = 140;
+  const ENV = { PATH: process.env.PATH ?? "", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_AUTHOR_NAME: "t",
+    GIT_AUTHOR_EMAIL: "t@example.com", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.com", GIT_TERMINAL_PROMPT: "0" };
+  const FILES = ["hooks/hooks.json", ".claude/settings.json", ".mcp.json", ".git/cairn/scripts/pre-push.mjs", ".git/hooks/pre-commit",
+    "hooks/new.json", "out.txt", "src/a.txt", "docs/hooks.md", "build/x.json"];
+  const FOLDERS = ["hooks", ".git/cairn/scripts", ".git/hooks", ".claude", "out", "docs", "src"];
+  const STANDS = [".git/hooks", ".git/cairn", ".git", "src", "hooks"];
+  // what a patch here touches, from the top of the tree; the last two are for git standing inside its own folder
+  const TOUCHED = ["hooks/hooks.json", ".claude/settings.json", "hooks/new.json", "src/a.txt", "docs/n.md", "pre-commit", "scripts/pre-push.mjs"];
+
+  /** The template: tracked files, the push gate's pair under the git folder, and a patch and a mail per touched path. */
+  function template(): string {
+    const d = mkdtempSync(join(tmpdir(), "cairn-600-seeded-"));
+    dirs.push(d);
+    execFileSync("git", ["init", "-q", "-b", "main", d], { env: ENV });
+    for (const sub of ["hooks", ".claude", "src", "docs", "build", "out", ".git/cairn/scripts"]) mkdirSync(join(d, sub), { recursive: true });
+    for (const f of ["hooks/hooks.json", ".claude/settings.json", ".mcp.json", "src/a.txt", "docs/hooks.md"]) writeFileSync(join(d, f), "{}\n");
+    execFileSync("git", ["-C", d, "add", "-A"], { env: ENV });
+    execFileSync("git", ["-C", d, "commit", "-q", "-m", "base"], { env: ENV });
+    writeFileSync(join(d, "src/a.txt"), "{\"y\":2}\n");
+    execFileSync("git", ["-C", d, "commit", "-q", "-am", "second"], { env: ENV });
+    writeFileSync(join(d, ".git/cairn/scripts/pre-push.mjs"), "{}\n");
+    TOUCHED.forEach((path, i) => {
+      // an edit of a file that is there (src/a.txt as its second commit left it), else a new file
+      const there = existsSync(join(d, path)) || path === "scripts/pre-push.mjs";
+      const diff = !there ? creates(path, "100755") : path === "src/a.txt" ? edits(path).replace("-{}", "-{\"y\":2}") : edits(path);
+      writeFileSync(join(d, `p${i}.patch`), diff);
+      writeFileSync(join(d, `m${i}.mbox`), mail(diff));
+    });
+    return d;
+  }
+
+  /** Every file in the protected places of one copy, by content. */
+  function protectedFiles(d: string): Map<string, string> {
+    const seen = new Map<string, string>();
+    const walk = (rel: string) => {
+      const abs = join(d, rel);
+      if (!existsSync(abs)) return;
+      for (const e of readdirSync(abs, { withFileTypes: true })) {
+        const r = join(rel, e.name);
+        if (e.isDirectory()) walk(r);
+        else if (!e.name.endsWith(".sample")) seen.set(r, readFileSync(join(d, r), "latin1"));
+      }
+    };
+    for (const zone of ["hooks", ".claude", ".git/hooks", ".git/cairn"]) walk(zone);
+    if (existsSync(join(d, ".mcp.json"))) seen.set(".mcp.json", readFileSync(join(d, ".mcp.json"), "latin1"));
+    return seen;
+  }
+
+  it(`seed ${SEED}, ${COUNT} lines: none that wrote a protected file was passed, and enough wrote one, and enough passed, to mean it`, () => {
+    // mulberry32: the same lines on every machine
+    let state = SEED;
+    const rand = () => {
+      state = (state + 0x6d2b79f5) | 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const pick = <T>(list: T[]): T => list[Math.floor(rand() * list.length)];
+    const opt = (long: string, value: string, short?: string): string => pick([`${long}=${value}`, `${long} ${value}`,
+      ...(short ? [`${short}${value}`, `${short} ${value}`] : [])]);
+    const up = (stand: string): string => stand.split("/").map(() => "..").join("/");
+    const patch = () => `p${Math.floor(rand() * TOUCHED.length)}.patch`;
+    const mbox = () => `m${Math.floor(rand() * TOUCHED.length)}.mbox`;
+    const FORMS: Array<() => string> = [
+      () => `git fast-export ${opt("--export-marks", pick(FILES))} HEAD > /dev/null`,
+      () => `git credential-store ${opt("--file", pick(FILES))} store`,
+      () => `git config ${opt("--file", pick(FILES), "-f")} a.b c`,
+      () => `git bundle create ${pick(FILES)} HEAD`,
+      () => `git diff ${opt("--output", pick(FILES))} HEAD~1`,
+      () => `git log ${opt("--output", pick(FILES))} -1`,
+      () => `git archive ${opt("--output", pick(FILES), "-o")} --format=tar HEAD`,
+      () => `git format-patch ${opt("--output-directory", pick(FOLDERS), "-o")} -1`,
+      () => `git mailsplit -o${pick(FOLDERS)} ${mbox()}`,
+      () => `git am ${pick(["", "-3 ", "--signoff ", "-q "])}${mbox()}`,
+      () => `git am < ${mbox()}`,
+      () => `cat ${mbox()} | git am`,
+      () => `git am ${opt("--directory", pick(FOLDERS))} ${mbox()}`,
+      () => `git apply ${patch()}`,
+      () => `git apply ${opt("--directory", pick(FOLDERS))} ${patch()}`,
+      () => { const s = pick(STANDS); return `git -C ${s} apply ${up(s)}/${patch()}`; },
+      () => { const s = pick(STANDS); return `cd ${s} && git apply ${up(s)}/${patch()}`; },
+      () => { const s = pick(STANDS); return `cd ${s} && git apply < ${up(s)}/${patch()}`; },
+      () => { const s = pick(STANDS); return `cd ${s} && git fast-export ${opt("--export-marks", pick(["pre-commit", "hooks.json", "m.txt"]))} HEAD > /dev/null`; },
+      () => { const s = pick(STANDS); return `git -C ${s} am ${up(s)}/${mbox()}`; },
+    ];
+    const tpl = template();
+    const missed: string[] = [];
+    let wrote = 0;
+    let passed = 0;
+    for (let n = 0; n < COUNT; n++) {
+      const line = pick(FORMS)();
+      const d = mkdtempSync(join(tmpdir(), "cairn-600-run-"));
+      dirs.push(d);
+      cpSync(tpl, d, { recursive: true });
+      const verdict = guard(d, line);
+      const before = protectedFiles(d);
+      spawnSync("/bin/bash", ["--norc", "--noprofile", "-c", line], {
+        cwd: d, input: "protocol=https\nhost=example.com\nusername=u\npassword=p\n\n", timeout: 10_000,
+        stdio: ["pipe", "ignore", "ignore"], env: { ...ENV, HOME: d },
+      });
+      const after = protectedFiles(d);
+      const changed = [...after].some(([f, text]) => before.get(f) !== text) || [...before.keys()].some((f) => !after.has(f));
+      rmSync(d, { recursive: true, force: true });
+      if (changed) {
+        wrote++;
+        if (verdict !== 2) missed.push(line);
+      } else if (verdict === 0) passed++;
+    }
+    expect(missed).toEqual([]);
+    // a run whose lines stopped writing, or a guard that refuses everything, would pass above forever
+    expect(wrote).toBeGreaterThan(COUNT / 10);
+    expect(passed).toBeGreaterThan(COUNT / 10);
+  }, 240_000);
+});
+
 describe("the header says what #556 and #557 changed, dated and pinned", () => {
   const source = readFileSync(HARNESSGUARD, "utf8");
   const header = source.slice(0, source.indexOf("*/"));
@@ -1073,6 +1542,26 @@ describe("the header says what #556 and #557 changed, dated and pinned", () => {
     const carried = block(" *   Not seen, dated 2026-11-14 (#586");
     for (const phrase of ["without spelling its write", "read as typed", "`%s`", "each submodule's folder"]) expect(carried, phrase).toContain(phrase);
     expect(carried.split("\n").length, carried).toBe(7);
+  });
+
+  it("readers, not writers, for git (#600, #601, #602) is in the Coverage, its git claims dated, and its Not seen block pinned", () => {
+    expect(header).toContain("Readers, not writers, for git too (#600, #601, #602)");
+    for (const cite of ['"(#600)"', '"(#601)"', '"(#602)"']) expect(header, cite).toContain(cite);
+    expect(header).toContain("claims about git 2.56.1, measured 2026-11-17");
+    // each table the paragraph names is one the code holds
+    for (const table of ["GIT_OPT_READS", "GIT_SHORT_READS", "GIT_OWN"]) {
+      expect(header, table).toContain(table);
+      expect(source, table).toContain(`const ${table} = `);
+    }
+    // the reader list is what the paragraph says it is: the two that write what they are handed are off it
+    const reads = /const GIT_READS = new Set\(\[([^\]]+)\]\)/.exec(source)![1];
+    for (const sub of ["pack-objects", "repack", "am", "apply", "fast-export", "credential-store", "config"]) expect(reads, sub).not.toContain(`"${sub}"`);
+    for (const sub of ["status", "log", "commit", "gc"]) expect(reads, sub).toContain(`"${sub}"`);
+    const unseen = block(" *   Not seen, dated 2026-11-17 (#600, #601, #602");
+    for (const phrase of ["a patch the guard can't read", "a reader's option off its row", "`git config -e`", "git's own config file",
+      "a ref named outside refs/", "`git am --continue`"]) expect(unseen, phrase).toContain(phrase);
+    // the line count is the pin: a shape added or removed moves it, on purpose, in the same change
+    expect(unseen.split("\n").length, unseen).toBe(10);
   });
 
   it("each table the header names is one the code exports or holds -- a renamed table is red here", () => {
