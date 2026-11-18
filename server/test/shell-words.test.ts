@@ -52,7 +52,9 @@ describe("shellSegments", () => {
     expect(words('"a\\b"', {})).toEqual([["ab"]]);
     expect(words('"a\\b"', { posixEscapes: true })).toEqual([["a\\b"]]);
     expect(words("a\rb", {})).toEqual([["a\rb"]]);
-    expect(words("a\rb", { anyWhitespace: true })).toEqual([["a", "b"]]);
+    // #533 -- broken at the carriage return, and whole as bash holds the word: both readings come back.
+    // Before #533 this asserted the broken reading alone, [["a", "b"]].
+    expect(words("a\rb", { anyWhitespace: true })).toEqual([["a", "b"], ["a\rb"]]);
   });
 
   // #319: an unquoted $(...) or backtick ended a segment, so `cp $(x)
@@ -1163,7 +1165,8 @@ describe("`>&` is a descriptor only for a number or `-`; anything else is a redi
 const GUARD_READS: Record<string, Record<string, boolean>> = {
   // redirects since #591: the run guard reads them through the reader now, as the other two do
   run: { redirects: true, subshells: true, comments: true, substitutions: true, heredocs: true, continuation: true, posixEscapes: true, anyWhitespace: true },
-  harness: { redirects: true, subshells: true, substitutions: true, comments: true, continuation: true, posixEscapes: true },
+  // anyWhitespace since #533: the three guards break a word at the same characters, and read it whole as well
+  harness: { redirects: true, subshells: true, substitutions: true, comments: true, continuation: true, posixEscapes: true, anyWhitespace: true },
   write: { redirects: true, subshells: true, substitutions: true, heredocs: true, comments: true, continuation: true, posixEscapes: true, anyWhitespace: true },
 };
 
@@ -2461,5 +2464,402 @@ describe("seeded lines: a reset bash ran past a `{name}` before a redirect is on
     // a bash that takes the name runs the reset in most of these lines, bash 3.2 in the few where the name is a word
     expect(TAIL_BASHES.length).toBeGreaterThan(0);
     for (const [k, exe] of TAIL_BASHES.entries()) expect(ran[k], exe).toBeGreaterThan(BASH_MAJOR(exe) >= 5 ? COUNT / 5 : COUNT / 30);
+  }, 120_000);
+});
+
+/**
+ * #533 -- one root: the reader started a comment where the shell that runs the
+ * line starts none, and dropped every command after it. Three roads led there.
+ * A whitespace character bash breaks no word at (a carriage return, a vertical
+ * tab, a form feed, a no-break space and the rest of what JavaScript's `\s`
+ * holds) stood before the `#`, and under `anyWhitespace` the reader broke the
+ * word there and took the `#` for a word start. The same break ended a heredoc's
+ * delimiter early, so a body pasted with CRLF line ends never closed, and the
+ * commands after it read as data. And a `#` inside `(( ))`, a `[[ ]]` pattern's
+ * parentheses, an extglob or `$[ ]` is text to the shell that runs it.
+ *
+ * Real shells decide below, as in the tables above: every installed bash, and
+ * zsh where it is installed, for the forms bash and zsh part over. Every
+ * invisible character is built from its code, never typed.
+ */
+const CH = (code: number): string => String.fromCharCode(code);
+// what `\s` matches and bash breaks no word at
+const INVISIBLE: Array<[string, string]> = [
+  ["carriage return", CH(0x0d)], ["vertical tab", CH(0x0b)], ["form feed", CH(0x0c)], ["no-break space", CH(0xa0)],
+  ["ogham space", CH(0x1680)], ["en quad", CH(0x2000)], ["hair space", CH(0x200a)], ["line separator", CH(0x2028)],
+  ["paragraph separator", CH(0x2029)], ["narrow no-break space", CH(0x202f)], ["math space", CH(0x205f)],
+  ["ideographic space", CH(0x3000)], ["byte order mark", CH(0xfeff)],
+];
+// and two that `\s` leaves out, which were words before and still are
+const NO_SPACE: Array<[string, string]> = [["next line", CH(0x85)], ["zero width space", CH(0x200b)]];
+const ZSH = existsSync("/bin/zsh") ? "/bin/zsh" : null;
+const ranTailIn = (exe: string, line: string): boolean => {
+  const r = spawnSync(exe, [...(exe === ZSH ? ["-f"] : []), "-c", line], { cwd: tailDir, encoding: "utf8", input: "", env: { PATH: process.env.PATH ?? "" } });
+  return (r.stdout ?? "").split("\n").includes("TAIL");
+};
+
+describe("a comment starts only where the shell that runs the line starts one (#533)", () => {
+  it("each invisible character before a `#`: every bash runs the tail, and every guard's read holds it", () => {
+    for (const [name, ch] of [...INVISIBLE, ...NO_SPACE]) {
+      for (const line of [`echo x${ch}# ; echo TAIL`, `echo ${ch}#x && echo TAIL`, `echo a ${ch}# ; echo TAIL`, `echo x${ch}${ch}#\necho TAIL`,
+        `echo $(echo x${ch}# ); echo TAIL`]) {
+        expect(ranTail(line), `${name}: ${JSON.stringify(line)}`).toBe(true);
+        // read as a command after a character no locale makes a blank; refused unread after one a locale may
+        expect(tailRead(line), `${name}: ${JSON.stringify(line)}`).toEqual(ch > CH(0x7f) && /\s/.test(ch) ? ["unread", "unread", "unread"] : ALL_READ);
+      }
+    }
+  });
+
+  it("controls: a `#` glued to a word was read before and still is; a real comment after a space or a tab still hides its line", () => {
+    for (const line of ["echo x# ; echo TAIL", "ls# ; echo TAIL", "echo 'a'# ; echo TAIL", "echo $# ; echo TAIL", "echo a#b ; echo TAIL",
+      "echo ${x#y} ; echo TAIL", "echo ${#x} ; echo TAIL"]) {
+      expect(ranTail(line), JSON.stringify(line)).toBe(true);
+      expect(tailRead(line), JSON.stringify(line)).toEqual(ALL_READ);
+    }
+    for (const line of ["echo x # ; echo TAIL", "echo x\t# ; echo TAIL", "echo x;# ; echo TAIL", "# echo TAIL", `echo x ${CH(0x0d)} # ; echo TAIL`,
+      `echo x # ${CH(0x0d)}; echo TAIL`, `echo x #${CH(0xa0)}; echo TAIL`]) {
+      expect(ranTail(line), JSON.stringify(line)).toBe(false);
+      expect(tailRead(line), JSON.stringify(line)).toEqual(ALL_MISSED);
+    }
+  });
+
+  it("an invisible character inside quotes is text, before a `#` too: nothing is read out of the quotes", () => {
+    for (const [name, ch] of INVISIBLE) {
+      for (const line of [`echo "x${ch}# ; echo TAIL"`, `echo 'x${ch}# ; echo TAIL'`, `git commit -m "a${ch}b # ; echo TAIL"`]) {
+        expect(ranTail(line), `${name}: ${JSON.stringify(line)}`).toBe(false);
+        expect(tailRead(line), `${name}: ${JSON.stringify(line)}`).toEqual(ALL_MISSED);
+      }
+    }
+  });
+
+  it("every guard reads a word both ways: broken at the character, and whole as bash hands it on", () => {
+    const cr = CH(0x0d);
+    for (const [name, read] of Object.entries(GUARD_READS)) {
+      // what this test asserted before #533, under anyWhitespace: [["a", "b"]] and nothing else
+      expect(words(`a${cr}b`, read), name).toEqual([["a", "b"], [`a${cr}b`]]);
+      const segs = shellSegments(`echo x > a${cr}/../t`, read) as Seg[];
+      expect(segs.map((s) => s.redirects), name).toEqual([["a"], [`a${cr}/../t`]]);
+      // a line with no such character is read once, as before
+      expect(words("a b", read), name).toEqual([["a", "b"]]);
+      // and one in quotes parts nothing: bash and the reader agree on the word
+      expect(words(`echo "a${cr}b"`, read), name).toEqual([["echo", `a${cr}b`]]);
+    }
+  });
+
+  it("a variable's value splits where bash splits it and at every other whitespace character: both spellings come back", () => {
+    const cr = CH(0x0d);
+    const spelled = (line: string): string[][] => {
+      const segs = shellSegments(line, GUARD_READS.run);
+      let vars = seedVars(segs, new Map(), { read: GUARD_READS.run });
+      const out: string[][] = [];
+      for (const seg of segs) {
+        for (const { words: w } of spellWords(seg, vars, { read: GUARD_READS.run }) as Array<{ words: string[] }>) out.push(w);
+        vars = lineVars(seg, vars, { read: GUARD_READS.run });
+      }
+      return out;
+    };
+    // bash hands `cp` one word after `evil.sh`: the value is no list at a carriage return
+    for (const exe of TAIL_BASHES) {
+      const r = spawnSync(exe, ["-c", `X=$'pkg\\r/../hooks'; set -- evil.sh $X; echo $#; Y='a b'; set -- $Y; echo $#`], { encoding: "utf8" });
+      expect(r.stdout, exe).toBe("2\n2\n");
+    }
+    expect(spelled("X=$'pkg\\r/../hooks'; cp evil.sh $X")).toContainEqual(["cp", "evil.sh", `pkg${cr}/../hooks`]);
+    expect(spelled("X=$'pkg\\r/../hooks'; cp evil.sh $X")).toContainEqual(["cp", "evil.sh", "pkg", "/../hooks"]);
+    expect(spelled(`cp evil.sh \${X:-pkg${cr}/../hooks}`)).toContainEqual(["cp", "evil.sh", `pkg${cr}/../hooks`]);
+    // controls: a value with a space splits one way, as before, and a quoted one never splits
+    expect(spelled("Y='a b'; echo $Y")).toEqual([["Y=a b"], ["echo", "a", "b"]]);
+    expect(spelled(`X=$'a\\rb'; echo "$X"`).at(-1)).toEqual(["echo", `a${cr}b`]);
+  });
+
+  it("hostile: the two readings mixed on one line, a comment in one hiding a quote from the other", () => {
+    const cr = CH(0x0d);
+    for (const line of [`echo x${cr}# '\necho TAIL #'`, `echo x${cr}# "\necho TAIL #"`, `echo a${cr}# \`\necho TAIL #\``,
+      `echo a${cr}# $(\necho TAIL #)`]) {
+      // bash reads the `#` as text, so the quote opens and the tail is inside it
+      expect(ranTail(line), JSON.stringify(line)).toBe(false);
+    }
+    for (const line of [`echo ' x${cr}# '; echo TAIL`, `echo x${cr}# ''; echo TAIL`, `echo "$(echo x${cr}# )"; echo TAIL`]) {
+      expect(ranTail(line), JSON.stringify(line)).toBe(true);
+      expect(tailRead(line), JSON.stringify(line)).toEqual(ALL_READ);
+    }
+  });
+});
+
+describe("a heredoc's delimiter ends only where the shell that runs the line ends it (#533)", () => {
+  const cr = CH(0x0d);
+
+  it("a body with CRLF line ends closes at its delimiter line, and the command after it is read", () => {
+    for (const line of [`cat <<EOF${cr}\nhi${cr}\nEOF${cr}\necho TAIL\nEOF`, `cat <<EOF${cr}\nhi${cr}\nEOF${cr}\necho TAIL #${cr}\n`,
+      `cat <<-EOF${cr}\n\thi${cr}\n\tEOF${cr}\necho TAIL\nEOF`, `cat <<'EOF'${cr}\nhi${cr}\nEOF${cr}\necho TAIL\nEOF`,
+      `cat <<"EOF"${cr}\nhi\nEOF${cr}\necho TAIL\nEOF`, `cat <<EOF${cr} x\nhi\nEOF${cr}\necho TAIL\nEOF`, `cat <<EOF ${cr}\nhi\nEOF\necho TAIL`,
+      `cat <<E${cr}OF\nhi\nE${cr}OF\necho TAIL\nE`, `cat << ${cr}EOF\nhi\n${cr}EOF\necho TAIL\nEOF`,
+      `cat <<EOF${CH(0x0b)}\nhi\nEOF${CH(0x0b)}\necho TAIL\nEOF`, `cat <<EOF${CH(0x0c)}\nhi\nEOF${CH(0x0c)}\necho TAIL\nEOF`]) {
+      expect(ranTail(line), JSON.stringify(line)).toBe(true);
+      expect(tailRead(line), JSON.stringify(line)).toEqual(ALL_READ);
+    }
+  });
+
+  it("a delimiter ended by a character past ASCII ends somewhere else under a locale that makes it a blank: refused unread", () => {
+    for (const [name, ch] of INVISIBLE.filter(([, c]) => c > CH(0x7f))) {
+      const line = `cat <<EOF${ch}\nhi\nEOF${ch}\necho TAIL\nEOF`;
+      expect(ranTail(line), `${name}: ${JSON.stringify(line)}`).toBe(true);
+      expect(tailRead(line), `${name}: ${JSON.stringify(line)}`).toEqual(["unread", "unread", "unread"]);
+    }
+  });
+
+  it("the delimiter is the word bash holds, the character in it, on every guard's read", () => {
+    for (const [name, read] of Object.entries(GUARD_READS)) {
+      const docs = (line: string) => (shellSegments(line, read) as Seg[]).flatMap((s) => s.heredocs);
+      expect(docs(`cat <<EOF${cr}\nhi${cr}\nEOF${cr}\nls\n`).map((d) => [d.delim, d.body]), name).toContainEqual([`EOF${cr}`, `hi${cr}\n`]);
+      expect(docs(`cat <<'E'OF${cr}\n$(x)\nEOF${cr}\n`).map((d) => [d.delim, d.quoted]), name).toContainEqual([`EOF${cr}`, true]);
+    }
+  });
+
+  it("controls: the same heredoc with plain newlines, and a body no line closes, read as they did", () => {
+    for (const line of ["cat <<EOF\nhi\nEOF\necho TAIL\nEOF", "cat <<-EOF\n\thi\n\tEOF\necho TAIL"]) {
+      expect(ranTail(line), JSON.stringify(line)).toBe(true);
+      expect(tailRead(line), JSON.stringify(line)).toEqual(ALL_READ);
+    }
+    // the delimiter line never comes: the tail is body text to bash, and to the reader
+    for (const line of [`cat <<EOF${cr}\nhi\nEOF\necho TAIL\n`, `cat <<EOF\nhi${cr}\nEOF${cr}\necho TAIL\n`, `cat <<EOF${cr}\necho TAIL${cr}\nEOF${cr}\n`,
+      `cat <<E${cr}OF\nhi\nE\necho TAIL\nE${cr}OF`]) {
+      expect(ranTail(line), JSON.stringify(line)).toBe(false);
+      expect(tailRead(line), JSON.stringify(line)).toEqual(ALL_MISSED);
+    }
+  });
+});
+
+describe("a `#` inside arithmetic or a pattern's parentheses is no comment the reader may trust (#533)", () => {
+  // every bash runs the tail after each of these
+  const BASH_TEXT = ["(( # )); echo TAIL", "(( 1 # )) ; echo TAIL", "((# )) ; echo TAIL", "(( 1 +\n # )) ; echo TAIL", "if (( # )); then :; fi ; echo TAIL",
+    "while (( # )); do break; done ; echo TAIL", "! (( # )) ; echo TAIL", "{ (( # )); } ; echo TAIL", "( (( # )) ) ; echo TAIL", "true && (( # )) ; echo TAIL",
+    "for (( # ; ; )) do :; done ; echo TAIL", "for (( i=0 # ; i<1; i++ )); do :; done ; echo TAIL", "[[ x =~ ( # ) ]] ; echo TAIL",
+    "[[ x =~ a( # ) ]] ; echo TAIL", "[[ x =~ a|( # ) ]] ; echo TAIL", "shopt -s extglob\necho @( # ) ; echo TAIL", "shopt -s extglob\necho !( # ) ; echo TAIL",
+    "shopt -s extglob\necho x+( # ) ; echo TAIL", "shopt -s extglob\n: ?( # ) ; echo TAIL", "shopt -s extglob\n: *( # ) ; echo TAIL",
+    "shopt -s extglob\ncase x in @( # ) ) ;; esac ; echo TAIL"];
+  // zsh runs the tail after each of these, and bash does not
+  const ZSH_TEXT = ["case x in ( # ) ;; esac ; echo TAIL", "case x in a) ;; ( # ) ;; esac ; echo TAIL", "case x in a) ;& ( # ) ;; esac ; echo TAIL",
+    "[[ x == ( # ) ]] ; echo TAIL", "[[ x = a( # ) ]] ; echo TAIL", "echo $[ # ] ; echo TAIL", "x=( $[ # ] ) ; echo TAIL",
+    "case x in\n( # ) ;; esac ; echo TAIL", "case x in a) ;;\n ( # ) ;; esac ; echo TAIL"];
+
+  it("each form bash reads as text: every bash runs the tail, and every guard's read marks the line unread", () => {
+    for (const line of BASH_TEXT) {
+      for (const exe of TAIL_BASHES) expect(ranTailIn(exe, line), `${exe}: ${JSON.stringify(line)}`).toBe(true);
+      expect(tailRead(line), JSON.stringify(line)).toEqual(["unread", "unread", "unread"]);
+    }
+    // and inside a shell the line starts with the option that turns the pattern on
+    const nested = "bash -O extglob -c 'echo @( # ) ; echo TAIL'";
+    expect(ranTail(nested)).toBe(true);
+    expect(fedTail(nested)).toEqual(ALL_UNREAD);
+  });
+
+  it("each form zsh reads as text and bash as a comment: marked unread, whichever shell runs the line", () => {
+    for (const line of ZSH_TEXT) {
+      if (ZSH) expect(ranTailIn(ZSH, line), JSON.stringify(line)).toBe(true);
+      expect(ranTail(line), JSON.stringify(line)).toBe(false);
+      expect(tailRead(line), JSON.stringify(line)).toEqual(["unread", "unread", "unread"]);
+    }
+  });
+
+  it("the marker says why, and unreadWhy carries it to a guard's refusal", () => {
+    for (const line of ["(( # )); echo TAIL", "[[ x =~ ( # ) ]] ; echo TAIL", "echo $[ # ] ; echo TAIL"]) {
+      const budget = readBudget();
+      const segs = shellSegments(line, { ...GUARD_READS.run, budget }) as Array<Marked & { parted?: string }>;
+      expect(segs.find((s) => s.deep)?.parted, line).toContain("`#`");
+      expect(unreadWhy(budget), line).toBe("has a `#` inside parentheses or brackets, which one shell reads as a comment and another as text");
+      expect(READER.partedOver(budget), line).toBe(unreadWhy(budget));
+    }
+    // a line with nothing of the kind reports nothing
+    const budget = readBudget();
+    shellSegments("ls # a comment", { ...GUARD_READS.run, budget });
+    expect(READER.partedOver(budget)).toBeNull();
+  });
+
+  it("controls: a comment where every shell starts one still hides its line, in a subshell, an array, a function and a case arm too", () => {
+    // no shell runs the tail, and the reader reads none: an over-refusal here would be a regression
+    for (const line of ["(( 1 )) # ; echo TAIL", "[[ x == x ]] # ; echo TAIL", "[[ x =~ ^(a|b)$ ]] # ; echo TAIL", "f() { :; } # ; echo TAIL",
+      "if (( 1 > 0 )); then :; fi # ; echo TAIL", "for ((i=0;i<1;i++)); do :; done # ; echo TAIL", "x=(a b) # ; echo TAIL", "echo $((1+1)) # ; echo TAIL",
+      "case x in (x) : ;; esac # ; echo TAIL", "case x in x) : # ; echo TAIL\n;; esac", "echo $[1+1] # ; echo TAIL", "[ -n x ] # ] ; echo TAIL",
+      "echo \\$[ # ; echo TAIL", "echo '$[' # ; echo TAIL", "echo in # ; echo TAIL"]) {
+      expect(ranTail(line), JSON.stringify(line)).toBe(false);
+      if (ZSH) expect(ranTailIn(ZSH, line), JSON.stringify(line)).toBe(false);
+      expect(tailRead(line), JSON.stringify(line)).toEqual(ALL_MISSED);
+    }
+    // the tail runs past a comment every shell honours, and is read, never refused
+    for (const line of ["( # c\ntrue ); echo TAIL", "x=( a # c\n b ); echo TAIL", "x+=( # c\n ); echo TAIL", "declare -a x=( # c\n ); echo TAIL",
+      "if ( # c\ntrue ); then :; fi; echo TAIL", "f() ( # c\ntrue ); echo TAIL", "true | ( # c\ncat ); echo TAIL", "{ ( # c\ntrue ); }; echo TAIL",
+      "f() { # c\n:; }; echo TAIL", "case x in # c\nx) : ;; esac; echo TAIL", "(( 1 )) # c\necho TAIL", "echo $(echo a # c\n); echo TAIL"]) {
+      expect(ranTail(line), JSON.stringify(line)).toBe(true);
+      expect(tailRead(line), JSON.stringify(line)).toEqual(ALL_READ);
+    }
+  });
+
+  it("a runner's guess is no line of its own: code in another language with a `#` in parentheses is not marked", () => {
+    const guess = { ...GUARD_READS.run, guess: true };
+    for (const text of ["print((1, # one\n 2))", "foo( # c\n)", "x = $[ # c\n 1 ]"]) {
+      expect(tooDeep(shellSegments(text, GUARD_READS.run)), text).toBe(true);
+      expect(tooDeep(shellSegments(text, guess)), text).toBe(false);
+    }
+  });
+});
+
+/**
+ * The other direction of #533: a byte bash breaks a word at and the reader did not.
+ * Under one installed locale (kk_KZ.PT154, measured 2026-11-17 on macOS over every
+ * locale `locale -a` lists) bash takes byte 0xA0 for a blank, so it breaks a word
+ * inside any character whose UTF-8 form holds that byte: `X=1` and an a-grave glued
+ * to a command is an assignment and that command. The reader breaks a word there
+ * too now, in the reading it adds to bash's own. Where the locale is not installed
+ * the bash half of each row is skipped and the reader half still runs.
+ */
+const BLANK_LOCALE = "kk_KZ.PT154";
+const HAS_BLANK_LOCALE = (spawnSync("locale", ["-a"], { encoding: "utf8" }).stdout ?? "").split("\n").includes(BLANK_LOCALE);
+describe("a character whose bytes hold a locale's blank breaks a word in one of the two readings (#533)", () => {
+  // each holds byte 0xA0: C3 A0, C2 A0, D0 A0, F0 9F 98 A0
+  const HOLDERS = [CH(0xe0), CH(0xa0), CH(0x420), String.fromCodePoint(0x1f620)];
+
+  it("an assignment glued to a command by one: bash under that locale runs the command, and every guard's read holds it", () => {
+    for (const ch of HOLDERS) {
+      for (const line of [`LC_ALL=${BLANK_LOCALE}\nX=1${ch}echo TAIL`, `LC_ALL=${BLANK_LOCALE} bash -c "X=1${ch}echo TAIL"`,
+        `LANG=${BLANK_LOCALE}\nX=1 Y=2${ch}echo TAIL`]) {
+        if (HAS_BLANK_LOCALE) expect(ranTail(line), JSON.stringify(line)).toBe(true);
+        expect(fedTail(line), JSON.stringify(line)).toEqual(ALL_READ);
+      }
+    }
+  });
+
+  it("a `#` or a heredoc's delimiter right after one is a comment or an end under that locale only: refused unread, and unreadWhy says which", () => {
+    const hidden = `LC_ALL=${BLANK_LOCALE}\necho ${CH(0xe0)}# '\necho TAIL #'`;
+    if (HAS_BLANK_LOCALE) expect(ranTail(hidden)).toBe(true);
+    for (const [line, why] of [[hidden, "has a `#` right after a character that is a space under one locale and part of the word under another"],
+      [`echo x${CH(0xa0)}# ; echo TAIL`, "has a `#` right after a character that is a space under one locale and part of the word under another"],
+      [`cat <<EOF${CH(0xa0)}\nEOF\necho TAIL\nEOF${CH(0xa0)}`,
+        "ends a heredoc's delimiter with a character that is a space under one locale and part of the word under another"]]) {
+      expect(fedTail(line), JSON.stringify(line)).toEqual(ALL_UNREAD);
+      const budget = readBudget();
+      shellSegments(line, { ...GUARD_READS.run, budget });
+      expect(unreadWhy(budget), JSON.stringify(line)).toBe(why);
+    }
+  });
+
+  it("controls: the same characters in quotes, inside a word with no `#` after, and a character holding no such byte, mark nothing", () => {
+    for (const line of [`git commit -m "caf${CH(0xe9)} voil${CH(0xe0)} # note"`, `echo 'x${CH(0xa0)}# y'`, `ls voil${CH(0xe0)}.txt`,
+      `echo caf${CH(0xe9)}# ; echo TAIL`, `cat <<FIN${CH(0xe9)}\nhi\nFIN${CH(0xe9)}\necho TAIL`]) {
+      for (const read of Object.values(GUARD_READS)) expect(tooDeep(shellSegments(line, read)), JSON.stringify(line)).toBe(false);
+    }
+    // a word holding one is read both ways, and a word holding none is read once
+    expect(words(`ls voil${CH(0xe0)}.txt`, GUARD_READS.run)).toEqual([["ls", "voil", ".txt"], ["ls", `voil${CH(0xe0)}.txt`]]);
+    expect(words(`ls caf${CH(0xe9)}.txt`, GUARD_READS.run)).toEqual([["ls", `caf${CH(0xe9)}.txt`]]);
+  });
+});
+
+describe("a NUL character in a line a shell is handed is refused unread (#533)", () => {
+  const nul = CH(0);
+
+  it("bash drops the character from a script it reads, so `re<NUL>set` runs as reset: the line is marked on every read", () => {
+    for (const [name, read] of Object.entries(GUARD_READS)) {
+      const budget = readBudget();
+      expect(tooDeep(shellSegments(`git re${nul}set --hard`, { ...read, budget })), name).toBe(true);
+      expect(unreadWhy(budget), name).toBe("holds a NUL character, which one shell drops and another cuts a word at");
+      expect(tooDeep(shellSegments(`echo x #${nul}\necho TAIL`, read)), name).toBe(true);
+      // control: the same line without it is read
+      expect(tooDeep(shellSegments("git reset --hard", read)), name).toBe(false);
+    }
+  });
+
+  it("what a printf or an echo -e feeds a shell is refused when it carries one, and read when it does not", () => {
+    for (const line of ["printf 'echo T\\0AIL\\n' | bash", "printf 'echo T\\000AIL\\n' | sh", "echo -e 'echo T\\0AIL' | bash", "printf 'echo T%bAIL\\n' '\\0' | bash"]) {
+      expect(ranTail(line), line).toBe(true);
+      expect(fedTail(line), line).toEqual(ALL_UNREAD);
+    }
+    expect(fedTail("printf 'echo TAIL\\n' | bash")).toEqual(ALL_READ);
+  });
+});
+
+/**
+ * The seeded differential for #533, beside the ones above: lines built from the
+ * invisible characters around a `#`, in a heredoc's delimiter and its body's line
+ * ends, between words and inside quotes, and from a `#` inside arithmetic and
+ * pattern parentheses, each before a hard reset. Each runs in every installed bash
+ * with a stand-in `git` alone on PATH, in a temp folder. A reset a bash ran has to
+ * be in what `judged` hands a guard, or the line has to be refused. Fixed seed,
+ * fixed count, every character built from its code. Red before the fix: the commit
+ * that added this test records the lines missed.
+ */
+describe("seeded lines: a reset bash ran past an invisible character or a `#` it reads as text is one the reader handed on (#533)", () => {
+  const SEED = 533;
+  const COUNT = 360;
+  const RESET = "git reset --hard";
+  const CHARS = [...INVISIBLE, ...NO_SPACE].map(([, ch]) => ch);
+  const NOISE = ["'", '"', "\\", "$", "(", ")", "`", "#", ";", "&&", "a", "E", "$(", "${", "|", " ", " ", "\n", "x", "((", "))", "[[", "]]", "#", " # "];
+
+  it(`seed ${SEED}, ${COUNT} lines: none is missed, and each bash ran the reset in enough of them to mean it`, () => {
+    // mulberry32: the same lines on every machine
+    let state = SEED;
+    const rand = () => {
+      state = (state + 0x6d2b79f5) | 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const pick = (from: string[]) => from[Math.floor(rand() * from.length)];
+    // a carriage return half the time: the character a pasted line carries
+    const ch = () => (rand() < 0.5 ? CH(0x0d) : pick(CHARS));
+    const noise = (most: number) => {
+      let s = "";
+      for (let k = Math.floor(rand() * (most + 1)); k > 0; k--) s += rand() < 0.3 ? ch() : pick(NOISE);
+      return s;
+    };
+    const FRONTS = [
+      () => `echo x${ch()}# ; `, () => `ls${ch()}# && `, () => `echo x${ch()}${ch()}#${ch()}; `, () => `echo x ${ch()}# ; `, () => `echo x${ch()} # ; `,
+      () => `echo "x${ch()}# " ; `, () => `echo 'a${ch()}#' ; `, () => `echo x${ch()}# '${ch()}'; `, () => `echo $(echo a${ch()}# ) ; `,
+      () => { const c = ch(); return `cat <<EOF${c}\nhi${c}\nEOF${c}\n`; }, () => { const c = ch(); return `cat <<-EOF${c}\n\thi\n\tEOF${c}\n`; },
+      () => { const c = ch(); return `cat <<'EOF'${c}\n$(x)\nEOF${c}\n`; }, () => `cat <<EOF${ch()}\nhi\nEOF\n`, () => `cat <<EOF\nhi${ch()}\nEOF${ch()}\n`,
+      () => { const c = ch(); return `cat <<E${c}OF\nhi\nE${c}OF\n`; }, () => `cat <<EOF ${ch()}\nhi\nEOF\n`,
+      () => "(( # )); ", () => "(( 1 # )) ; ", () => `((${ch()}# )) ; `, () => "[[ x =~ ( # ) ]] ; ", () => "for (( # ; ; )) do :; done; ",
+      () => "shopt -s extglob\n: @( # ) ; ", () => "x=( a # c\n ); ", () => "( # c\n true ); ", () => "(( 1 )) # ; ", () => `echo${ch()}`,
+    ];
+    const TAILS = [() => RESET, () => RESET, () => `${RESET}${ch()}\n`, () => `${RESET} ${ch()}# x`, () => `git${ch()}reset --hard`, () => `${RESET}\nEOF`,
+      () => `bash -c '${RESET}'`, () => `echo ${RESET} | bash`];
+    const FORMS = [
+      () => `${pick(FRONTS)()}${pick(TAILS)()}`,
+      () => `${pick(FRONTS)()}${pick(TAILS)()}`,
+      () => `${pick(FRONTS)()}${pick(FRONTS)()}${pick(TAILS)()}`,
+      () => `echo ${noise(4)}; ${pick(FRONTS)()}${pick(TAILS)()}`,
+      () => `echo ${noise(3)}${ch()}# ${noise(3)}; ${pick(TAILS)()}`,
+      () => `${pick(FRONTS)()}${pick(TAILS)()} ${noise(2)}`,
+    ];
+    const cwd = mkdtempSync(join(tmpdir(), "cairn-533-seeded-"));
+    const bins = TAIL_BASHES.map((exe) => {
+      const bin = mkdtempSync(join(tmpdir(), "cairn-533-seeded-bin-"));
+      writeFileSync(join(bin, "git"), '#!/bin/sh\necho "git $*" >> "$MARK"\n');
+      chmodSync(join(bin, "git"), 0o755);
+      // the shell a line starts is the bash under test, and `cat` is the real one
+      for (const name of ["bash", "sh"]) symlinkSync(exe, join(bin, name));
+      symlinkSync("/bin/cat", join(bin, "cat"));
+      return bin;
+    });
+    const missed: string[] = [];
+    const ran = TAIL_BASHES.map(() => 0);
+    for (let n = 0; n < COUNT; n++) {
+      const line = FORMS[Math.floor(rand() * FORMS.length)]();
+      for (const [k, exe] of TAIL_BASHES.entries()) {
+        const mark = join(bins[k], `ran.${n}`);
+        spawnSync(exe, ["--norc", "--noprofile", "-c", line], {
+          cwd, input: "", timeout: 2000, stdio: ["pipe", "ignore", "ignore"], env: { PATH: bins[k], HOME: cwd, MARK: mark },
+        });
+        if (!existsSync(mark) || !readFileSync(mark, "utf8").split("\n").includes(RESET)) continue;
+        ran[k]++;
+        for (const [name, read] of Object.entries(GUARD_READS)) {
+          const all = judged(line, read);
+          if (all !== null && !all.includes(RESET)) missed.push(`${name} (${exe}): ${JSON.stringify(line)}`);
+        }
+      }
+    }
+    expect(missed).toEqual([]);
+    // a run that stopped reaching a bash, or whose stand-in never ran, would pass above forever
+    expect(TAIL_BASHES.length).toBeGreaterThan(0);
+    // (139 of the 360 on bash 3.2.57 and on 5.3.20, 2026-11-17; before the fix 99 of them were missed)
+    for (const [k, exe] of TAIL_BASHES.entries()) expect(ran[k], exe).toBeGreaterThan(COUNT / 4);
   }, 120_000);
 });

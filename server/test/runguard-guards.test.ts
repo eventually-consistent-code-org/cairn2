@@ -5750,3 +5750,116 @@ describe("run guard: a `{name}` before a redirect is read through the reader, bo
     expect(source).not.toContain("function namedReadings");
   });
 });
+
+/**
+ * #533: the guard read a comment where the shell that runs the line reads none.
+ * An invisible character before a `#` (a carriage return and the rest of what
+ * JavaScript calls whitespace and bash calls part of the word), a heredoc pasted
+ * with CRLF line ends, and a `#` inside `(( ))` or a pattern's parentheses each
+ * hid every command after it. shell-words.test.ts "(#533)" holds the reader
+ * against real bash and zsh, form by form and with seeded lines; these hold the
+ * run guard's verdicts. Every invisible character is built from its code.
+ */
+describe("run guard: a comment is read only where the shell that runs the line reads one (#533)", () => {
+  const C = (code: number): string => String.fromCharCode(code);
+  const CR = C(0x0d);
+  // carriage return, vertical tab, form feed, no-break space, line separator, ideographic space, byte order mark
+  const INVISIBLE = [CR, C(0x0b), C(0x0c), C(0xa0), C(0x2028), C(0x3000), C(0xfeff)];
+  const TAILS: Array<[string, string]> = [...LATE_TAILS, ["git clean -fd", "git clean"]];
+
+  it("every destructive tail after an invisible character and a `#` is refused, from the root and a nested folder", () => {
+    const { proj, home, sub } = lateClose();
+    for (const [tail, names] of TAILS) {
+      for (const ch of INVISIBLE) {
+        for (const cwd of [proj, sub]) {
+          for (const c of [`echo x${ch}# ; ${tail}`, `ls${ch}# ; ${tail}`]) {
+            const r = guard(proj, home, c, {}, cwd);
+            expect(r.status, `${JSON.stringify(c)} from ${cwd === sub ? "sub" : "root"}\n${r.stderr}`).toBe(2);
+            // by name after a character bash keeps in the word everywhere; unread after one a locale makes a blank
+            if (ch < C(0x80)) expect(r.stderr, JSON.stringify(c)).toContain(names);
+            else expect(r.stderr, JSON.stringify(c)).toContain("has a `#` right after a character that is a space under one locale");
+          }
+        }
+      }
+    }
+  }, 240_000);
+
+  it("a heredoc with CRLF line ends closes where bash closes it: the command after it is judged by name", () => {
+    const { proj, home } = lateClose();
+    for (const [tail, names] of TAILS) {
+      for (const c of [`cat <<EOF${CR}\nhi${CR}\nEOF${CR}\n${tail}\nEOF`, `cat <<'EOF'${CR}\nhi${CR}\nEOF${CR}\n${tail}\nEOF`,
+        `cat <<-EOF${CR}\n\thi${CR}\n\tEOF${CR}\n${tail}\nEOF`, `cat <<EOF${C(0x0b)}\nhi\nEOF${C(0x0b)}\n${tail}\nEOF`]) {
+        const r = guard(proj, home, c);
+        expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(2);
+        expect(r.stderr, JSON.stringify(c)).toContain(names);
+      }
+    }
+  }, 120_000);
+
+  it("a `#` inside arithmetic, a `[[ ]]` or a pattern's parentheses: refused unread, saying why and what to do", () => {
+    const { proj, home, sub } = lateClose();
+    for (const front of ["(( # ));", "(( 1 # )) ;", "((# )) ;", "if (( # )); then :; fi ;", "for (( # ; ; )) do :; done ;", "[[ x =~ ( # ) ]] ;",
+      "[[ x =~ a|( # ) ]] ;", "shopt -s extglob\necho @( # ) ;", "case x in ( # ) ;; esac ;", "case x in a) ;; ( # ) ;; esac ;", "[[ x == ( # ) ]] ;",
+      "echo $[ # ] ;"]) {
+      for (const tail of ["git reset --hard", "git status"]) {
+        for (const cwd of [proj, sub]) {
+          const c = `${front} ${tail}`;
+          const r = guard(proj, home, c, {}, cwd);
+          expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(2);
+          expect(r.stderr, c).toContain("this line has a `#` inside parentheses or brackets, which one shell reads as a comment and another as text, "
+            + "so what runs inside it can't be judged.");
+          expect(r.stderr, c).toContain("write it so every shell reads it one way");
+          expectOwnerTail(r.stderr, c);
+        }
+      }
+    }
+  }, 240_000);
+
+  it("controls: the same tails after a `#` glued to a word, and after a heredoc with plain newlines, were refused before and still are", () => {
+    const { proj, home } = lateClose();
+    for (const [tail, names] of TAILS) {
+      for (const c of [`echo x# ; ${tail}`, `ls# ; ${tail}`, `cat <<EOF\nhi\nEOF\n${tail}\nEOF`]) {
+        const r = guard(proj, home, c);
+        expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(2);
+        expect(r.stderr, c).toContain(names);
+      }
+    }
+  });
+
+  it("twins: a real comment after a real space passes, and so do ordinary lines that carry a carriage return or a no-break space", () => {
+    const { proj, home, sub } = lateClose();
+    for (const c of ["echo x # ; git reset --hard", "echo x\t# ; git push --force origin main", "ls # ; git clean -fd", `ls${CR}\n`, `git status${CR}`,
+      `git status${CR}\ngit log -1${CR}\n`, `cat <<EOF${CR}\nhi${CR}\nEOF${CR}\ngit status${CR}\n`, `cat <<EOF${CR}\ngit reset --hard${CR}\nEOF${CR}\n`,
+      `git commit --allow-empty -m "a${C(0xa0)}b # note"`, `echo "x${CR}# ; git reset --hard"`, `echo 'x${C(0xa0)}# ; git reset --hard'`,
+      `git log --grep="voil${C(0xe0)}" -1`, "(( 1 + 1 )) # ; git reset --hard", "[[ -n x ]] && git status # ; git reset --hard",
+      "x=(a b) # ; git reset --hard", "( # a note\ngit status )", "x=( a # a note\n b ); git status", `git status # note${CR}\n`,
+      `python3 -c "print((1, # one\n 2))"`]) {
+      for (const cwd of [proj, sub]) {
+        const r = guard(proj, home, c, {}, cwd);
+        expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(0);
+      }
+    }
+  }, 120_000);
+
+  it("hostile: a nested shell, an eval, a here-string, a comment hiding a quote, a locale's blank byte and a NUL bash drops", () => {
+    const { proj, home } = lateClose();
+    for (const c of [`sh -c 'echo x${CR}# ; git reset --hard'`, `eval 'echo x${CR}# ; git reset --hard'`, `bash <<< 'echo x${CR}# ; git reset --hard'`,
+      `bash -c '(( # )); git reset --hard'`, `echo $(echo x${CR}# ); git reset --hard`, `echo x${CR}# ''; git reset --hard`,
+      // under kk_KZ.PT154 bash takes byte 0xA0 for a blank: the assignment ends inside the a-grave, and git is the command
+      `LC_ALL=kk_KZ.PT154 bash -c "X=1${C(0xe0)}git reset --hard"`, `LC_ALL=kk_KZ.PT154\nX=1${C(0xe0)}git reset --hard`,
+      `LC_ALL=kk_KZ.PT154\necho ${C(0xe0)}# '\ngit reset --hard #'`,
+      // bash drops a NUL from a script it reads, so the words on either side of it join
+      "printf 'git re\\0set --hard\\n' | bash", "echo -e 'git re\\0set --hard' | bash"]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(2);
+    }
+  }, 120_000);
+
+  it("the header says where a comment is read, which lines are refused unread, and where that is asserted", () => {
+    const header = readFileSync(RUNGUARD, "utf8").replace(/\n\s*\*/g, " ").replace(/\s+/g, " ");
+    expect(header).toContain("A `#` opens a comment only where the shell that runs the line opens one");
+    expect(header).toContain("both readings are judged (#533)");
+    expect(header).toContain('runguard-guards.test.ts "(#533)"');
+    expect(header).toContain('shell-words.test.ts "(#533)"');
+  });
+});
