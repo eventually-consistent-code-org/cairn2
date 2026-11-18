@@ -1260,6 +1260,62 @@ describe("a git option's value is a file git may write, however the option is sp
   }, LONG);
 });
 
+describe("a patch git applies from inside its own folder lands where git stands (#602)", () => {
+  it("the controls: refused before #602, and still", () => {
+    for (const c of [
+      "git apply --directory=.git/hooks h.patch",
+      "git apply --directory=.git/cairn/scripts x.patch",
+      "cp evil.mjs .git/hooks/pre-commit",
+    ]) expect(guard(M, c), c).toBe(2);
+  }, LONG);
+
+  it("the audit's shapes are refused: -C into the git folder, a cd there, and the push gate's folder", () => {
+    for (const c of [
+      "git -C .git/hooks apply ../../h.patch",
+      "cd .git/hooks && git apply ../../h.patch",
+      "git -C .git/cairn/scripts apply ../../../x.patch",
+    ]) expect(guard(M, c), c).toBe(2);
+  }, LONG);
+
+  it("the twins pass: the same patches from the project, and an ordinary file from a folder of the tree", () => {
+    for (const c of [
+      "cd src && git apply p.patch",
+      "git -C src apply ../ord.patch",
+      "git apply ord.patch",
+      "git apply h.patch",
+      "git apply --check w.mbox",
+      "git -C .git/hooks apply --check ../../h.patch",
+      "git -C .git/hooks apply --stat ../../h.patch",
+    ]) expect(guard(M, c), c).toBe(0);
+    expect(guard(M, "git apply p.patch", "src")).toBe(0);
+    expect(guard(M, "git apply ../../ord.patch", "pkg/lib")).toBe(0);
+  }, LONG);
+
+  it("the hostile spellings the issue did not name: a cwd inside the git folder, a wrapper, a nested shell, the config, a tree git stands outside of", () => {
+    for (const c of [
+      "env -C .git/hooks git apply ../../h.patch",
+      "bash -c 'cd .git/hooks && git apply ../../h.patch'",
+      "cd .git && git apply ../cfg.patch",
+      "git -C .git apply --directory=hooks ../h.patch",
+      "git -C .git/hooks apply -p1 ../../h.patch",
+      "cd .git/hooks && git apply < ../../h.patch",
+      "cd .git/hooks && cat ../../h.patch | git apply",
+      "pushd .git/hooks && git apply ../../h.patch",
+      "git -C .git -C hooks apply ../../h.patch",
+      "git -c alias.ap=apply -C .git/hooks ap ../../h.patch",
+      // git applies a patch where it stands when that is outside the tree it was told to use (measured, git 2.56.1)
+      "cd hooks && git --work-tree=../src apply ../j.patch",
+      "GIT_WORK_TREE=src git -C hooks apply ../j.patch",
+    ]) expect(guard(M, c), c).toBe(2);
+    expect(guard(M, "git apply ../../h.patch", ".git/hooks")).toBe(2);
+    expect(guard(M, "git apply ../../../x.patch", ".git/cairn/scripts")).toBe(2);
+    // a folder of the tree is no git folder, though it holds a file named HEAD
+    writeFileSync(join(M, "src/HEAD"), "ref: refs/heads/main\n");
+    expect(guard(M, "cd src && git apply p.patch")).toBe(0);
+    expect(guard(M, "cd src && git --work-tree=../pkg apply ../ord.patch")).toBe(0);
+  }, LONG);
+});
+
 describe("the header says what #556 and #557 changed, dated and pinned", () => {
   const source = readFileSync(HARNESSGUARD, "utf8");
   const header = source.slice(0, source.indexOf("*/"));
