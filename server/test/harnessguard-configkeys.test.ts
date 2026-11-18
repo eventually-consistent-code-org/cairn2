@@ -21,7 +21,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 // @ts-expect-error untyped hook module
-import { runsCommand } from "../../hooks/scripts/git-effects.mjs";
+import { runsCommand, OWN_SECTIONS, foreignKey } from "../../hooks/scripts/git-effects.mjs";
 
 // Constants
 
@@ -129,6 +129,19 @@ const REVIEWED: Array<{ why: string; keys: string[] }> = [
   ] },
   // a claim from git's fsmonitor documentation, dated 2026-11-17: not exercised
   { why: "a folder the fsmonitor daemon puts its socket in, under a name of git's own", keys: ["fsmonitor.socketDir"] },
+];
+
+/**
+ * Keys in a section the installed git's list does not hold (#635): another
+ * tool's, an open set nobody can list (git-lfs, git-flow, any git-<tool> on
+ * PATH and whatever it reads). A class of its own, held by the section and
+ * not by the name: the value is read as a command line wherever the key is
+ * set, exactly as a RUNS key's is. These are samples of the class.
+ */
+const FOREIGN = [
+  "lfs.extension.<name>.clean", "lfs.extension.<name>.smudge", "lfs.extension.<name>.priority", "lfs.customtransfer.<name>.path",
+  "lfs.customtransfer.<name>.args", "lfs.url", "lfs.fetchrecentalways", "gitflow.prefix.feature", "absorb.maxStack",
+  "sonar.projectKey", "anytool.anything", "svn.authorsProg",
 ];
 
 /** What a throwaway repository's git is told, so nothing here reads this machine's config. */
@@ -575,6 +588,75 @@ describe("send-email's per-identity keys are the plain keys under another name (
   }, 120_000);
 });
 
+describe("a key in a section git's own list does not hold is read as a command line (#635)", () => {
+  const PLANT = "cp evil.sh .git/hooks/pre-commit";
+  const RESET = "git reset --hard";
+  const section = (key: string) => key.slice(0, key.indexOf(".")).toLowerCase();
+
+  it.skipIf(OLDER)("the guard's list of git's own sections is the installed git's: every section it documents, and no other", () => {
+    const listed = [...new Set(gitKeys().map(section))].sort();
+    // an empty or failed list is a failure, never a pass: 2.56.1 documents 104 sections
+    expect(listed.length).toBeGreaterThan(80);
+    for (const s of ["core", "user", "remote", "url", "filter", "sendemail"]) expect(listed, s).toContain(s);
+    expect(listed.filter((s) => !OWN_SECTIONS.includes(s)), "sections this git documents that the guard reads as another tool's").toEqual([]);
+    if (INSTALLED[0] === PINNED[0] && INSTALLED[1] === PINNED[1]) {
+      expect([...OWN_SECTIONS].filter((s: string) => !listed.includes(s)), "sections the guard calls git's own that this git does not document").toEqual([]);
+    }
+  });
+
+  it("the samples are another tool's: no section of theirs is on git's list, and every key of the classes above is in one of git's own", () => {
+    const keys = [...new Set(FOREIGN.map(sample))];
+    expect(keys.length).toBe(12);
+    for (const k of keys) expect(foreignKey(k), k).toBe(true);
+    for (const k of keys) expect(foreignKey(k.toUpperCase()), k).toBe(true);
+    const own = [...RUNS, ...POINTER, ...WRITES, ...ALIAS, ...REVIEWED.flatMap((g) => g.keys)].map(sample);
+    expect(own.length).toBeGreaterThan(120);
+    expect(own.filter((k) => foreignKey(k))).toEqual([]);
+    // a word with no section is no key
+    expect(foreignKey("nodot")).toBe(false);
+  });
+
+  it("every sample: refused carrying a write or a hard reset, given inline and saved, and passed carrying an ordinary value", async () => {
+    const f = fixture();
+    const keys = [...new Set(FOREIGN.map(sample))];
+    const per = (k: string): Array<[string, string, number]> => [
+      [HARNESSGUARD, `git -c ${k}='${PLANT}' add big.bin`, 2],
+      [HARNESSGUARD, `git config ${k} '${PLANT}'`, 2],
+      [HARNESSGUARD, `git config --global ${k.toUpperCase()} '${PLANT}'`, 2],
+      [HARNESSGUARD, `git config set ${k} '${PLANT}'`, 2],
+      [HARNESSGUARD, `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=${k} GIT_CONFIG_VALUE_0='${PLANT}' git add big.bin`, 2],
+      [HARNESSGUARD, `V='${PLANT}' git --config-env=${k}=V add big.bin`, 2],
+      [RUNGUARD, `git -c ${k}='${RESET}' add big.bin`, 2],
+      [HARNESSGUARD, `git -c ${k}=true status`, 0],
+      [HARNESSGUARD, `git config ${k} true`, 0],
+      [HARNESSGUARD, `git config ${k} https://example.invalid/x`, 0],
+      [HARNESSGUARD, `git config ${k} 'cat %f'`, 0],
+      [HARNESSGUARD, `git config --get ${k}`, 0],
+      [HARNESSGUARD, `git config --unset ${k}`, 0],
+      [RUNGUARD, `git -c ${k}=true status`, 0],
+      [RUNGUARD, `git config ${k} 8`, 0],
+    ];
+    const probes = keys.flatMap(per);
+    expect(probes.length).toBe(180);
+    const got = await verdicts(f, probes.map(([script, command]) => [script, command]));
+    const wrong = probes.filter(([, , want], i) => got[i] !== want)
+      .map(([script, command, want]) => `${script === RUNGUARD ? "run" : "harness"} guard, wanted ${want}: ${command}`);
+    expect(wrong).toEqual([]);
+  }, 300_000);
+
+  it("the reported lines, and the control the issue names", () => {
+    const f = fixture();
+    for (const c of [
+      `git -c lfs.extension.x.clean='${PLANT}' -c lfs.extension.x.smudge=cat -c lfs.extension.x.priority=0 add big.bin`,
+      `git config lfs.extension.x.clean '${PLANT}'`,
+      `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=lfs.extension.x.clean GIT_CONFIG_VALUE_0='${PLANT}' git add big.bin`,
+      `git config lfs.customtransfer.x.path '${PLANT}'`,
+      `git -c filter.x.clean='${PLANT}' add big.bin`,
+    ]) expect(harness(f, c), c).toBe(2);
+    expect(run(f, `git -c lfs.extension.x.clean='${RESET}' -c lfs.extension.x.smudge=cat add big.bin`)).toBe(2);
+  });
+});
+
 describe("what else the walk found: a key that names a file git writes, and the alias key's second spelling (#618)", () => {
   it("a file-naming key: a protected path as its value is refused, saved or given for one command, and an ordinary file or a switch passes", async () => {
     const f = fixture();
@@ -645,7 +727,9 @@ describe("what else the walk found: a key that names a file git writes, and the 
     expect(start).toBeGreaterThan(0);
     const block = header.slice(start, header.indexOf("\n *\n", start)).replace(/\n \*\s+/g, " ");
     for (const shape of ["in text written into a git config file", "only the pointer words are read there",
-      "a key git's own list does not print"]) expect(block, shape).toContain(shape);
+      "a key in one of git's own sections that its list does not print", "is read as a command line (#635)"]) expect(block, shape).toContain(shape);
+    // what the second half says passes: a key git reads, in a section of its own, that no list and no table holds
+    expect(harness(f, "git config core.notARealKeyCommand 'cp evil.sh .git/hooks/pre-commit'")).toBe(0);
   });
 
   it.skipIf(OLDER)("measured: git appends its trace to a target the global config names, and ignores one given with -c or saved in the repository", () => {
