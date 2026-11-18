@@ -698,6 +698,30 @@
  *   measured 2026-11-18; GNU sed's side is a claim from its manual of the
  *   same date wherever no gsed is installed, and the test says so by name).
  *
+ *   Where an -e piece ends (#631): the pieces are joined with newlines, and
+ *   at each join the text of `a\`, `i\` and `c\` is read both ways. In BSD
+ *   sed it ends with its piece, a backslash at the piece's end or not, and
+ *   the next piece is a command, so `sed -n -e 'a\' -e 'w hooks/hooks.json'
+ *   f` writes the file (measured 2026-11-18 with /usr/bin/sed of macOS
+ *   27.3, text_cmds-201); in GNU sed the backslash carries the text on into
+ *   the next piece, a claim from its manual of 2026-11-18 with no gsed here
+ *   to measure. A write under either is refused. Read one way at a join,
+ *   as measured for BSD the same day: the replacement of `s` runs on across
+ *   it after a backslash, a `{` is closed by a `}` in a later piece, and a
+ *   label, a comment and a file name end with the piece. Beside a script
+ *   file (-f) the pieces are half a script -- the file can end inside a
+ *   replacement that a piece closes, and `sed -f x -e 'r /w hooks/hooks.json'`
+ *   then writes -- so there each piece's words, and each stretch after a
+ *   `w`, are judged as files sed writes as well. Over-refused, by decision,
+ *   dated 2026-11-18: text handed as a piece of its own that reads as no
+ *   command and holds a `w` or an `e` (`sed -e '1i\' -e 'header text'
+ *   hooks/hooks.json`) makes every word of the command an unknown
+ *   program's, so the line passes on an ordinary file and is refused on a
+ *   protected one, which BSD sed stops on anyway. Asserted:
+ *   harnessguard-sed.test.ts "(#631)" -- its BOUNDARY rows, each run
+ *   through the real sed again, and the seeded differential with every
+ *   script cut into two to four pieces.
+ *
  *   Git's working-tree writers (#557) are judged by their pathspec: checkout,
  *   restore, checkout-index (its -a and --prefix), read-tree -u --prefix,
  *   clean, stash, and any subcommand off the list of those that only read or
@@ -803,6 +827,13 @@
  *   harnessguard-writers.test.ts "(#546)"): a link made by code the guard
  *   doesn't read as one (an interpreter, an archive's member), written
  *   through on the same line; once it is on disk the real path shows it.
+ *
+ *   Not seen, dated 2026-11-18 (#631, by the decision of #556; pinned by
+ *   harnessguard-sed.test.ts "(#631)", the BOUNDARY rows marked unseen): a
+ *   write a sed script file holds, with -e pieces beside the -f as without
+ *   them -- `sed -e p -f x` writes what x's own `w` names. GNU sed at an -e
+ *   boundary was read from its manual and not run: no gsed on the machine
+ *   that measured.
  *
  *   Not seen, dated 2026-11-10 (#556, by the decision of #289; pinned by
  *   harnessguard-writers.test.ts "(#556)"): a reader's option off its row that
@@ -4281,8 +4312,18 @@ function optionValues(args, names) {
  * one closes nothing (measured 2026-11-17 on macOS; GNU's side is a claim
  * from its manual, dated the same day). The caller reads all four, since a
  * sed may pair them either way.
+ *
+ * #631 -- `ends`, when given, holds where each -e piece ends in `text` (the
+ * index of the newline that joins it to the next), and the text of `a`, `i`
+ * and `c` stops there, backslash or not: BSD sed's reading, in which the
+ * next piece is a command (measured 2026-11-18, /usr/bin/sed of macOS 27.3;
+ * harnessguard-sed.test.ts BOUNDARY). Without it a backslash carries the
+ * text on into the next piece, which is GNU sed's reading by its manual of
+ * the same date. Nothing else is read apart at a boundary: the replacement
+ * of `s` runs on across one in both (measured for BSD), and a group, a
+ * label, a comment and a file name end or carry on as a newline has them.
  */
-function readSedScript(text, how) {
+function readSedScript(text, how, ends) {
   const writes = [];
   const runs = [];
   let blind = false;
@@ -4412,10 +4453,11 @@ function readSedScript(text, how) {
       digits();
       if (!ended()) return done(false);
     } else if ("aic".includes(c)) {
-      // text to the end of the line, and of each next line while a backslash ends the one before
+      // text to the end of the line, and of each next line while a backslash ends the one before -- up to
+      // the end of its -e piece, where `ends` says BSD sed stops it (#631)
       for (;;) {
         const line = rest();
-        if (/\\*$/.exec(line)[0].length % 2 === 0 || i >= n) break;
+        if (/\\*$/.exec(line)[0].length % 2 === 0 || i >= n || ends?.has(i)) break;
         i++;
       }
     } else if (c === ":" || "btT".includes(c)) label();
@@ -4555,6 +4597,13 @@ function gnuSedReading(args, anywhere) {
  * file or runs a command by -- every word of the command as an unknown
  * program's (#556). A script with none of the three makes no sed write,
  * however that sed reads it, so the files it is handed are read.
+ *
+ * #631 -- a script in several -e pieces is read twice over: joined by
+ * newlines with text running on across a boundary, and with the text of
+ * `a`, `i` and `c` ending where its piece ends (readSedScript's `ends`). And
+ * beside a script file the pieces are judged as an unread script's words as
+ * well, readable or not, since the file's last line can leave open what a
+ * piece closes.
  */
 function sedTargets(args, ctx, out, add) {
   const name = (raw) => {
@@ -4574,28 +4623,42 @@ function sedTargets(args, ctx, out, add) {
       else spelled(one, out, add, true);
     }
   };
-  const texts = new Set();
+  // each reading's script as the pieces it came in (#631): two readings may join to one text and part where a piece ends
+  const scripts = new Map();
   for (const r of sedReadings(args)) {
     const typed = r.scripts.length > 0 || r.filed;
     if (r.inplace) for (const f of typed ? r.files : r.files.slice(1)) add(f);
-    const scripts = typed ? r.scripts : r.files.slice(0, 1);
-    if (scripts.length) texts.add(scripts.join("\n"));
+    const pieces = typed ? r.scripts : r.files.slice(0, 1);
+    if (pieces.length) scripts.set(JSON.stringify([r.filed, pieces]), { pieces, filed: r.filed });
   }
   let unread = false;
-  for (const text of texts) {
+  for (const { pieces, filed } of scripts.values()) {
+    const text = pieces.join("\n");
+    // where each piece but the last ends in the joined text: the newline that stands for the boundary
+    const ends = new Set();
+    for (let k = 0, at = 0; k < pieces.length - 1; k++) {
+      at += pieces[k].length;
+      ends.add(at++);
+    }
+    // text that runs on over a boundary (GNU sed, by its manual), and text that ends at one (BSD sed, measured)
+    const cuts = ends.size ? [undefined, ends] : [undefined];
     for (const how of SED_READINGS) {
-      const read = readSedScript(text, how);
-      for (const w of read.writes) name(w);
-      for (const line of read.runs) out.push(...deeper(line, ctx));
-      if (read.blind) out.push({ deep: true, why: SED_BLIND });
-      if (read.ok) continue;
-      unread ||= /[wWe]/.test(text);
-      for (let k = 0; k < text.length; k++) {
-        if (text[k] !== "w" && text[k] !== "W") continue;
-        const e = text.indexOf("\n", k);
-        guess(text.slice(k + 1, e < 0 ? text.length : e));
+      for (const cut of cuts) {
+        const read = readSedScript(text, how, cut);
+        for (const w of read.writes) name(w);
+        for (const line of read.runs) out.push(...deeper(line, ctx));
+        if (read.blind) out.push({ deep: true, why: SED_BLIND });
+        // #631 -- beside a script file the pieces are half a script: what the file holds before one can
+        // leave a replacement open that the piece closes, and the words after it are then a `w` and its file
+        if (read.ok && !filed) continue;
+        if (!read.ok) unread ||= /[wWe]/.test(text);
+        for (let k = 0; k < text.length; k++) {
+          if (text[k] !== "w" && text[k] !== "W") continue;
+          const e = text.indexOf("\n", k);
+          guess(text.slice(k + 1, e < 0 ? text.length : e));
+        }
+        for (const word of text.split(/\s+/)) guess(word);
       }
-      for (const word of text.split(/\s+/)) guess(word);
     }
   }
   if (unread) wordTargets(args, out, add, false);
