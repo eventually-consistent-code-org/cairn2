@@ -1213,3 +1213,40 @@ describe("write guard: a comment is read only where the shell that runs the line
     expect(header).toContain('"(#533)" for the last two sentences');
   });
 });
+
+/**
+ * #616: a list assignment bash rejects (`a=( <`) hid the write on the next line,
+ * which bash still runs. shell-words.test.ts "(#616)" holds the reader against
+ * bash 3.2 and 5.3; these hold the write guard's verdicts for a read-only type.
+ */
+describe("write guard: a write under a line bash rejects and steps past is refused (#616)", () => {
+  for (const where of ["root", "nested"] as Cwd[]) {
+    it(`a write under a broken list, by a redirect operator with no target or a heredoc with no body, is refused unread (cwd: ${where})`, () => {
+      const c = at(fixture(), where);
+      const LINES = [`a=( <\ntee ${c.rel}src/x.ts`, `a=( <<<\ntee ${c.rel}src/x.ts`, `a=( <&\ntee ${c.rel}src/x.ts`, `a=( <<EOF\necho x > ${c.rel}src/x.ts\nEOF`,
+        `a=( ?(x) ) <<EOF\necho x > ${c.rel}src/x.ts\nEOF`, `x=1 a=( <\n\n  tee ${c.rel}src/x.ts`, `a=( > \\\necho x > ${c.rel}src/x.ts`,
+        `sh -c 'a=( <\ntee ${c.rel}src/x.ts'`];
+      for (const line of LINES) {
+        const r = judge(c, sh(line));
+        expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(2);
+        expect(r.stderr, line).toContain("a line its shells read differently");
+      }
+      expect(LINES.length).toBe(8);
+    });
+
+    it(`twins: everyday lists, a read with its file, arithmetic and a write outside the project pass (cwd: ${where})`, () => {
+      const c = at(fixture(), where);
+      for (const line of [`a=(x y); cat ${c.rel}seed.txt`, `a=( $(ls) ); cat ${c.rel}seed.txt`, `cat < ${c.rel}seed.txt`, `(( 1 < (2) )) && cat ${c.rel}seed.txt`,
+        "echo $(( 1 < (2) )) > /dev/null", `a=(\n x\n y\n)\ncat ${c.rel}seed.txt`, `cat <<EOF\na=( <\ntee ${c.rel}src/x.ts\nEOF`]) {
+        const r = judge(c, sh(line));
+        expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(0);
+      }
+    });
+  }
+
+  it("the header says a line a shell rejects is refused unread, and where that is asserted", () => {
+    const header = readFileSync(WRITEGUARD, "utf8").replace(/\n\s*\*/g, " ").replace(/\s+/g, " ");
+    expect(header).toContain("#616: a redirect with no file after it, and an operator or a parenthesis inside a list assignment");
+    expect(header).toContain('writeguard.test.ts "(#616)"');
+  });
+});

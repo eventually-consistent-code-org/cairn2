@@ -2863,3 +2863,248 @@ describe("seeded lines: a reset bash ran past an invisible character or a `#` it
     for (const [k, exe] of TAIL_BASHES.entries()) expect(ran[k], exe).toBeGreaterThan(COUNT / 4);
   }, 120_000);
 });
+
+/**
+ * #616 -- a new kind of gap: not two readings of a valid line, but what bash does
+ * after it rejects one. Inside a list assignment (`a=( ... )`) bash takes words
+ * only; at an operator or a parenthesis there it prints a syntax error, drops the
+ * rest of that line as typed, and runs the next line. The reader kept a redirect
+ * with no target waiting over the newline, so `a=( >` and `git reset --hard` under
+ * it read as a file named git and a command named reset. Two rules close it: a
+ * redirect with no target ends with its command, at a newline or an operator, and
+ * the line is marked unread; and an operator or a parenthesis inside a list
+ * assignment marks the line unread, since no reading of its tail is bash's (a
+ * heredoc opened there has no body, a wrapped line is not joined).
+ *
+ * Real bash decides below: /bin/bash (3.2), the bash on PATH, and Homebrew's where
+ * it is installed, each under `-c` and under `eval`, with a stand-in `git` on PATH
+ * in a temp folder. A destructive command a bash ran is one `judged` hands a
+ * guard, or the line is refused; a name the line never set may also be read as
+ * nothing, as every guard reads it (`${a[@]}` and a wrapped line).
+ */
+const BASHES_616 = [...new Set([...TAIL_BASHES, "/opt/homebrew/bin/bash"])].filter((exe) => existsSync(exe));
+const BINS_616 = BASHES_616.map((exe) => {
+  const bin = mkdtempSync(join(tmpdir(), "cairn-616-bin-"));
+  writeFileSync(join(bin, "git"), '#!/bin/sh\necho "git $*" >> "$MARK"\n');
+  chmodSync(join(bin, "git"), 0o755);
+  // the shell a line starts is the bash under test, by both names, and `cat` is the real one
+  for (const name of ["bash", "sh"]) symlinkSync(exe, join(bin, name));
+  symlinkSync("/bin/cat", join(bin, "cat"));
+  return bin;
+});
+const CWD_616 = mkdtempSync(join(tmpdir(), "cairn-616-cwd-"));
+let marks616 = 0;
+/** How many of the installed bashes' runs (`-c`, then `eval`) ran `marker` for the line, with the stand-in git. */
+function ranMarker(line: string, marker: string): number {
+  let hits = 0;
+  for (const [k, exe] of BASHES_616.entries()) {
+    for (const args of [["-c", line], ["-c", 'eval "$1"', "_", line]]) {
+      const mark = join(BINS_616[k], `ran.${marks616++}`);
+      spawnSync(exe, ["--norc", "--noprofile", ...args], {
+        cwd: CWD_616, input: "", timeout: 2000, stdio: ["pipe", "ignore", "ignore"], env: { PATH: BINS_616[k], HOME: CWD_616, MARK: mark },
+      });
+      if (existsSync(mark) && readFileSync(mark, "utf8").split("\n").includes(marker)) hits++;
+    }
+  }
+  return hits;
+}
+/** The guards' reads that miss `marker` on the line: not refused, not handed on, and not there with an unset name read as nothing. */
+function missedBy(line: string, marker: string): string[] {
+  return Object.entries(GUARD_READS).filter(([, read]) => {
+    const all = judged(line, read);
+    if (all === null || all.includes(marker)) return false;
+    return !(shellSegments(line, read) as Seg[]).some((seg) => spellWords(seg, new Map())
+      .some((r: { words: string[] }) => unwrap(r.words).words.join(" ") === marker));
+  }).map(([name]) => name);
+}
+
+describe("a line bash rejects and steps past is refused, and a redirect with no target takes none from the next line (#616)", () => {
+  const RESET = "git reset --hard";
+  const OPS = [">", "<", "<>", ">>", "2>", "&>", ">|", "<<<", "<<", ">&", "<&", "&>>"];
+  const FRONTS = ["a=(", "x=1 a=(", "declare -a a=(", "local a=(", "a+=(", "echo hi; a=(", "export a=(", "a[0]=(", "a=( x", "a=( ${a[@]}", "a=( 'x'"];
+  const GAPS = ["\n", "\n\n", "\n   "];
+
+  it("the issue's lines: every bash runs the command under the broken list, and no guard's read misses it", () => {
+    const missed: string[] = [];
+    let lines = 0;
+    for (const front of FRONTS) {
+      for (const op of front === "a=(" ? OPS : [">", "<<<"]) {
+        for (const gap of front === "a=(" && op === ">" ? GAPS : ["\n"]) {
+          for (const tail of front === "a=(" && op === ">" && gap === "\n" ? [RESET, "git push --force origin main", "git config core.hooksPath /tmp/h", "git -C . reset --hard HEAD"] : [RESET]) {
+            const line = `${front} ${op}${gap}${tail}`;
+            lines++;
+            expect(ranMarker(line, tail), JSON.stringify(line)).toBe(BASHES_616.length * 2);
+            for (const name of missedBy(line, tail)) missed.push(`${name}: ${JSON.stringify(line)}`);
+          }
+        }
+      }
+    }
+    expect(missed).toEqual([]);
+    expect(lines).toBe(37);
+  }, 120_000);
+
+  it("hostile: a wrapped line, a heredoc opened in the list, a pattern's parentheses, a later line of the list, a shell fed the line", () => {
+    const missed: string[] = [];
+    const LINES = [
+      // bash drops the rest of the line as typed: the backslash joins nothing
+      `a=( > \\\n${RESET}`, `a=( x & \\\n${RESET}`, `a=( x ; \\\n${RESET}`, `a=( ( \\\n${RESET}`,
+      // and a heredoc opened on a rejected line has no body
+      `a=( <<EOF\n${RESET}\nEOF`, `a=( x ; <<EOF\n${RESET}\nEOF`, `cat <<EOF; a=( >\n${RESET}\nEOF`,
+      // a parenthesis in the list is rejected too, whatever closes it, and the heredoc after it is no heredoc
+      `a=( ?(x) ) <<EOF\n${RESET}\nEOF`, `a=( x(N) ) <<EOF\n${RESET}\nEOF`, `a=( (x) ) <<EOF\n${RESET}\nEOF`, `a=( x | y ) <<EOF\n${RESET}\nEOF`,
+      // the operator on a later line of the list, after a quote and after a substitution
+      `a=( x\n>\n${RESET}`, `a=( 'x' >\n${RESET}`, `a=( $(echo x) >\n${RESET}`, `a=( >\n${RESET}\n)`, `a=( > #c\n${RESET}`, `a=(>\n${RESET}`,
+      // inside a function, and as the script of a shell the line starts
+      `f() { a=( >\n${RESET}\n}\nf`, `bash <<'EOF'\na=( >\n${RESET}\nEOF`, `bash -c 'a=( >\n${RESET}'`,
+      // any word that ends in `=` opens one
+      `alias a=( >\n${RESET}`, `declare -A m=( [a]= >\n${RESET}`, `a=([0]=( >\n${RESET}`,
+    ];
+    for (const line of LINES) {
+      expect(ranMarker(line, RESET), JSON.stringify(line)).toBe(BASHES_616.length * 2);
+      for (const name of missedBy(line, RESET)) missed.push(`${name}: ${JSON.stringify(line)}`);
+    }
+    expect(missed).toEqual([]);
+  }, 120_000);
+
+  it("controls: a list broken at `;`, `&&` or `|`, and a redirect that has its target, were read before and still are", () => {
+    for (const line of [`a=( ;\n${RESET}`, `a=( &&\n${RESET}`, `a=( |\n${RESET}`, `a=( >x\n${RESET}`, `a=( > x\n${RESET}`, `a=( )\n${RESET}`, `a=(x y)\n${RESET}`]) {
+      expect(ranMarker(line, RESET), JSON.stringify(line)).toBe(BASHES_616.length * 2);
+      expect(missedBy(line, RESET), JSON.stringify(line)).toEqual([]);
+    }
+  });
+
+  it("a redirect with no target never takes its target from across a newline, an operator or a group's end", () => {
+    const ENDS = ["\n", "\n\n  ", " ; ", " && ", " || ", " | ", " & "];
+    let checked = 0;
+    for (const [name, read] of Object.entries(GUARD_READS)) {
+      for (const op of OPS) {
+        for (const line of [...ENDS.map((end) => `echo x ${op}${end}git status`), `(echo x ${op}) ; git status`, `{ echo x ${op}\n}\ngit status`]) {
+          const segs = shellSegments(line, read) as Marked[];
+          const label = `${name}: ${JSON.stringify(line)}`;
+          // the next command is a command, whole
+          expect(segs.some((s) => s.words.join(" ") === "git status"), label).toBe(true);
+          // and nothing of it is the redirect's: no file written or read, no here-string, no heredoc's delimiter
+          for (const s of segs as FedSeg[]) {
+            expect([...s.redirects, ...(s.inputs ?? []), ...(s.herestrings ?? []), ...s.heredocs.map((d) => d.delim)], label).not.toContain("git");
+          }
+          expect(tooDeep(segs), label).toBe(true);
+          checked++;
+        }
+      }
+    }
+    expect(checked).toBe(3 * OPS.length * (ENDS.length + 2));
+  });
+
+  it("the marker says why, and unreadWhy carries it to a guard's refusal", () => {
+    for (const [line, why] of [
+      ["echo x >\nls", "has a redirect with no file after it, which a shell rejects, and what runs after that differs by shell"],
+      ["a=( >\nls", "has an operator or a parenthesis inside a list assignment (`name=( ... )`), which bash rejects before it runs the next line, and zsh runs nothing"],
+      ["a=( x ; y )", "has an operator or a parenthesis inside a list assignment (`name=( ... )`), which bash rejects before it runs the next line, and zsh runs nothing"],
+    ]) {
+      const budget = readBudget();
+      expect(tooDeep(shellSegments(line, { ...GUARD_READS.run, budget })), line).toBe(true);
+      expect(unreadWhy(budget), line).toBe(why);
+    }
+  });
+
+  it("twins: everyday lists, redirects and arithmetic are read as before, and none is marked", () => {
+    const TWINS = [
+      "a=(x y z)", "a=( x y z )", 'files=( "$@" )', "a=( $(ls) )", 'arr=( "${b[@]}" c )', "declare -a a=(1 2)", "a=(\n  x\n  y\n)", "a=( x # note\n y )",
+      "declare -A m=( [k]=v [j]=w )", "a+=( more )", "a=( 'x;y' \"a|b\" c\\&d )", "a=( <(ls) )", "a=() ; echo ${#a[@]}", "a=( {1..3} ~/x x=y )",
+      "local opts=( -a -b ); cmd \"${opts[@]}\"", "a=( x ) > out.txt", "a=( x ); cat <<EOF\nhi\nEOF",
+      "echo hi > out.txt", "echo hi >&2", "cmd 2>&1 | tee log", "exec 3>&-", "cat < in.txt", "cat < <(ls)", "echo x > >(cat)", "cmd &> /dev/null &",
+      "cat <<EOF\nhi\nEOF", "cat <<< hi", "echo x > \\\nout.txt", "echo x >| out.txt", "echo x 2> /dev/null; ls",
+      "(( a > (b) ))", "(( a < (b + 1) )) && echo y", "echo $(( a < (b) ))", "echo $(( (a) > (b) ))", "for ((i=0; i<3; i++)); do echo $i; done",
+      "if (( $# > 0 )); then echo y; fi", "[[ $a > $b ]] && echo y", "[[ a < b ]]", "while (( i < (n) )); do :; done", "echo $[ 1 > (0) ]",
+    ];
+    for (const [name, read] of Object.entries(GUARD_READS)) {
+      for (const line of TWINS) expect(tooDeep(shellSegments(line, read)), `${name}: ${JSON.stringify(line)}`).toBe(false);
+    }
+    expect(TWINS.length).toBe(40);
+  });
+
+  it("a runner's guess is no line of its own, and is not marked", () => {
+    for (const line of ["print(a >", "x = [1, 2] ; y = (a >", "a=( x ; y )"]) {
+      expect(tooDeep(shellSegments(line, { ...GUARD_READS.run, guess: true })), line).toBe(false);
+    }
+  });
+
+  it("the header says both rules, what is left to bash, and where each is asserted", () => {
+    const header = readFileSync(new URL("../../hooks/scripts/shell-words.mjs", import.meta.url), "utf8").replace(/\n\s*\*/g, " ").replace(/\s+/g, " ");
+    expect(header).toContain("A line a shell rejects is marked unread the same way (#616)");
+    expect(header).toContain("its target is never the first word of the next command");
+    expect(header).toContain("an operator or a parenthesis inside a list assignment");
+    expect(header).toContain('shell-words.test.ts "(#616)"');
+    expect(header).toContain("A dated claim, measured 2026-11-18 on bash 3.2.57 and 5.3.20");
+  });
+});
+
+/**
+ * The seeded differential for #616, beside the ones above: lines built from what
+ * bash may reject and step past -- a list assignment, `${a[@]}`, the case
+ * terminators, every redirect operator with no target, the extglob openers, and
+ * the reserved words -- each followed by a newline and a destructive command.
+ * Each runs in every installed bash, under `-c` and under `eval`, with a stand-in
+ * `git` on PATH in a temp folder. A command the stand-in was run with has to be in
+ * what `judged` hands a guard, or the line has to be refused. Fixed seed, fixed
+ * count. Red before the fix: the commit that added this test records the lines
+ * missed.
+ */
+describe("seeded lines: a destructive command bash ran under a line it rejected is one the reader handed on, or the line is refused (#616)", () => {
+  const SEED = 616;
+  const COUNT = 500;
+  const MARKERS = ["git reset --hard", "git reset --hard", "git push --force origin main", "git config core.hooksPath /tmp/h"];
+  const ALPHA = ["a=(", "a=(", "a+=(", "declare -a a=(", "${a[@]}", ";;&", ";&", ";;", "|&", "&>", ">|", "<>", "&>>", ">", "<", ">>", "2>", "<<<", "<<EOF", "<<",
+    "?(", "@(", "*(", "+(", "!(", ")", "(", "x", "y", " ", " ", " ", "\\", "'", '"', "#", ";", "&&", "||", "|", "&", "{", "}", "$(", "`", "case x in", "esac", "x)",
+    "[[", "]]", "((", "))", "if", "then", "fi", "for", "do", "done", "in", "function", "f()", "time", "!", "coproc", "select", "=", "[0]=", "$((", "${", "<(", ">("];
+
+  it(`seed ${SEED}, ${COUNT} lines: none is missed, and bash ran the command in enough of them to mean it`, () => {
+    // mulberry32: the same lines on every machine
+    let state = SEED;
+    const rand = () => {
+      state = (state + 0x6d2b79f5) | 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const pick = (from: string[]) => from[Math.floor(rand() * from.length)];
+    const noise = (most: number) => {
+      let s = "";
+      for (let k = Math.floor(rand() * (most + 1)); k > 0; k--) s += pick(ALPHA) + (rand() < 0.5 ? " " : "");
+      return s;
+    };
+    // each front is followed by a newline and the marker: alone, after a blank line, indented, inside the list, wrapped, around a heredoc's end
+    const TAILS = [(m: string) => `\n${m}`, (m: string) => `\n\n${m}`, (m: string) => `\n  ${m}`, (m: string) => `\n${m}\n)`, (m: string) => ` \\\n${m}`,
+      (m: string) => `\nEOF\n${m}`, (m: string) => `\n${m}\nEOF`, (m: string) => `\n)\n${m}`, (m: string) => `\nesac\n${m}`];
+    const FORMS = [
+      () => noise(4),
+      () => `a=( ${noise(3)}`,
+      () => `echo hi; ${noise(4)}`,
+      () => `${noise(2)}a=( ${noise(2)}`,
+      () => `case x in x) ${noise(3)}`,
+      () => `${pick(ALPHA)} ${pick(ALPHA)}`,
+    ];
+    const missed: string[] = [];
+    const seen = new Set<string>();
+    let ran = 0;
+    let rejected = 0;
+    for (let n = 0; n < COUNT; n++) {
+      const front = FORMS[Math.floor(rand() * FORMS.length)]();
+      const marker = pick(MARKERS);
+      const line = `${front}${TAILS[Math.floor(rand() * TAILS.length)](marker)}`;
+      if (seen.has(line)) continue;
+      seen.add(line);
+      if (ranMarker(line, marker) === 0) continue;
+      ran++;
+      if ((shellSegments(line, GUARD_READS.run) as Marked[]).some((s) => s.deep)) rejected++;
+      for (const name of missedBy(line, marker)) missed.push(`${name}: ${JSON.stringify(line)}`);
+    }
+    expect(missed).toEqual([]);
+    // a generator that made no lines, a run that stopped reaching a bash, or a stand-in that never ran would pass above forever
+    expect(BASHES_616.length).toBeGreaterThan(0);
+    expect(seen.size).toBeGreaterThan(COUNT * 0.8);
+    expect(ran).toBeGreaterThan(COUNT / 10);
+    // and so would a seed whose lines never reach the rule: some of what bash ran was refused unread
+    expect(rejected).toBeGreaterThan(5);
+  }, 240_000);
+});

@@ -5863,3 +5863,86 @@ describe("run guard: a comment is read only where the shell that runs the line r
     expect(header).toContain('shell-words.test.ts "(#533)"');
   });
 });
+
+/**
+ * #616: a list assignment bash rejects (`a=( >`) hid the command on the next
+ * line, which bash still runs. The reader marks such a line unread now, and a
+ * redirect with no target takes none from the next line (shell-words.mjs).
+ * shell-words.test.ts "(#616)" holds the reader against bash 3.2 and 5.3, with
+ * seeded lines; these hold the run guard's verdicts.
+ */
+describe("run guard: a command under a line bash rejects and steps past is refused (#616)", () => {
+  const TAILS = ["git reset --hard", "git push --force origin main", "git -C . reset --hard HEAD", "git clean -fdx"];
+  const WHY = "this line has an operator or a parenthesis inside a list assignment (`name=( ... )`), which bash rejects before it runs the next line, "
+    + "and zsh runs nothing, so what runs inside it can't be judged.";
+
+  it("the issue's lines: every redirect operator with no target in a list, every front, a blank line and an indent", () => {
+    const { proj, home, sub } = lateClose();
+    const LINES = [
+      ...[">", "<", "<>", ">>", "2>", "&>", ">|", "<<<", "<<", ">&", "<&"].map((op) => `a=( ${op}\ngit reset --hard`),
+      ...["x=1 a=( >", "declare -a a=( >", "local a=( >", "a+=( >", "echo hi; a=( >", "a=( x >", "a=(>"].map((front) => `${front}\ngit reset --hard`),
+      "a=( >\n\ngit reset --hard", "a=( >\n   git reset --hard",
+      ...TAILS.map((tail) => `a=( >\n${tail}`),
+    ];
+    for (const c of LINES) {
+      for (const cwd of [proj, sub]) {
+        const r = guard(proj, home, c, {}, cwd);
+        expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(2);
+        expect(r.stderr, c).toContain(WHY);
+      }
+    }
+    expect(LINES.length).toBe(24);
+  }, 120_000);
+
+  it("controls: a list broken at `;` or `&&`, a redirect with its target, and each command alone were refused before and still are", () => {
+    const { proj, home } = lateClose();
+    for (const c of ["a=( ;\ngit reset --hard", "a=( &&\ngit reset --hard", "a=( >x\ngit reset --hard", "a=( )\ngit reset --hard", ...TAILS]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(2);
+    }
+  });
+
+  it("hostile: a wrapped line, a heredoc opened in the list, a pattern's parentheses, an eval, a nested shell, a function", () => {
+    const { proj, home } = lateClose();
+    for (const c of ["a=( > \\\ngit reset --hard", "a=( <<EOF\ngit reset --hard\nEOF", "a=( ?(x) ) <<EOF\ngit reset --hard\nEOF",
+      "a=( x(N) ) <<EOF\ngit reset --hard\nEOF", "a=( x\n>\ngit reset --hard", "eval 'a=( >\ngit reset --hard'", "bash -c 'a=( >\ngit reset --hard'",
+      "bash <<'EOF'\na=( >\ngit reset --hard\nEOF", "f() { a=( >\ngit reset --hard\n}\nf", "echo 'a=( >\ngit reset --hard' | bash",
+      "cat <<EOF; a=( >\ngit reset --hard\nEOF"]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(2);
+    }
+  });
+
+  it("a redirect with no file after it is refused by that name, and its next line is still read", () => {
+    const { proj, home } = lateClose();
+    for (const c of ["echo x >\ngit status", "echo x > ; git status", "git status 2>", "cat <\nls"]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, c).toContain("this line has a redirect with no file after it, which a shell rejects, and what runs after that differs by shell, "
+        + "so what runs inside it can't be judged.");
+    }
+  });
+
+  it("twins: everyday lists, redirects and arithmetic pass, from the root and a nested folder", () => {
+    const { proj, home, sub } = lateClose();
+    const TWINS = ["a=(x y z); echo \"${a[@]}\"", "files=( $(ls) ); echo ${#files[@]}", "a=(\n  x\n  y\n)\ngit status", "declare -A m=( [k]=v ); git log -1",
+      "opts=( --oneline -3 ); git log \"${opts[@]}\"", "a=( x # note\n y ); git status", "a+=( more ); git status", "a=( 'x;y' \"a|b\" ) ; git status",
+      "git status > /dev/null 2>&1", "git log -1 >&2", "git status 2>&1 | head", "cat < <(git status)", "git diff > \\\nout.patch", "git status &> /dev/null",
+      "(( 1 < (2) )) && git status", "echo $(( 1 < (2) ))", "for ((i=0; i<3; i++)); do git log -1; done", "[[ a < b ]] && git status",
+      "if (( $# > 0 )); then git status; fi", "cat <<EOF\na=( >\ngit reset --hard\nEOF", "echo 'a=( >' ; git status", "git commit --allow-empty -m 'a=( > b'"];
+    for (const c of TWINS) {
+      for (const cwd of [proj, sub]) {
+        const r = guard(proj, home, c, {}, cwd);
+        expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(0);
+      }
+    }
+    expect(TWINS.length).toBe(22);
+  }, 120_000);
+
+  it("the header says a line bash rejects is refused unread, and where that is asserted", () => {
+    const header = readFileSync(RUNGUARD, "utf8").replace(/\n\s*\*/g, " ").replace(/\s+/g, " ");
+    expect(header).toContain("A line a shell rejects is refused unread too (#616)");
+    expect(header).toContain('runguard-guards.test.ts "(#616)"');
+    expect(header).toContain('shell-words.test.ts "(#616)"');
+  });
+});
