@@ -2079,7 +2079,18 @@ can't say what the shell reads (a descriptor it never opened, a
 coprocess, `exec <<< '…'; bash`), the line is refused unread
 (`runguard-guards.test.ts` and `hooks.test.ts`, "(#593)"). The commands
 inside bash 5.3's `${ cmd; }` and `${| cmd; }` are read like a `$(…)`
-(#594, same suites). A guard
+(#594, same suites). A `#` starts a comment where the shell that runs
+the line starts one, after a space, a tab, a newline or an operator
+(#533): after a carriage return, or any other invisible character bash
+keeps in the word, it is text, so `echo x`, a carriage return and
+`# ; git reset --hard` is the hard reset, and a heredoc pasted with
+CRLF line ends closes where bash closes it. A line whose shells part
+over what it means is refused unread: a `#` inside `(( ))`, a `[[ ]]`
+or a pattern's parentheses, a `#` right after a character that is a
+blank under some locale, and a NUL. An ordinary line ending in a
+carriage return (`git status`, `ls`) still passes (asserted by
+`shell-words.test.ts`, `runguard-guards.test.ts`, `writeguard.test.ts`
+and `hooks.test.ts`, "(#533)", the first against real bash and zsh). A guard
 that breaks lets the command through rather than blocking work.
 
 It judges git by **effect**, not by a list of spellings. Every git

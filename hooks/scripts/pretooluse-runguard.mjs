@@ -522,7 +522,7 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { defaultBranches, projectKey, readShipGateStamp, shipGateMismatch, worktreeKey } from "./lib.mjs";
 import {
   MAX_NEST, RUNNER_HOPS, SHELLS, UNREADABLE, argCommands, assignVars, commandName, evalCommandString, freshGuess,
-  fedStdin, holdsBraceList, leftOpen, lineVars, movesStdin, overBudget, pagerCommands, printedText, quoteWord, readBudget, runnerCommands,
+  fedStdin, holdsBraceList, leftOpen, lineVars, movesStdin, overBudget, pagerCommands, partedOver, printedText, quoteWord, readBudget, runnerCommands,
   scriptLines, scriptSource, seedVars, shellCommandString, shellSegments, spellWords, tooDeep, toolCommandLines, unreadWhy, unwrap,
 } from "./shell-words.mjs";
 import {
@@ -566,6 +566,19 @@ const BREAKER = await import("./breaker.mjs").catch(() => null);
  * writes (writesFile); a `< file` is read as a shell's stdin, its text the file's and not the line's.
  * A `<` in front of a process substitution, and a descriptor copied onto stdin
  * (`<&3`, `0>&3`), are kept as what feeds the command (#593, scriptLines).
+ * A word breaks at a space or a tab, and under anyWhitespace at every other
+ * whitespace character and at a character a locale makes a blank as well; a line
+ * holding one of those is read bash's way too, the word whole, and both readings
+ * are judged (#533). A `#` opens a comment only where the shell that runs the line
+ * opens one: after a carriage return, a vertical tab or a form feed it is text, as
+ * bash reads it, and a heredoc's delimiter runs through such a character, so a
+ * body pasted with CRLF line ends closes where bash closes it. Refused unread,
+ * since the shells part there: a `#` at a word start inside the parentheses of
+ * `(( ))`, of a `[[ ]]`, of a pattern or of a case arm, or inside `$[ ]`; a `#`
+ * or the end of a heredoc's delimiter right after a character past ASCII that is
+ * a blank under some locale; and a line holding a NUL, which bash drops from a
+ * script it reads. Asserted: runguard-guards.test.ts "(#533)", and against real
+ * bash and zsh by shell-words.test.ts "(#533)", the last with seeded lines.
  */
 const READ = {
   redirects: true, subshells: true, comments: true, substitutions: true, heredocs: true,
@@ -2094,6 +2107,13 @@ function refuseUnread(why) {
       `cairn run guard: this line ${why}, so what runs inside it can't be judged.`,
       "  run the commands on the line itself, or in a heredoc, and the guard can judge them.",
     ], undefined, { effect: "unread", reason: "a shell fed text the guard can't read" });
+  }
+  // #533 -- a `#`, a heredoc's delimiter or a NUL that one shell reads one way and another shell another
+  if (partedOver(READ.budget)) {
+    refuse([
+      `cairn run guard: this line ${unreadWhy(READ.budget)}, so what runs inside it can't be judged.`,
+      "  write it so every shell reads it one way -- quote the text, or put a plain space or a newline there -- and the guard can judge the line.",
+    ], undefined, { effect: "unread", reason: "a line its shells read differently" });
   }
   if (leftOpen(READ.budget)) {
     refuse([

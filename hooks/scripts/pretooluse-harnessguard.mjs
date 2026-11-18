@@ -942,7 +942,7 @@ const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
  */
 const READ = {
   redirects: true, subshells: true, substitutions: true, comments: true, continuation: true, posixEscapes: true,
-  budget: readBudget(),
+  anyWhitespace: true, budget: readBudget(), // anyWhitespace since #533: one reading for the three guards, a word broken and whole
 };
 
 // The same, for a runner's guess at its later words (#522), on the same budget.
