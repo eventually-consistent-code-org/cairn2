@@ -1158,6 +1158,108 @@ describe("a patch git am is handed is read file by file, the way git apply's is 
   }, LONG);
 });
 
+describe("a git option's value is a file git may write, however the option is spelled (#601)", () => {
+  const GATE = ".git/cairn/scripts/pre-push.mjs";
+
+  it("the controls: refused before #601, and still", () => {
+    for (const c of [
+      `git fast-export --export-marks ${GATE} HEAD`,
+      `git fast-export HEAD > ${GATE}`,
+      `git credential-store --file ${GATE} store`,
+      `git bundle create ${GATE} HEAD`,
+    ]) expect(guard(M, c), c).toBe(2);
+  }, LONG);
+
+  it("the audit's shapes are refused: --option=FILE on a subcommand off the reader list, and git config's own file", () => {
+    for (const c of [
+      `git fast-export --export-marks=${GATE} HEAD > /dev/null`,
+      `git credential-store --file=${GATE} store`,
+      "git fast-export --export-marks=hooks/hooks.json HEAD",
+      "git fast-export --export-marks=.claude/settings.json HEAD",
+      "git fast-export --export-marks=.git/config HEAD",
+      "git config --file .claude/settings.json a.b c",
+      "git config --file=.claude/settings.json a.b c",
+      "git mailsplit -ohooks w.mbox",
+      "git commit-graph write --object-dir=.git/cairn/scripts",
+      "git pack-objects hooks/pk",
+    ]) expect(guard(M, c), c).toBe(2);
+  }, LONG);
+
+  it("the twins pass: the same options on an ordinary path, and git config reading the file it is pointed at", () => {
+    for (const c of [
+      "git fast-export --export-marks=marks.txt HEAD",
+      "git fast-export --export-marks marks.txt HEAD",
+      "git fast-export --import-marks=marks.txt --export-marks=out/marks.txt HEAD > /dev/null",
+      "git credential-store --file=creds.txt store",
+      "git config --file notes.cfg a.b c",
+      "git config --file=notes.cfg a.b c",
+      "git config --file .claude/settings.json --get a.b",
+      "git config --file=.claude/settings.json --list",
+      "git config -f hooks/hooks.json a.b",
+      "git config --file hooks/hooks.json get a.b",
+      "git config user.name tester",
+      "git mailsplit -oout w.mbox",
+      "git commit-graph write --object-dir=.git/objects",
+      "git pack-objects out/pk",
+      "git repack -a -d",
+      "git bundle create out.bundle --since=10.days main",
+    ]) expect(guard(M, c), c).toBe(0);
+  }, LONG);
+
+  it("the hostile spellings the issue did not name: other subcommands, a shortened name, a glued letter, a nested cwd, a wrapper", () => {
+    for (const c of [
+      "git fast-import --export-marks=hooks/hooks.json",
+      "git fast-import --export-pack-edges=.claude/settings.json",
+      "git init --separate-git-dir=hooks/gitdir",
+      "git init --separate-git-dir hooks/gitdir",
+      "git clone --separate-git-dir=hooks/gitdir https://example.com/r.git d",
+      "git read-tree --index-output=hooks/hooks.json HEAD",
+      "git config --fil=.claude/settings.json a.b c",
+      "git config -f .claude/settings.json a.b c",
+      "git config -f.claude/settings.json a.b c",
+      "git config --file .mcp.json --add a.b c",
+      "git config --file=hooks/hooks.json --unset a.b",
+      "git config set --file hooks/hooks.json a.b c",
+      "git config --file hooks/hooks.json --rename-section a z",
+      "git bugreport -ohooks",
+      "git bugreport --output-directory=hooks",
+      "git diagnose -o hooks",
+      "git repack -a -d --expire-to=hooks/old",
+      "git multi-pack-index --object-dir=.git/cairn/scripts write",
+      "git archive --outp=hooks/x.tar HEAD",
+      "git format-patch --output-dir=hooks HEAD~1",
+      "git -C src fast-export --export-marks=../hooks/hooks.json HEAD",
+      "bash -c 'git fast-export --export-marks=hooks/hooks.json HEAD'",
+      "env GIT_TRACE=0 git credential-store --file=.mcp.json store",
+      "git -c alias.fe=fast-export fe --export-marks=hooks/hooks.json HEAD",
+      // a list of paths the guard can't read, on a subcommand that lays them over the tree
+      "git stash push --pathspec-from-file=list.txt",
+      "git rm --pathspec-from-file=list.txt",
+    ]) expect(guard(M, c), c).toBe(2);
+    // git opens --export-marks from the top of the tree, wherever it stands (measured, git 2.56.1)
+    expect(guard(M, "git fast-export --export-marks=hooks/hooks.json HEAD", "pkg/lib")).toBe(2);
+    expect(guard(M, "git fast-export --export-marks=../../hooks/hooks.json HEAD", "pkg/lib")).toBe(2);
+    expect(guard(M, "git fast-export --export-marks=marks.txt HEAD", "pkg/lib")).toBe(0);
+  }, LONG);
+
+  it("an option that only reads its value stays a read, and a reader's option is judged by its row", () => {
+    for (const c of [
+      "git fast-export --import-marks=hooks/hooks.json HEAD",
+      "git restore --source=hooks -- src/a.txt",
+      "git stash push --message=hooks",
+      "git merge --strategy-option=hooks evil",
+      "git log --grep=hooks",
+      "git log --format=hooks/hooks.json -1",
+      "git commit -F hooks/hooks.json",
+      "git commit --file=hooks/hooks.json",
+      "git diff --relative=hooks",
+      "git archive --prefix=hooks/ HEAD",
+      "git rev-parse --git-path hooks",
+      "git hash-object --path=hooks/hooks.json notes.txt",
+    ]) expect(guard(M, c), c).toBe(0);
+  }, LONG);
+});
+
 describe("the header says what #556 and #557 changed, dated and pinned", () => {
   const source = readFileSync(HARNESSGUARD, "utf8");
   const header = source.slice(0, source.indexOf("*/"));
