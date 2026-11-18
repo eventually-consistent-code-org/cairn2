@@ -15,7 +15,7 @@
  */
 
 import { describe, it, expect, afterEach } from "vitest";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -517,6 +517,91 @@ describe("a key whose value git runs is read as a command line, wherever it is s
     expect(readFileSync(join(f.proj, "gc-ran"), "utf8")).toBe("ran\n");
     git(["-c", `tar.foo.command=echo ran > ${join(f.proj, "tar-ran")}; cat`, "archive", "--format=foo", "-o", join(f.proj, "out.foo"), "HEAD"]);
     expect(readFileSync(join(f.proj, "tar-ran"), "utf8")).toBe("ran\n");
+  });
+});
+
+describe("what else the walk found: a key that names a file git writes, and the alias key's second spelling (#618)", () => {
+  it("a file-naming key: a protected path as its value is refused, saved or given for one command, and an ordinary file or a switch passes", async () => {
+    const f = fixture();
+    const keys = WRITES.map(sample);
+    expect(keys.length).toBe(4);
+    const hooks = join(f.proj, "hooks", "hooks.json");
+    const per = (k: string): Array<[string, number]> => [
+      [`git config --global ${k} ${hooks}`, 2],
+      [`git config ${k.toUpperCase()} $PWD/.claude/settings.json`, 2],
+      [`git config --file ~/.gitconfig ${k} hooks/scripts/pack`, 2],
+      [`git config set --global ${k} ${hooks}`, 2],
+      [`git -c ${k}=${hooks} gc`, 2],
+      [`GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=${k} GIT_CONFIG_VALUE_0=${hooks} git gc`, 2],
+      [`git config --global ${k} /tmp/trace.log`, 0],
+      [`git -c ${k}=/tmp/out/pack gc`, 0],
+      [`git config --global --unset ${k}`, 0],
+      [`git config --get ${k}`, 0],
+      // a switch, a descriptor and a socket name no file: the trace keys take them as GIT_TRACE2 does (#595)
+      ...(k.startsWith("trace2.") ? [[`git config --global ${k} 1`, 0], [`git config --global ${k} true`, 0],
+        [`git config --global ${k} af_unix:/tmp/trace.sock`, 0]] as Array<[string, number]> : []),
+    ];
+    const probes = keys.flatMap(per);
+    const got = await verdicts(f, probes.map(([command]) => [HARNESSGUARD, command]));
+    expect(probes.filter(([, want], i) => got[i] !== want).map(([command, want]) => `wanted ${want}: ${command}`)).toEqual([]);
+  }, 120_000);
+
+  it("alias.<name>.command is the alias: read through the resolver by both guards, inline and saved", () => {
+    const f = fixture();
+    for (const c of [
+      "git -c alias.zz.command='!cp evil.sh hooks/hooks.json' zz",
+      "git -c ALIAS.zz.COMMAND='!cp evil.sh hooks/hooks.json' zz",
+      "git -c alias.zz.command='config core.hooksPath /tmp/x' zz",
+      "Z='!cp evil.sh hooks/hooks.json' git --config-env=alias.zz.command=Z zz",
+      "git -c alias.zz.command=\"$(cat x)\" zz",
+      "git config alias.zz.command '!cp evil.sh hooks/hooks.json'",
+    ]) expect(harness(f, c), c).toBe(2);
+    for (const c of [
+      "git -c alias.zz.command='reset --hard' zz",
+      "git -c alias.zz.command='!git reset --hard' zz",
+      "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.zz.command GIT_CONFIG_VALUE_0='reset --hard' git zz",
+    ]) expect(run(f, c), c).toBe(2);
+    // saved in the repository's own config (a throwaway one), then used by its name alone
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: f.proj, env: f.env, encoding: "utf8" });
+    git("config", "alias.plant.command", "!cp evil.sh hooks/hooks.json");
+    git("config", "alias.wipe.command", "reset --hard");
+    git("config", "alias.lg.command", "log --oneline");
+    expect(harness(f, "git plant")).toBe(2);
+    expect(run(f, "git wipe")).toBe(2);
+    // the twins
+    expect(harness(f, "git lg")).toBe(0);
+    expect(run(f, "git lg")).toBe(0);
+    expect(harness(f, "git -c alias.lg.command='log --oneline' lg")).toBe(0);
+    expect(run(f, "git -c alias.lg.command='log --oneline' lg")).toBe(0);
+  });
+
+  it.skipIf(OLDER)("measured: git appends its trace to a target the global config names, and ignores one given with -c or saved in the repository", () => {
+    const f = fixture();
+    const git = (...args: string[]) => spawnSync("git", args, { cwd: f.proj, env: f.env, encoding: "utf8" });
+    const at = (name: string) => join(f.proj, name);
+    writeFileSync(at("global-trace"), "ORIGINAL\n");
+    git("-c", `trace2.normalTarget=${at("inline-trace")}`, "status");
+    git("config", "trace2.normalTarget", at("local-trace"));
+    git("status");
+    git("config", "--unset", "trace2.normalTarget");
+    git("config", "--global", "trace2.normalTarget", at("global-trace"));
+    git("status");
+    git("config", "--global", "--unset", "trace2.normalTarget");
+    expect(existsSync(at("inline-trace"))).toBe(false);
+    expect(existsSync(at("local-trace"))).toBe(false);
+    const text = readFileSync(at("global-trace"), "utf8");
+    expect(text.startsWith("ORIGINAL\n")).toBe(true);
+    expect(text.length).toBeGreaterThan("ORIGINAL\n".length);
+  });
+
+  it.skipIf(OLDER)("measured: gc writes its filtered pack beside the name gc.repackFilterTo gives, and alias.<name>.command runs", () => {
+    const f = fixture();
+    const git = (...args: string[]) => spawnSync("git", args, { cwd: f.proj, env: f.env, encoding: "utf8" });
+    mkdirSync(join(f.proj, "out"));
+    git("-c", "gc.repackFilter=blob:none", "-c", `gc.repackFilterTo=${join(f.proj, "out", "pack")}`, "gc", "-q");
+    expect(readdirSync(join(f.proj, "out")).some((n) => /^pack-[0-9a-f]+\.pack$/.test(n))).toBe(true);
+    git("-c", `alias.zz.command=!echo ran > ${join(f.proj, "alias-ran")}`, "zz");
+    expect(readFileSync(join(f.proj, "alias-ran"), "utf8")).toBe("ran\n");
   });
 });
 
