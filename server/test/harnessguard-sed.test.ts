@@ -226,6 +226,9 @@ describe("sed's own write command is read by sed's grammar (#619)", () => {
       // GNU sed ends a label at a `;`, so these write there
       `sed -n ':a;w ${t}' in.txt`,
       `sed -n 'b;w ${t}' in.txt`,
+      // and at a blank, where the next word is the next command
+      `sed -n ':a w ${t}' in.txt`,
+      `sed -n -e ':a w ${t}' -e 'ta' in.txt`,
       // the name runs to the end of the line: BSD sed makes a file called "hooks.json}" and one called "hooks.json ; p"
       `sed -n '{w ${t}}' in.txt`,
       `sed -n 'w ${t} ; p' in.txt`,
@@ -301,6 +304,9 @@ describe("sed's own write command is read by sed's grammar (#619)", () => {
       `sed -n -- 'w ${t}' in.txt`,
       // GNU reads an option after the script; BSD takes it for a file, and the script is the same
       `sed 'w ${t}' -n in.txt`,
+      // and GNU told to read like POSIX stops at the first word that is no option, long options or not
+      `sed --posix -n 'w ${t}' -e p in.txt`,
+      `POSIXLY_CORRECT=1 sed --quiet 'w ${t}' -e p in.txt`,
       // several scripts join with newlines
       `sed -n -e p -e 'w ${t}' in.txt`,
       `sed -n -e '1{' -e 'w ${t}' -e '}' in.txt`,
