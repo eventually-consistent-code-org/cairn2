@@ -32,6 +32,10 @@
  *   guard to judge (asserted: harnessguard-wrappers.test.ts "(#586)"), and
  *   for the run guard, which reads each as a line of its own (#592; asserted:
  *   runguard-effects.test.ts "(#592)", a line built from every row).
+ *   A remote address that runs a command is one of them (#632, #633): an
+ *   `ext::` address is split by the transport's own rules (extArgv), and
+ *   remoteAddresses finds one wherever an invocation spells it, the base of
+ *   a `url.<base>` key included (asserted: harnessguard-remotes.test.ts).
  *
  * removeWhen: the run guard meets its own removeWhen -- it is this
  *   module's only reader.
@@ -1002,6 +1006,16 @@ export const COMMAND_VERBS = Object.freeze([
  * list, run through a shell by archive; imap.tunnel, by imap-send (all
  * measured 2026-11-17, git 2.56.1); and instaweb.httpd, a claim from
  * git-instaweb's documentation, dated 2026-11-17, not exercised.
+ *
+ * send-email's keys under an identity (#636): `sendemail.<identity>.<key>`
+ * is read over the plain key when an identity is chosen, by --identity or a
+ * saved sendemail.identity, so each of its five command keys matches with a
+ * subsection in the middle. A claim from git-send-email's source and from
+ * `git help --config`, which prints `sendemail.<identity>.<config>`, dated
+ * 2026-11-18: send-email is a mail program and was not run. Its aliasesFile
+ * (a file it reads), smtpServerOption (words handed to the mail program) and
+ * envelopeSender (an address) carry no command and are off the list.
+ * Asserted: harnessguard-configkeys.test.ts "(#636)".
  */
 export const COMMAND_KEYS = Object.freeze([
   /^core\.(?:editor|pager|sshcommand|askpass|fsmonitor|gitproxy|alternaterefscommand)$/,
@@ -1018,9 +1032,44 @@ export const COMMAND_KEYS = Object.freeze([
   /^remote\..+\.(?:uploadpack|receivepack)$/,
   /^submodule\..+\.update$/,
   /^interactive\.difffilter$/,
-  /^sendemail\.(?:sendmailcmd|smtpserver|tocmd|cccmd|headercmd)$|^imap\.tunnel$|^instaweb\.httpd$/,
+  /^sendemail\.(?:.+\.)?(?:sendmailcmd|smtpserver|tocmd|cccmd|headercmd)$|^imap\.tunnel$|^instaweb\.httpd$/,
   /^trailer\..+\.(?:command|cmd)$/,
 ]);
+
+/**
+ * The sections of git's own config (#635), in lower case: every section
+ * `git help --config` documents (git 2.56.1, read 2026-11-18). A key in any
+ * other section belongs to another tool -- git-lfs, git-flow, whatever
+ * git-<tool> on PATH reads -- and that set is open: nobody can list the keys
+ * such a tool runs. So the rule is the section's and not a key's: the value
+ * of a key outside these sections is read as a command line wherever it is
+ * set, as a COMMAND_KEYS key's is, and an ordinary value (`true`, a URL, a
+ * number) read that way writes nothing and passes. A section git reads but
+ * does not document (svn, a tool git ships as a script) is read the same,
+ * which costs a reading and never a miss. Held to the installed git by
+ * harnessguard-configkeys.test.ts "(#635)": a section a newer git documents
+ * fails the test until it is added here.
+ */
+export const OWN_SECTIONS = Object.freeze(["add", "advice", "alias", "am", "apply", "attr", "author", "bitmappseudomerge",
+  "blame", "branch", "browser", "bundle", "checkout", "clean", "clone", "color", "column", "commit", "commitgraph",
+  "committer", "completion", "core", "credential", "credentialcache", "credentialstore", "diff", "difftool",
+  "extensions", "fastimport", "feature", "fetch", "filter", "format", "fsck", "fsmonitor", "gc", "gitcvs", "gitweb",
+  "gpg", "grep", "gui", "guitool", "help", "hook", "http", "i18n", "imap", "include", "includeif", "index", "init",
+  "instaweb", "interactive", "log", "lsrefs", "mailinfo", "mailmap", "maintenance", "man", "merge", "mergetool",
+  "notes", "pack", "pager", "pretty", "promisor", "protocol", "pull", "push", "rebase", "receive", "reftable",
+  "remote", "remotes", "repack", "replay", "rerere", "revert", "safe", "sendemail", "sequence", "showbranch",
+  "sideband", "sparse", "splitindex", "ssh", "stash", "status", "submodule", "tag", "tar", "trace2", "trailer",
+  "transfer", "uploadarchive", "uploadpack", "uploadpackfilter", "url", "user", "versionsort", "web", "worktree"]);
+
+/** True for a config key in a section that is not git's own (#635), in any letter case; a word with no section is no key. */
+export function foreignKey(key) {
+  const k = String(key);
+  const dot = k.indexOf(".");
+  return dot > 0 && !OWN_SECTIONS.includes(k.slice(0, dot).toLowerCase());
+}
+
+/** True for a config key whose value is read as a command line: one git runs (#586), or any key of another tool's section (#635). */
+export const readAsCommand = (key) => runsCommand(key) || foreignKey(key);
 
 /** True for a config key whose value git runs as a command (#586), in any letter case. */
 export function runsCommand(key) {
@@ -1107,7 +1156,8 @@ function carriedValues(args, { longs = [], letter = "", valued = "", joined = fa
  * COMMAND_KEYS: an option's value on the subcommand git runs, the words
  * after `bisect run` or `submodule foreach`, the value of a program-naming
  * key in `configs` (so -c, --config-env and GIT_CONFIG_COUNT alike, a `!` in
- * front taken off), and the command an `ext::` remote names. A value is
+ * front taken off) and of any key in a section that is not git's own (#635),
+ * and the command an `ext::` remote names. A value is
  * handed back whatever it holds: the reader judges it, and `true` or `npm
  * test` is judged harmless.
  */
@@ -1127,13 +1177,186 @@ export function carriedCommands(inv) {
   }
   for (const c of inv.configs) {
     const eq = c.indexOf("=");
-    if (eq > 0 && runsCommand(c.slice(0, eq))) out.push({ line: c.slice(eq + 1).replace(/^!/, "") });
+    if (eq > 0 && readAsCommand(c.slice(0, eq))) out.push({ line: c.slice(eq + 1).replace(/^!/, "") });
   }
-  for (const w of all) {
-    const ext = /^ext::([^]+)$/.exec(w);
-    if (ext) out.push({ line: ext[1] });
+  // #632, #633 -- the command an ext:: address names, wherever the invocation
+  // spells one: as the transport splits it, and as typed, the reading before #632
+  const lines = new Set();
+  for (const text of remoteAddresses(inv).ext) {
+    for (const line of extLines(text)) lines.add(line);
+    lines.add(text);
   }
+  for (const line of lines) out.push({ line });
   return out.filter((c) => (c.line === undefined ? true : c.line.trim() !== ""));
+}
+
+// Remote addresses that run a program (#632, #633)
+
+/**
+ * The remote helpers git ships (#632): an address `<helper>::<rest>` runs
+ * `git remote-<helper>`, and for any other name that is a program called
+ * git-remote-<helper> found on PATH, with no switch to turn on (measured,
+ * git 2.56.1, 2026-11-18). Of git's own, only ext runs a command the address
+ * names; fd reads descriptors the caller opened (a claim from git-remote-fd's
+ * manual, same date). Held to the installed git by
+ * harnessguard-remotes.test.ts "git's own remote helpers", which lists the
+ * git-remote-* programs in git's own folder and fails on an empty listing.
+ */
+export const OWN_HELPERS = Object.freeze(["ext", "fd", "ftp", "ftps", "http", "https"]);
+
+/** The services git asks an ext command for: a fetch, a push, an `archive --remote`. `%s` and `%S` spell the one in hand. */
+export const EXT_SERVICES = Object.freeze(["git-upload-pack", "git-receive-pack", "git-upload-archive"]);
+
+/**
+ * The words git's ext transport hands the program an address names (#632),
+ * read by its own rules (git-remote-ext's manual and builtin/remote-ext.c;
+ * measured against git 2.56.1 by harnessguard-remotes.test.ts "measured: the
+ * installed git hands a program exactly the words extArgv reads"): `text` is
+ * what follows `ext::`; one unescaped space ends a word, so two in a row
+ * make an empty one, and a tab is a character like any other; `% ` is a
+ * space inside a word, `%%` a percent sign, `%s` the service's short name
+ * and `%S` its long one; a word that starts `%G` or `%V` goes to the far
+ * end, never to the program. No shell reads any of it: a quote and a `$`
+ * are characters of the word, and `sh -c` then gets its script as one word.
+ * Null when git stops before it runs anything: any other placeholder, a
+ * `%G` or `%V` past the start of a word, a `%` ending the address.
+ */
+export function extArgv(text, service = EXT_SERVICES[0]) {
+  const short = service.replace(/^git-/, "");
+  const argv = [];
+  let i = 0;
+  while (i < text.length) {
+    let word = "";
+    let special = false;
+    let escape = false;
+    let k = i;
+    for (; k < text.length && (escape || text[k] !== " "); k++) {
+      const c = text[k];
+      if (!escape) {
+        if (c === "%") escape = true;
+        else word += c;
+        continue;
+      }
+      if (c === " " || c === "%") word += c;
+      else if (c === "s") word += short;
+      else if (c === "S") word += service;
+      else if ((c === "G" || c === "V") && k === i + 1) special = true;
+      else return null;
+      escape = false;
+    }
+    if (escape) return null;
+    if (!special) argv.push(word);
+    i = text[k] === " " ? k + 1 : k;
+  }
+  return argv;
+}
+
+/** One word as a shell line spells it so that it stays that word: single-quoted, whatever it holds. */
+const quoted = (word) => `'${String(word).replace(/'/g, "'\\''")}'`;
+
+/**
+ * An ext address as the command lines it runs (#632), one per reading of the
+ * service it may be asked for: the words extArgv gives, each quoted so the
+ * reader of the line gets exactly them -- a program and its arguments, and
+ * for `sh -c` a script it reads as a line of its own. None for an address
+ * git refuses, or one that names no program.
+ */
+export function extLines(text) {
+  const lines = new Set();
+  for (const service of EXT_SERVICES) {
+    const argv = extArgv(text, service);
+    if (argv && argv.length && argv[0] !== "") lines.add(argv.map(quoted).join(" "));
+  }
+  return [...lines];
+}
+
+/** The helper an address names, `<helper>::`, as git's transport finds it; undefined for an address with none. */
+export function addressHelper(word) {
+  const m = /^([A-Za-z0-9+.-]+)::/.exec(String(word));
+  return m ? m[1] : undefined;
+}
+
+/** True for a helper that runs a program the address or PATH names: ext in any letter case, and any git does not ship. */
+export const helperRuns = (helper) => helper.toLowerCase() === "ext" || !OWN_HELPERS.includes(helper);
+
+/**
+ * The address a `url.<base>` key rewrites onto (#633): its subsection, with
+ * the variable name (insteadOf, pushInsteadOf) taken off when the key has
+ * one, so a section named for a rename counts too. Undefined for any other
+ * key. The base may be only the start of an address -- `url.ext::.insteadOf`
+ * takes the command from the remote it rewrites (measured, git 2.56.1).
+ */
+export function urlBase(key) {
+  const m = /^url\.([^]+)$/i.exec(String(key));
+  return m ? m[1].replace(/\.(?:push)?insteadof$/i, "") : undefined;
+}
+
+// The keys whose value is a remote's address, or names the remote a command goes to.
+const ADDRESS_KEYS = /^(?:remote\..+\.(?:push)?url|submodule\..+\.url|branch\..+\.(?:push)?remote|remote\.pushdefault)$/i;
+
+// The subcommands whose bare words may be a remote's address.
+const ADDRESS_SUBS = new Set(["fetch", "pull", "push", "clone", "ls-remote", "fetch-pack", "send-pack", "remote",
+  "submodule", "archive", "bundle", "request-pull"]);
+
+/**
+ * Every remote address one invocation spells that may run a program (#632,
+ * #633), wherever an address can come from:
+ *   ext      the text after `ext::` (any letter case) of every word, of an
+ *            option's `=value`, of every value its config gives (-c,
+ *            --config-env, GIT_CONFIG_COUNT), and of every `url.<base>` key,
+ *            typed as a word or given as config
+ *   bases    each `url.<base>` key whose base names a helper that runs a
+ *            program, as { key, helper, typed } -- `typed` for one that is a
+ *            word of the line (`git config <key> ...`, a clone's -c), where
+ *            only the caller knows whether the line saves or reads it
+ *   helpers  each address on a road one travels -- a bare word or `=value`
+ *            of fetch, pull, push, clone, ls-remote, remote, submodule,
+ *            archive and kin, the value of an address key in its config, a
+ *            bare word of `git config` beside one -- that names a helper git
+ *            does not ship, as { word, helper }
+ *   unread   an address key whose value the invocation could not read
+ * A `::` anywhere else (`git grep std::string`, a commit message) is no
+ * address. Pure: what a helper does is the caller's to judge.
+ */
+export function remoteAddresses(inv) {
+  const out = { ext: [], bases: [], helpers: [], unread: [] };
+  const ext = (text) => {
+    if (/^ext::/i.test(text)) out.ext.push(text.slice(5));
+  };
+  const base = (key, typed) => {
+    const b = urlBase(key);
+    if (b === undefined) return;
+    ext(b);
+    const helper = addressHelper(b);
+    if (helper !== undefined && helperRuns(helper)) out.bases.push({ key, helper, typed });
+  };
+  const road = (word) => {
+    const helper = addressHelper(word);
+    if (helper !== undefined && helper !== "ext" && helperRuns(helper)) out.helpers.push({ word, helper });
+  };
+  const words = [...inv.args, ...inv.paths];
+  const keyed = inv.sub === "config" && words.some((w) => ADDRESS_KEYS.test(w));
+  for (const w of words) {
+    const eq = w.startsWith("-") ? w.indexOf("=") : -1;
+    const value = eq > 0 ? w.slice(eq + 1) : w.startsWith("-") ? null : w;
+    ext(w);
+    if (eq > 0) ext(value);
+    base(w, true);
+    if (value !== null && (ADDRESS_SUBS.has(inv.sub) || keyed)) road(value);
+  }
+  for (const c of inv.configs) {
+    const eq = c.indexOf("=");
+    const key = eq < 0 ? c : c.slice(0, eq);
+    base(key, false);
+    if (eq < 0) continue;
+    ext(c.slice(eq + 1));
+    if (ADDRESS_KEYS.test(key)) road(c.slice(eq + 1));
+  }
+  for (const u of inv.unread ?? []) {
+    base(u.key, false);
+    if (ADDRESS_KEYS.test(u.key)) out.unread.push(u.from);
+  }
+  return out;
 }
 
 // Side doors to the push action (#483)
