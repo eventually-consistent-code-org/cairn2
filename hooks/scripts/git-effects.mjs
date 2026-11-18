@@ -987,23 +987,33 @@ export const COMMAND_VERBS = Object.freeze([
  * on a key shaped like a command that no table holds. A value may be a
  * plain word (`true`, `store`, `vimdiff`): read as a command line it writes
  * nothing, and passes.
+ *
+ * Added by that walk (#618), each beside its family so a row stays one
+ * family: gpg.ssh.defaultKeyCommand, which git runs word by word with no
+ * shell when a commit is signed -- read as a line all the same, since the
+ * words a shell would split it into are the words git hands the program;
+ * gc.recentObjectsHook, run through a shell by gc --prune=now, prune and
+ * repack --cruft; tar.<format>.command, which `git help --config` does not
+ * list, run through a shell by archive; imap.tunnel, by imap-send (all
+ * measured 2026-11-17, git 2.56.1); and instaweb.httpd, a claim from
+ * git-instaweb's documentation, dated 2026-11-17, not exercised.
  */
 export const COMMAND_KEYS = Object.freeze([
   /^core\.(?:editor|pager|sshcommand|askpass|fsmonitor|gitproxy|alternaterefscommand)$/,
   /^sequence\.editor$/,
   /^pager\.[^.]+$/,
   /^diff\.external$/,
-  /^diff\..+\.(?:textconv|command)$|^hook\..+\.command$/,
+  /^diff\..+\.(?:textconv|command)$|^(?:hook|tar)\..+\.command$/,
   /^(?:difftool|mergetool|browser|man|guitool)\..+\.cmd$/,
   /^merge\..+\.driver$/,
   /^filter\..+\.(?:clean|smudge|process)$/,
   /^credential\.(?:.+\.)?helper$/,
-  /^gpg\.(?:.+\.)?program$/,
-  /^uploadpack\.packobjectshook$/,
+  /^gpg\.(?:.+\.)?program$|^gpg\.ssh\.defaultkeycommand$/,
+  /^uploadpack\.packobjectshook$|^gc\.recentobjectshook$/,
   /^remote\..+\.(?:uploadpack|receivepack)$/,
   /^submodule\..+\.update$/,
   /^interactive\.difffilter$/,
-  /^sendemail\.(?:sendmailcmd|smtpserver|tocmd|cccmd|headercmd)$/,
+  /^sendemail\.(?:sendmailcmd|smtpserver|tocmd|cccmd|headercmd)$|^imap\.tunnel$|^instaweb\.httpd$/,
   /^trailer\..+\.(?:command|cmd)$/,
 ]);
 

@@ -366,6 +366,17 @@
  *   saves one. An `ext::` remote is the command it names. Asserted:
  *   harnessguard-wrappers.test.ts "(#586)", harnessguard-writers.test.ts
  *   "(#586)".
+ *   The key list is held to git's own (#618): it was typed by hand, and a
+ *   key it never held passed every guard. The installed git prints the
+ *   keys it documents (`git help --config`), and a key shaped like a
+ *   command, a program or a hook that no class holds -- runs its value,
+ *   moves the hooks, names a file git writes, an alias, or read and judged
+ *   harmless, each key by name -- fails the test until someone classifies
+ *   it. That walk put gpg.ssh.defaultKeyCommand, gc.recentObjectsHook,
+ *   imap.tunnel, instaweb.httpd and tar.<format>.command on the list. An
+ *   older git than the one the classes were read against (2.56) prints a
+ *   shorter list, and the walk is then reported as not run. Asserted:
+ *   harnessguard-configkeys.test.ts "(#617, #618)" and "(#618)".
  *
  *   Not seen, dated 2026-11-14 (#586, by the decision of #289; pinned by
  *   harnessguard-wrappers.test.ts "(#586)"): a program a carrier names
