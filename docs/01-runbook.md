@@ -2341,6 +2341,11 @@ Claude settings (`~/.claude/settings.json` and `settings.local.json`).
 The folder git runs its hooks from is on that list too — `core.hooksPath`
 when set, else `.git/hooks` — because a hook planted there runs at your
 next checkout or commit, in every worktree, as you (#353).
+Since git 2.54 a hook can also live in git's config with no file at all
+(`hook.<name>.command`, run at the event `hook.<name>.event` names), so
+setting any key of the `hook` section is refused like moving the folder,
+and so is that section written into a git config file as text (#617,
+asserted by `harnessguard-configkeys.test.ts`).
 An agent that can rewrite its own hooks can switch off every other
 control in one edit, so the Edit, Write and NotebookEdit tools are
 refused on those paths, and so is any Bash line or known MCP tool shape
@@ -2380,7 +2385,12 @@ passes; `find -delete` or `-exec` over them; paths piped into
 (`git rebase --exec`, `git bisect run`, `git submodule foreach`,
 `git -c core.editor=…`, a `git config core.editor …` that saves one,
 #586), read as a line of its own, so `git rebase --exec 'npm test'`
-passes and one that spells a protected write is refused; the file
+passes and one that spells a protected write is refused — the list of
+such keys is checked against the installed git's own (`git help
+--config`), so a key shaped like a command that nobody has classified
+fails `harnessguard-configkeys.test.ts` (#618); a config key whose value
+names a file git writes (a `trace2` target, `gc.repackFilterTo`), judged
+as that write; the file
 sed's own script writes (`w file`, the `w` flag of `s`), read by sed's
 grammar in whatever delimiter, address or group it is spelled, under
 both BSD's and GNU's reading of the options (#619, asserted by
