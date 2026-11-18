@@ -65,6 +65,10 @@ const RUNS = [
 const RUNS_UNLISTED = [
   "tar.<format>.command", "sendemail.sendmailCmd", "sendemail.smtpServer", "filter.<driver>.process",
   "remote.<name>.uploadpack", "remote.<name>.receivepack", "credential.<url>.helper",
+  // #636 -- send-email reads `sendemail.<identity>.<key>` over the plain key when an identity is chosen
+  // (git help --config prints the family as `sendemail.<identity>.<config>`; send-email itself was never run)
+  "sendemail.<identity>.sendmailCmd", "sendemail.<identity>.smtpServer", "sendemail.<identity>.toCmd",
+  "sendemail.<identity>.ccCmd", "sendemail.<identity>.headerCmd",
 ];
 
 /** Setting the key is a change to where git finds its hooks: refused whatever the value, in any scope. */
@@ -518,6 +522,57 @@ describe("a key whose value git runs is read as a command line, wherever it is s
     git(["-c", `tar.foo.command=echo ran > ${join(f.proj, "tar-ran")}; cat`, "archive", "--format=foo", "-o", join(f.proj, "out.foo"), "HEAD"]);
     expect(readFileSync(join(f.proj, "tar-ran"), "utf8")).toBe("ran\n");
   });
+});
+
+describe("send-email's per-identity keys are the plain keys under another name (#636)", () => {
+  const PLANT = "cp evil.sh .git/hooks/pre-commit";
+  const KEYS = ["sendmailCmd", "smtpServer", "toCmd", "ccCmd", "headerCmd"];
+
+  it("git documents the per-identity family, so the plain keys are not the whole of it", () => {
+    expect(gitKeys()).toContain("sendemail.<identity>.<config>");
+  });
+
+  it("every command key of send-email is read as a command line under an identity, given inline and saved, by both guards", async () => {
+    const f = fixture();
+    const per = (name: string): Array<[string, string, number]> => [
+      [HARNESSGUARD, `git -c sendemail.x.${name}='rm -rf .git/hooks' send-email --identity=x --to=a@b.invalid -1`, 2],
+      [HARNESSGUARD, `git config sendemail.x.${name} '${PLANT}'`, 2],
+      [HARNESSGUARD, `git config --global SENDEMAIL.work.${name.toUpperCase()} '${PLANT}'`, 2],
+      [HARNESSGUARD, `git config set sendemail.a.b.${name} '${PLANT}'`, 2],
+      [HARNESSGUARD, `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=sendemail.x.${name} GIT_CONFIG_VALUE_0='${PLANT}' git send-email -1`, 2],
+      [RUNGUARD, `git -c sendemail.x.${name}='git reset --hard' send-email --identity=x -1`, 2],
+      // the controls the issue names, and the everyday values
+      [HARNESSGUARD, `git -c sendemail.${name}='rm -rf .git/hooks' send-email --to=a@b.invalid -1`, 2],
+      [HARNESSGUARD, `git config sendemail.${name} '${PLANT}'`, 2],
+      [HARNESSGUARD, `git config sendemail.work.${name} smtp.example.com`, 0],
+      [HARNESSGUARD, `git config sendemail.work.${name} /usr/sbin/sendmail`, 0],
+      [RUNGUARD, `git -c sendemail.work.${name}=smtp.example.com send-email -1`, 0],
+    ];
+    const probes = KEYS.flatMap(per);
+    expect(probes.length).toBe(55);
+    const got = await verdicts(f, probes.map(([script, command]) => [script, command]));
+    const wrong = probes.filter(([, , want], i) => got[i] !== want)
+      .map(([script, command, want]) => `${script === RUNGUARD ? "run" : "harness"} guard, wanted ${want}: ${command}`);
+    expect(wrong).toEqual([]);
+    for (const k of KEYS) expect(runsCommand(`sendemail.x.${k}`), k).toBe(true);
+  }, 300_000);
+
+  it("the identity's keys that carry no command stay ordinary configuration", async () => {
+    const f = fixture();
+    // an address book git reads, words handed to the mail program, an address, a number, a name
+    const lines = [
+      "git config sendemail.work.aliasesFile ~/.mutt/aliases",
+      "git config sendemail.work.smtpServerOption -oi",
+      "git config sendemail.work.envelopeSender auto",
+      "git config sendemail.work.smtpServerPort 587",
+      "git config sendemail.work.smtpUser me@example.com",
+      "git config sendemail.work.from 'Me <me@example.com>'",
+      "git config sendemail.identity work",
+    ];
+    const got = await verdicts(f, lines.flatMap((c) => [[HARNESSGUARD, c], [RUNGUARD, c]] as Array<[string, string]>));
+    expect(lines.filter((_, i) => got[2 * i] !== 0 || got[2 * i + 1] !== 0)).toEqual([]);
+    for (const k of ["aliasesFile", "smtpServerOption", "envelopeSender"]) expect(runsCommand(`sendemail.x.${k}`), k).toBe(false);
+  }, 120_000);
 });
 
 describe("what else the walk found: a key that names a file git writes, and the alias key's second spelling (#618)", () => {
