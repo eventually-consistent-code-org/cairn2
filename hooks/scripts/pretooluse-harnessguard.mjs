@@ -638,7 +638,7 @@
  *   shell's own words ...) only reads the paths it is handed, save the file its
  *   row names: sort -o, uniq's second file, less -o, jq --output-file. sed and
  *   awk are read by their script: `w file`, `s///w file`, `print > "file"`,
- *   gawk -i inplace. Any other program -- an editor, a converter, one the
+ *   gawk -i inplace (sed by its own grammar since #619, below). Any other program -- an editor, a converter, one the
  *   guard has never heard of, and what a runner or an interpreter starts, past
  *   the script it reads -- writes every protected path its words spell: the
  *   word, the value in --out=F and -oF, each part of src:dest and a,b. The
@@ -657,6 +657,37 @@
  *   node_modules from the lock already there and pass as before (#267).
  *   Asserted: harnessguard-writers.test.ts "(#556)" and
  *   harnessguard-wrappers.test.ts "(#556)".
+ *
+ *   sed's script (#619): what sed writes sits in its script, and the script
+ *   is read by sed's grammar, where a pattern stood before: addresses (a
+ *   line number, `$`, `/re/`, `\cREc` with any delimiter, `first~step`, a
+ *   pair, `addr,+N`), `!`, `{ }` groups, `;` and a newline between commands,
+ *   and each command with what follows it -- `s` and `y` with any delimiter
+ *   and an escaped one inside, the flags of `s`, the text after `a`, `i` and
+ *   `c` to the end of its line, a label, the file after `r`. The file after
+ *   `w`, `W` or the `w` flag of `s` is a write, its name running to the end
+ *   of the line, and judged cut at a `;` or `}` as well. Where BSD sed and
+ *   GNU sed read a script apart -- a label ends with its line or at a `;`,
+ *   a delimiter inside a bracket expression closes the pattern or does not
+ *   -- both readings are judged. GNU's `e` runs a command: one the script
+ *   spells is read as a line, and an `e` with nothing after it or the `e`
+ *   flag of `s`, which run what the input holds, are refused. The options
+ *   are read as each sed reads them: BSD's -i and -I take the next word,
+ *   empty or not, GNU's -i carries its suffix on itself; -e, -f and GNU's
+ *   -l take a value, several -e scripts join with newlines, and GNU reads
+ *   an option after the script. A write under either reading is refused,
+ *   and in place the files sed is handed are the writes. `gsed` is sed. A
+ *   script the reader cannot read to its end (a command it does not know, a
+ *   part that never closes, a group left open) makes sed a program the
+ *   guard cannot vouch for: every word of the command is judged as an
+ *   unknown program's (#556), with every word of the script and every
+ *   stretch of it after a `w`, so the line refuses when one of them names a
+ *   protected path and passes otherwise. Asserted:
+ *   harnessguard-sed.test.ts "(#619)", and its seeded differential, where the real sed runs each
+ *   generated script in a throwaway folder and every line that changed a
+ *   protected file there must be one the guard refused (BSD sed on macOS,
+ *   measured 2026-11-18; GNU sed's side is a claim from its manual of the
+ *   same date wherever no gsed is installed, and the test says so by name).
  *
  *   Git's working-tree writers (#557) are judged by their pathspec: checkout,
  *   restore, checkout-index (its -a and --prefix), read-tree -u --prefix,
@@ -1126,8 +1157,14 @@ const READERS = new Map([
 ]);
 // awk and its kin: a reader whose script may write (`print > "file"`).
 const AWKS = new Set(["awk", "gawk", "mawk", "nawk"]);
-// sed's `w file` command and `s///w file` flag: the file sed writes without -i.
-const SED_WRITE = /(?:^|[;{}\s\d$]|\/[gpIiMme\d]*)[wW][ \t]+([^\n;}]+)/g;
+// #619 -- sed, and GNU sed under the name Homebrew gives it. What sed writes
+// without -i sits in its script (`w file`, the `w` flag of `s`), which is read
+// by sed's grammar (readSedScript), never matched by a pattern.
+const SEDS = new Set(["sed", "gsed"]);
+// sed's commands that take nothing after them, and the ones that take a number at most
+const SED_PLAIN = "=dDgGhHnNpPxzF";
+const SED_COUNTED = "lLqQ";
+const SED_BLIND = "runs what sed's input holds as a command (GNU sed's `e`), which the guard can't read";
 // awk's `print > "file"` and `>> "file"`.
 const AWK_WRITE = />>?\s*"([^"]+)"/g;
 // An interpreter runs the first bare word it is handed as its script, which
@@ -4209,16 +4246,329 @@ function optionValues(args, names) {
 }
 
 /**
- * What sed writes without -i (#556): the file after a `w` command or a
- * `s///w` flag, in the script it is handed with -e or as its first word.
- * The files it is handed after that are read. A script in a file (-f) is
- * content the line doesn't spell.
+ * A sed script read by sed's grammar (#619), as { ok, writes, runs, blind }:
+ * the file names its `w` and `W` commands and the `w` flag of `s` write, as
+ * the text after each to the end of its line; the command lines GNU sed's
+ * `e` spells; `blind` for an `e` with nothing after it or the `e` flag of
+ * `s`, which run what the input holds; and `ok` false when the script could
+ * not be read to its end, with what was read up to there.
+ *
+ * The grammar: commands apart by `;`, a newline or blanks; in front of one an
+ * address or two -- a number, `$`, `/re/`, `\cREc` with any delimiter,
+ * `first~step`, then `,addr`, `,+N` or `,~N` -- and any number of `!`; `{`
+ * and `}` group; `s` and `y` take any character as the delimiter, a
+ * backslash taking the next character with it; `a`, `i` and `c` take text
+ * to the end of the line and of each next line a backslash carries on to;
+ * `r`, `R`, `w`, `W` and `e` take the rest of the line. The two seds part in
+ * two places, and `gnu` picks the reading: a label (`:`, `b`, `t`, `T`) runs
+ * to the end of the line, or ends at a `;` as GNU sed ends it; and BSD sed
+ * skips a bracket expression whole, so the delimiter inside one closes
+ * nothing (measured 2026-11-17 on macOS; GNU's side is a claim from its
+ * manual, dated the same day).
  */
-function sedTargets(args, add) {
-  const { opts, operands } = parseOpts(args, { short: "efl", long: ["--expression", "--file", "--line-length"] });
-  const typed = opts.filter((o) => (o.name === "-e" || o.name === "--expression") && o.value !== null).map((o) => o.value);
-  const scripts = typed.length || hasOpt(opts, "-f", "--file") ? typed : operands.slice(0, 1);
-  for (const s of scripts) for (const m of s.matchAll(SED_WRITE)) add(m[1].trim());
+function readSedScript(text, gnu) {
+  const writes = [];
+  const runs = [];
+  let blind = false;
+  let depth = 0;
+  let i = 0;
+  const n = text.length;
+  const done = (ok) => ({ ok, writes, runs, blind });
+  const lineEnd = () => {
+    const e = text.indexOf("\n", i);
+    return e < 0 ? n : e;
+  };
+  const blanks = () => {
+    while (i < n && (text[i] === " " || text[i] === "\t")) i++;
+  };
+  const digits = () => {
+    const from = i;
+    while (i < n && text[i] >= "0" && text[i] <= "9") i++;
+    return i > from;
+  };
+  // the rest of the line, for a command whose argument runs to its end
+  const rest = () => {
+    const e = lineEnd();
+    const taken = text.slice(i, e);
+    i = e;
+    return taken;
+  };
+  // a label: to the end of the line, or to the `;` or `}` GNU sed ends one at
+  const label = () => {
+    const e = lineEnd();
+    const cut = gnu ? text.slice(i, e).search(/[;}]/) : -1;
+    i = cut < 0 ? e : i + cut;
+  };
+  // one delimited part, `i` just past its opening delimiter; false when it never closes
+  const part = (d, regex) => {
+    while (i < n) {
+      const c = text[i];
+      if (c === "\\") {
+        i += 2;
+        continue;
+      }
+      if (c === "\n" && regex) return false;
+      if (regex && !gnu && c === "[") {
+        i++;
+        if (text[i] === "^") i++;
+        if (text[i] === "]") i++;
+        while (i < n && text[i] !== "]") {
+          if (text[i] === "\n") return false;
+          if (text[i] === "[" && ":.=".includes(text[i + 1] ?? " ")) {
+            const close = text.indexOf(`${text[i + 1]}]`, i + 2);
+            if (close < 0) return false;
+            i = close + 1;
+          }
+          i++;
+        }
+        i++;
+        continue;
+      }
+      i++;
+      if (c === d) return true;
+    }
+    return false;
+  };
+  // an address: 1 when one was read, 0 for none, -1 for one that never closes
+  const address = () => {
+    const c = text[i];
+    if (c === "$") {
+      i++;
+      return 1;
+    }
+    if (c >= "0" && c <= "9") {
+      digits();
+      if (text[i] === "~") {
+        i++;
+        digits();
+      }
+      return 1;
+    }
+    if (c !== "/" && c !== "\\") return 0;
+    const d = c === "/" ? "/" : text[i + 1];
+    if (d === undefined || d === "\n") return -1;
+    i += c === "/" ? 1 : 2;
+    if (!part(d, true)) return -1;
+    while (i < n && "IM".includes(text[i])) i++;
+    return 1;
+  };
+  // after a command with nothing more to read: the script ends, or a `;`, a newline, a `}` or a comment follows
+  const ended = () => {
+    blanks();
+    return i >= n || ";\n}#".includes(text[i]);
+  };
+  for (;;) {
+    while (i < n && " \t\n;".includes(text[i])) i++;
+    if (i >= n) break;
+    if (text[i] === "#") {
+      i = lineEnd();
+      continue;
+    }
+    const first = address();
+    if (first < 0) return done(false);
+    if (first > 0) {
+      blanks();
+      if (text[i] === ",") {
+        i++;
+        blanks();
+        if (text[i] === "+" || text[i] === "~") {
+          i++;
+          if (!digits()) return done(false);
+        } else if (address() <= 0) return done(false);
+      }
+    }
+    blanks();
+    while (text[i] === "!") {
+      i++;
+      blanks();
+    }
+    if (i >= n) return done(false);
+    const c = text[i++];
+    if (c === "{") depth++;
+    else if (c === "}") {
+      if (depth === 0) return done(false);
+      depth--;
+    } else if (SED_PLAIN.includes(c)) {
+      if (!ended()) return done(false);
+    } else if (SED_COUNTED.includes(c)) {
+      blanks();
+      digits();
+      if (!ended()) return done(false);
+    } else if ("aic".includes(c)) {
+      // text to the end of the line, and of each next line while a backslash ends the one before
+      for (;;) {
+        const line = rest();
+        if (/\\*$/.exec(line)[0].length % 2 === 0 || i >= n) break;
+        i++;
+      }
+    } else if (c === ":" || "btT".includes(c)) label();
+    else if (c === "r" || c === "R" || c === "v") rest();
+    else if (c === "w" || c === "W") writes.push(rest());
+    else if (c === "e") {
+      const line = rest();
+      if (line.trim()) runs.push(line);
+      else blind = true;
+    } else if (c === "s" || c === "y") {
+      const d = text[i++];
+      if (d === undefined || d === "\n" || d === "\\") return done(false);
+      if (!part(d, c === "s") || !part(d, false)) return done(false);
+      // the flags of `s`, blanks between them let by as BSD sed lets them: `w` takes the rest of the line
+      for (let f = text[i]; c === "s" && f !== undefined; f = text[i]) {
+        if ("gpIiMm0123456789 \t".includes(f)) i++;
+        else if (f === "e") {
+          blind = true;
+          i++;
+        } else if (f === "w") {
+          i++;
+          writes.push(rest());
+          break;
+        } else break;
+      }
+      if (!ended()) return done(false);
+    } else return done(false);
+  }
+  return done(depth === 0);
+}
+
+/**
+ * sed's words as each sed reads them (#619), one reading per sed, each
+ * { scripts, filed, files, inplace }: the -e scripts in order, whether a
+ * script comes from a file (-f), the words left over, and whether the files
+ * are edited in place. BSD sed (macOS: -E -a -l -n -r -s -u are flags; -e,
+ * -f, -i and -I take a value, on the letter or as the next word, -i's and
+ * -I's empty or not) stops reading options at the first word that is none,
+ * and a `--long` option is an error it stops on, so that reading is left
+ * out. GNU sed takes a suffix only on the -i itself (`-i.bak`,
+ * `--in-place=.bak`), a value for -e, -f and -l and for --expression,
+ * --file and --line-length (shortened as its parser allows), and reads an
+ * option wherever it stands, up to a `--`. A letter a sed does not know is
+ * read past as a flag: that sed refuses the line, and judging it costs
+ * nothing.
+ */
+function sedReadings(args) {
+  const readings = [];
+  const bsd = { scripts: [], filed: false, files: [], inplace: false };
+  let i = 0;
+  let long = false;
+  for (; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--") {
+      i++;
+      break;
+    }
+    if (a === "-" || !a.startsWith("-")) break;
+    if (a.startsWith("--")) long = true;
+    for (let c = 1; c < a.length; c++) {
+      if (!"efiI".includes(a[c])) continue;
+      const value = c + 1 < a.length ? a.slice(c + 1) : args[++i];
+      if (a[c] === "e") {
+        if (value !== undefined) bsd.scripts.push(value);
+      } else if (a[c] === "f") bsd.filed = true;
+      else bsd.inplace = true;
+      break;
+    }
+  }
+  bsd.files = args.slice(i);
+  if (!long) readings.push(bsd);
+  const gnu = { scripts: [], filed: false, files: [], inplace: false };
+  for (i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--") {
+      gnu.files.push(...args.slice(i + 1));
+      break;
+    }
+    if (a.startsWith("--")) {
+      const eq = a.indexOf("=");
+      const name = eq < 0 ? a : a.slice(0, eq);
+      const named = (full) => name.length > 2 && full.startsWith(name);
+      if (named("--in-place")) gnu.inplace = true;
+      else if (named("--expression")) {
+        const value = eq < 0 ? args[++i] : a.slice(eq + 1);
+        if (value !== undefined) gnu.scripts.push(value);
+      } else if (named("--file")) {
+        if (eq < 0) i++;
+        gnu.filed = true;
+      } else if (named("--line-length") && eq < 0) i++;
+      continue;
+    }
+    if (a === "-" || !a.startsWith("-")) {
+      gnu.files.push(a);
+      continue;
+    }
+    for (let c = 1; c < a.length; c++) {
+      if (a[c] === "i") {
+        gnu.inplace = true; // the rest of the word is its suffix
+        break;
+      }
+      if (!"efl".includes(a[c])) continue;
+      const value = c + 1 < a.length ? a.slice(c + 1) : args[++i];
+      if (a[c] === "e") {
+        if (value !== undefined) gnu.scripts.push(value);
+      } else if (a[c] === "f") gnu.filed = true;
+      break;
+    }
+  }
+  readings.push(gnu);
+  return readings;
+}
+
+/**
+ * What sed writes (#556, #619): the files its script's `w` commands and `w`
+ * flags name, the files it is handed when it edits in place, and whatever a
+ * command GNU sed's `e` runs writes -- under each sed's reading of the
+ * options and of the script, a write under any of them counting. The file a
+ * `w` names runs to the end of its line, blanks at its end included (BSD
+ * sed makes a file of that name), so it is judged as written, with those
+ * blanks gone, and cut at the first `;` or `}` as well. A script in a file
+ * (-f) is content the line doesn't spell. A script the reader cannot read
+ * to its end makes sed a program the guard cannot vouch for: every word of
+ * the command is judged as an unknown program's (#556), with every word of
+ * the script and every stretch of it after a `w` or `W`, so the line
+ * refuses when one of them names a protected path, and passes otherwise.
+ */
+function sedTargets(args, ctx, out, add) {
+  const name = (raw) => {
+    const from = raw.replace(/^[ \t]+/, "");
+    const cut = from.search(/[;}]/);
+    for (const one of new Set([from, from.trimEnd(), cut < 0 ? from : from.slice(0, cut).trimEnd()])) {
+      if (one !== "" && !DEVICE.test(one)) add(one);
+    }
+  };
+  // a guess at a name, in a script nobody could read: kept as the characters it is, and dropped when it can't be placed
+  const guess = (raw) => {
+    const from = raw.replace(/^[ \t]+/, "");
+    const cut = from.search(/[;}]/);
+    for (const one of new Set([from, from.trimEnd(), cut < 0 ? from : from.slice(0, cut).trimEnd()])) {
+      if (one === "" || DEVICE.test(one)) continue;
+      if (COMPUTED.test(one)) add(one);
+      else spelled(one, out, add, true);
+    }
+  };
+  const texts = new Set();
+  for (const r of sedReadings(args)) {
+    const typed = r.scripts.length > 0 || r.filed;
+    if (r.inplace) for (const f of typed ? r.files : r.files.slice(1)) add(f);
+    const scripts = typed ? r.scripts : r.files.slice(0, 1);
+    if (scripts.length) texts.add(scripts.join("\n"));
+  }
+  let unread = false;
+  for (const text of texts) {
+    for (const gnu of [false, true]) {
+      const read = readSedScript(text, gnu);
+      for (const w of read.writes) name(w);
+      for (const line of read.runs) out.push(...deeper(line, ctx));
+      if (read.blind) out.push({ deep: true, why: SED_BLIND });
+      if (read.ok) continue;
+      unread = true;
+      for (let k = 0; k < text.length; k++) {
+        if (text[k] !== "w" && text[k] !== "W") continue;
+        const e = text.indexOf("\n", k);
+        guess(text.slice(k + 1, e < 0 ? text.length : e));
+      }
+      for (const word of text.split(/\s+/)) guess(word);
+    }
+  }
+  if (unread) wordTargets(args, out, add, false);
 }
 
 /**
@@ -4597,9 +4947,11 @@ function writeTargets(seg, ctx) {
     // what lies behind it, so they are not followed through the one they make
     const maker = linkNames(cmd, args, place);
     if (maker) for (let k = mine; k < out.length; k++) out[k].maker = maker;
-  } else if ((cmd === "sed" || cmd === "perl") &&
+  } else if ((SEDS.has(cmd) || cmd === "perl") &&
       args.some((a) => /^-[A-Za-z]*i/.test(a) || a.startsWith("--in-place"))) {
     for (const o of plain(args)) add(o);
+    // #619 -- and sed's script writes what it writes, in place or not
+    if (SEDS.has(cmd)) sedTargets(typed, ctx, out, add);
   } else if (cmd === "dd") {
     for (const a of args) if (a.startsWith("of=")) add(a.slice(3));
   } else if (cmd === "curl") curlTargets(args, ctx, add);
@@ -4647,7 +4999,7 @@ function writeTargets(seg, ctx) {
   else {
     // #556 -- what the program itself writes: sed and awk by their script, a
     // reader by its row, any other by every path its words spell
-    if (cmd === "sed") sedTargets(typed, add);
+    if (SEDS.has(cmd)) sedTargets(typed, ctx, out, add);
     else if (AWKS.has(cmd)) awkTargets(typed, add);
     else {
       namedTargets(cmd, typed, args, ctx, out, add);

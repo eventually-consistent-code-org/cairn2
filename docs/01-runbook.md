@@ -2380,7 +2380,12 @@ passes; `find -delete` or `-exec` over them; paths piped into
 (`git rebase --exec`, `git bisect run`, `git submodule foreach`,
 `git -c core.editor=…`, a `git config core.editor …` that saves one,
 #586), read as a line of its own, so `git rebase --exec 'npm test'`
-passes and one that spells a protected write is refused; the file a wrapper writes itself (`time -o`, `script`'s
+passes and one that spells a protected write is refused; the file
+sed's own script writes (`w file`, the `w` flag of `s`), read by sed's
+grammar in whatever delimiter, address or group it is spelled, under
+both BSD's and GNU's reading of the options (#619, asserted by
+`harnessguard-sed.test.ts`, whose generated scripts the real sed runs in
+a throwaway folder); the file a wrapper writes itself (`time -o`, `script`'s
 typescript); and all of these inside wrappers and the same program
 runners the run guard reads through — including the off-table backstop,
 so a write behind `op run --`, `bundle exec`, `pnpm exec`, `uv run` or

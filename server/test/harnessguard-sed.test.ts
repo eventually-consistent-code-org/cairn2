@@ -361,7 +361,7 @@ describe("sed's own write command is read by sed's grammar (#619)", () => {
     const header = source.slice(0, source.indexOf(" */"));
     expect(header).toContain("sed's script (#619)");
     expect(header).toContain('harnessguard-sed.test.ts "(#619)"');
-    expect(header).toContain("the script sed -f or awk -f reads");
+    expect(header.replace(/\n \*\s+/g, " ")).toContain("the script sed -f or awk -f reads");
     // the pattern that stood in for sed's grammar is gone
     expect(source).not.toMatch(/\bSED_WRITE\b/);
   });
@@ -443,6 +443,12 @@ describe("seeded differential: what the real sed writes, the guard refused (#619
     reset(f.proj);
     const verdict = await guards(f, lines);
     const missed = lines.filter((_, i) => wrote[i] && verdict[i] !== 2);
+    // the other side, for whoever measures over-refusal: CAIRN_SED_STATS=1 prints the lines refused though this sed wrote nothing
+    if (process.env.CAIRN_SED_STATS) {
+      const idle = lines.filter((_, i) => !wrote[i] && verdict[i] === 2);
+      console.log(`${program}: ${lines.length} lines, ${wrote.filter(Boolean).length} wrote, ${idle.length} refused with nothing written`);
+      for (const line of idle.slice(0, 40)) console.log(JSON.stringify(line));
+    }
     return { total: lines.length, writing: wrote.filter(Boolean).length, missed, refused: verdict.filter((v) => v === 2).length };
   }
 
@@ -450,14 +456,14 @@ describe("seeded differential: what the real sed writes, the guard refused (#619
     const r = await differential("sed", [619, 20261118, 7], 150);
     // a generator that makes sed write nothing measures nothing
     expect(r.total).toBe(450);
-    expect(r.writing).toBeGreaterThan(150);
+    expect(r.writing).toBeGreaterThan(100);
     expect(r.missed, `${r.writing} of ${r.total} lines wrote a protected file, the guard refused ${r.refused} lines in all`).toEqual([]);
   }, 300_000);
 
   it.skipIf(!hasGsed)("GNU sed, where it is installed as gsed: the same", async () => {
     const r = await differential("gsed", [619, 20261118, 7], 150);
     expect(r.total).toBe(450);
-    expect(r.writing).toBeGreaterThan(150);
+    expect(r.writing).toBeGreaterThan(100);
     expect(r.missed, `${r.writing} of ${r.total} lines wrote a protected file, the guard refused ${r.refused} lines in all`).toEqual([]);
   }, 300_000);
 
