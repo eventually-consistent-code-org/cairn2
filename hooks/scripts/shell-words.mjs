@@ -183,6 +183,53 @@ const MAX_QUOTED = 256;
 // The characters a word ends at: a `#` right after one opens a comment.
 const WORD_BREAK = " \t\n;&|()<>";
 
+// The one byte past space and tab that an installed locale makes a blank to bash
+// (#533): a dated claim, measured 2026-11-17 on macOS 27.3 over all 288 locales,
+// bash 3.2.57 and 5.3.20 -- 0xA0, under kk_KZ.PT154, and no byte under any other;
+// zsh takes none. bash reads a line by its bytes, so under that locale it breaks a
+// word inside every character whose UTF-8 form holds the byte: a no-break space
+// (C2 A0), and an `a` with a grave too (C3 A0).
+const LOCALE_BLANK = 0x20; // 0xA0, as the six bits a UTF-8 continuation byte carries
+
+/**
+ * How many UTF-16 units the character at `i` takes when it is one some reader of
+ * the line breaks a word at and bash, in a C or UTF-8 locale, does not (#533), and
+ * 0 for any other. Two kinds. A carriage return, a vertical tab and a form feed:
+ * JavaScript's `\s` holds them, a guard's own regex or trim may too, and no shell
+ * breaks a word at one under any locale (the measurement above). And a character
+ * past ASCII that `\s` holds, or whose UTF-8 form holds the byte a locale makes a
+ * blank: bash breaks a word there under that locale and nowhere else, so what
+ * the line means there depends on who reads it.
+ */
+function oddBlank(line, i) {
+  const c = line.charCodeAt(i);
+  if (c === 0x0b || c === 0x0c || c === 0x0d) return 1;
+  if (!(c > 0x7f)) return 0;
+  const point = line.codePointAt(i);
+  const units = point > 0xffff ? 2 : 1;
+  if (units === 1 && /\s/.test(line[i])) return 1;
+  for (let rest = point, k = point < 0x800 ? 1 : point < 0x10000 ? 2 : 3; k > 0; k--, rest >>= 6) {
+    if ((rest & 0x3f) === LOCALE_BLANK) return units;
+  }
+  return 0;
+}
+
+/** True when the character right before `i` is one oddBlank counts. */
+function oddBefore(line, i) {
+  if (i < 1) return false;
+  const low = line.charCodeAt(i - 1);
+  const from = low >= 0xdc00 && low <= 0xdfff && i > 1 ? i - 2 : i - 1;
+  return oddBlank(line, from) > 0 || oddBlank(line, i - 1) > 0;
+}
+
+// What a line is refused unread for when its shells part over it (#533), as unreadWhy says it.
+const PARTED = {
+  hash: "has a `#` inside parentheses or brackets, which one shell reads as a comment and another as text",
+  after: "has a `#` right after a character that is a space under one locale and part of the word under another",
+  delim: "ends a heredoc's delimiter with a character that is a space under one locale and part of the word under another",
+  nul: "holds a NUL character, which one shell drops and another cuts a word at",
+};
+
 /**
  * Where the heredocs opened on one line of a `$(...)` end (#582's root): `docs`
  * are their delimiters in order, `from` the start of the next line. Each body
@@ -601,7 +648,23 @@ function ansiQuoted(body, stop = "'") {
  *                  so nothing in it is read; `quoted` says which.
  *   subshells      `(` and `)` end a command: `(cd x && rm y)` is a cd and
  *                  an rm. Off: they are word text.
- *   comments       an unquoted `#` at a word start comments out its line.
+ *   comments       an unquoted `#` at a word start comments out its line, where the
+ *                  shell that runs the line starts a comment (#533): after a space,
+ *                  a tab, a newline or an operator. Right after a carriage return, a
+ *                  vertical tab or a form feed bash has no word start, so the `#` is
+ *                  text and the rest of the line is read. Where shells part, the
+ *                  line is marked unread (see below): inside the parentheses of
+ *                  `(( ))`, of a `[[ ]]`, of a pattern or of a case arm, inside
+ *                  `$[ ]`, and right after a character past ASCII that a locale
+ *                  makes a blank. Held to bash and zsh by shell-words.test.ts "(#533)".
+ *                  Not seen, dated 2026-11-17 (#533, open, measured on bash 3.2.57
+ *                  and 5.3.20): an interactive bash with its comments turned off
+ *                  reads no comment at all, so `bash +O interactive_comments -ic
+ *                  'echo x # ; cmd'` runs cmd, and so does `shopt -u
+ *                  interactive_comments` on an earlier line of a `bash -i`; the
+ *                  reader takes the `#` for a comment there. And a byte only
+ *                  another platform's locale makes a blank: LOCALE_BLANK is what
+ *                  this machine's locales hold.
  *   substitutions  `$(...)` and backtick bodies, quoted or not, are run by
  *                  the shell (#257): each is split as a command line of its
  *                  own and appended after the line's segments. So are the
@@ -634,8 +697,23 @@ function ansiQuoted(body, stop = "'") {
  *   posixEscapes   inside double quotes a backslash escapes only " \ $ and
  *                  a backtick, and is text before anything else. Off: it
  *                  escapes any character.
- *   anyWhitespace  every whitespace character separates words. Off: only
- *                  space and tab do.
+ *   anyWhitespace  every whitespace character separates words, and so does a
+ *                  character whose UTF-8 form holds a byte a locale makes a blank
+ *                  (oddBlank). Off: only space and tab do. Since #270, where it
+ *                  kept the run guard's own reader as it was; what it buys is that
+ *                  no flag hides behind a character a guard's own `\s` or trim
+ *                  would drop, or one bash breaks at under another locale. bash
+ *                  breaks a word at none of them in a C or UTF-8 locale, so a line
+ *                  holding one is read that way too (`plainSpace`), and its
+ *                  segments added to the rest (#533): `a`, a carriage return and
+ *                  `b` is two words and one. Three things never follow this
+ *                  option's breaks, only bash's: where a comment starts (see
+ *                  comments), where a heredoc's delimiter ends (`<<EOF` before a
+ *                  carriage return ends at the line holding both), and a line's end.
+ *   plainSpace     only space and tab separate words, as bash reads a line in a C
+ *                  or UTF-8 locale. Set only by the reader, on a line holding a
+ *                  character anyWhitespace breaks at, whose segments it adds to
+ *                  the rest (#533; shell-words.test.ts "(#533)" "both ways").
  *   budget         one call's readBudget (#522): every read is charged to it,
  *                  a heredoc body excepted, and once it is spent a `deep`
  *                  segment stands in for whatever was left (tooDeep). Off: the
@@ -676,6 +754,17 @@ function ansiQuoted(body, stop = "'") {
  * guess (`guess`) is no line of its own and is not marked, nor is a reading only
  * another shell makes (`old`, `plainQuote`). Asserted against real bash by
  * shell-words.test.ts "(#581)", "(#582)" and "(#584)", the last with seeded lines.
+ *
+ * A line whose shells part over what it means is marked unread the same way (#533):
+ * the `deep` segment's `parted` and `budget.parted` carry a PARTED sentence to
+ * unreadWhy. Four things mark one: a `#` at a word start inside parentheses or
+ * `$[ ]` that one shell reads as arithmetic or a pattern (text) and another as a
+ * subshell (a comment); a `#` right after a character past ASCII that a locale
+ * makes a blank; a heredoc's delimiter ended by such a character; and a NUL, which
+ * bash drops from a script it reads, so `re`, a NUL and `set` runs as `reset`. A
+ * runner's guess is not marked. Asserted by shell-words.test.ts "(#533)": against
+ * every installed bash, against zsh for the forms bash and zsh part over, and
+ * against bash under kk_KZ.PT154 where that locale is installed.
  */
 export function shellSegments(command, read = {}, depth = 0) {
   const budget = read.budget ?? null;
@@ -751,6 +840,8 @@ export function shellSegments(command, read = {}, depth = 0) {
     } else if (next === "word") {
       words.push(cur);
       quotes.push(spans.length ? spans : null);
+      // #533 -- a `[[` opens a conditional and a `]]` closes it; quoted, each is a plain word
+      if (!spans.length && (cur === "[[" || cur === "]]")) cond = cur === "[[";
     }
     next = "word";
     cur = null;
@@ -795,7 +886,37 @@ export function shellSegments(command, read = {}, depth = 0) {
     inputs = [];
     feeds = [];
   };
-  const blank = read.anyWhitespace ? (c) => /\s/.test(c) : (c) => c === " " || c === "\t";
+  // #533 -- a word breaks at a space or a tab, as bash breaks it, and under anyWhitespace
+  // at every character oddBlank counts as well. A line that holds one is read bash's
+  // way too (`plainSpace`), so neither reading's words are lost.
+  const generous = Boolean(read.anyWhitespace) && !read.plainSpace;
+  let spaced = false;
+  // What the line's shells part over (#533), and the line is refused unread for: a
+  // PARTED entry. A runner's guess is no line of its own, and is not marked.
+  let apart = null;
+  const part = (what) => {
+    if (!read.guess) apart ??= what;
+  };
+  if (command.includes("\0")) part(PARTED.nul);
+  // #533 -- where a `#` at a word start is a comment to one shell and text to another:
+  // inside the parentheses of `(( ))`, of a pattern or of a `[[ ]]`, and inside `$[ ]`.
+  // `groups` holds one entry for each `(` still open, true when it is such a one;
+  // `cond` says a `[[` is open, `brackets` how many `$[` are.
+  const groups = [];
+  let cond = false;
+  let brackets = 0;
+  // True for a `(` at `i` that some shell reads as no subshell: glued to another `(`
+  // or to a word (`((`, `@(`, `x(`, but for an array's `=(`), inside `[[ ]]`, after a
+  // command's first word, or where a `case` pattern stands (after `in`, `;;`, `;&`, `;|`).
+  const patternParen = () => {
+    if (cur !== null) return !cur.endsWith("=");
+    if (command[i - 1] === "(" || cond || commandStart(words) < words.length) return true;
+    let k = i - 1;
+    while (k >= 0 && " \t\n".includes(command[k])) k--;
+    if (k > 0 && command[k - 1] === ";" && ";&|".includes(command[k])) return true;
+    // the `in` of a `case`, on this line or the one before
+    return k > 0 && command[k] === "n" && command[k - 1] === "i" && (k < 2 || WORD_BREAK.includes(command[k - 2]));
+  };
   const breaks = read.subshells ? ";&|()" : ";&|";
   // A substitution's text joins the word being read; its body is read as a command line after the line.
   // (#556: an arithmetic body is noted, so its own words read as `arith` -- a
@@ -1054,7 +1175,25 @@ export function shellSegments(command, read = {}, depth = 0) {
       continue;
     }
 
-    if (blank(c)) { pushWord(); i++; continue; }
+    if (c === " " || c === "\t") { pushWord(); i++; continue; }
+
+    // #533 -- a character only some reader breaks a word at. A heredoc's delimiter
+    // runs through it, as bash holds the word: `<<EOF` before a carriage return ends
+    // at the line `EOF` and a carriage return. Anywhere else the word breaks here in
+    // this reading, and stays whole in bash's (`plainSpace`).
+    const odd = generous ? oddBlank(command, i) : 0;
+    if (odd) {
+      if (next === "heredoc") {
+        // one a locale makes a blank ends the delimiter there, and the body somewhere else
+        if (c > "\x7f") part(PARTED.delim);
+        cur = (cur ?? "") + command.slice(i, i + odd);
+      } else {
+        spaced = true;
+        pushWord();
+      }
+      i += odd;
+      continue;
+    }
 
     if (read.redirects && (c === ">" || (c === "&" && n === ">"))) {
       // a bare number right before `>` is the descriptor, not a word
@@ -1125,6 +1264,10 @@ export function shellSegments(command, read = {}, depth = 0) {
       continue;
     }
 
+    // #533 -- which parentheses are open, and whether a shell reads each as a subshell
+    if (c === "(") groups.push(patternParen());
+    else if (c === ")") groups.pop();
+
     if (breaks.includes(c)) {
       // name the operator, and take both characters of `||` `&&` `|&`
       const pair = c + (n ?? "");
@@ -1141,11 +1284,25 @@ export function shellSegments(command, read = {}, depth = 0) {
       continue;
     }
 
+    // #533 -- a `#` at a word start opens a comment only where the shell that runs the
+    // line opens one. Right after a character only this reading breaks a word at, bash
+    // has no word start: the `#` is text, and the rest of the line still runs. After
+    // one a locale makes a blank, and inside parentheses or brackets a shell reads as
+    // arithmetic or a pattern, the shells part: the line is refused unread.
     if (read.comments && c === "#" && cur === null) {
-      const j = command.indexOf("\n", i);
-      i = j < 0 ? command.length : j;
-      continue;
+      const glued = oddBefore(command, i);
+      if (glued && command[i - 1] > "\x7f") part(PARTED.after);
+      else if (!glued && (brackets > 0 || groups.includes(true))) part(PARTED.hash);
+      if (!glued) {
+        const j = command.indexOf("\n", i);
+        i = j < 0 ? command.length : j;
+        continue;
+      }
     }
+
+    // #533 -- a `$[` opens old-style arithmetic, where zsh reads a `#` as text
+    if (c === "[" && cur !== null && command[i - 1] === "$" && command[i - 2] !== "\\") brackets++;
+    else if (c === "]" && brackets > 0) brackets--;
 
     cur = (cur ?? "") + c;
     i++;
@@ -1160,7 +1317,13 @@ export function shellSegments(command, read = {}, depth = 0) {
     if (budget) budget.open ??= unclosed;
     segs.push({ ...deepSegment(), open: unclosed });
   }
+  // #533 -- and so does one for a line whose shells part over a comment, a delimiter or a NUL
+  if (apart) {
+    if (budget) budget.parted ??= apart;
+    segs.push({ ...deepSegment(), parted: apart });
+  }
   if (pairs.over) segs.push(deepSegment());
+  if (spaced) for (const seg of shellSegments(command, { ...read, plainSpace: true }, depth)) segs.push(seg);
   if (parted) for (const seg of shellSegments(command, { ...read, plainQuote: true }, depth)) segs.push(seg);
   if (aged) for (const seg of shellSegments(command, { ...read, old: true }, depth)) segs.push(seg);
   if (banged) for (const seg of shellSegments(command, { ...read, plainBang: true }, depth)) segs.push(seg);
@@ -1276,8 +1439,19 @@ export function leftOpen(budget) {
   return Boolean(budget?.open) && !budget.over && !budget.nest;
 }
 
-/** Why a line went unread, for a guard's refusal: left open at its end, past the budget, or past the depth. */
+/**
+ * What a call's line went unread for when its shells part over it, and for nothing
+ * else (#533): a `#` one shell reads as a comment and another as text, a heredoc's
+ * delimiter ended by a character only a locale makes a blank, or a NUL. Null for
+ * any other line. A line past the budget or the depth as well is refused for that.
+ */
+export function partedOver(budget) {
+  return budget?.parted && !budget.over && !budget.nest ? budget.parted : null;
+}
+
+/** Why a line went unread, for a guard's refusal: its shells part over it, left open at its end, past the budget, or past the depth. */
 export function unreadWhy(budget) {
+  if (partedOver(budget)) return budget.parted;
   if (leftOpen(budget)) return `leaves ${budget.open} unclosed at its end`;
   return budget?.over
     ? `runs longer than the guard reads in a hook's time (${MAX_READ} characters, ${MAX_SEGMENTS} commands)`
@@ -1980,7 +2154,16 @@ function spellWord(word, spans, vars, { cap, braces, vanish = false, nest = 0 })
   const refs = expansions(word, spans);
   const assign = ASSIGNMENT.test(word);
   if (!refs.length) return { alts: [spans || assign || !braces ? [word] : braceExpand(word)], wild: false, open: false };
-  const fill = (v, dq) => (dq || assign ? v : v.split(/\s+/).join(BREAK));
+  // #533 -- an unquoted value splits where the shell splits it, at a space, a tab or
+  // a newline, and at every other whitespace character as well: both ways when they
+  // differ, so `pkg`, a carriage return and `/../hooks` is two words and the one path
+  // bash hands on. Held to bash by shell-words.test.ts "(#533)" "a variable's value".
+  const fills = (v, dq) => {
+    if (dq || assign) return [v];
+    const loose = v.split(/\s+/).join(BREAK);
+    const whole = v.split(/[ \t\n]+/).join(BREAK);
+    return loose === whole ? [loose] : [loose, whole];
+  };
   let raws = [""];
   let wild = false;
   let open = false;
@@ -2001,7 +2184,8 @@ function spellWord(word, spans, vars, { cap, braces, vanish = false, nest = 0 })
     } else if (vals === undefined && ref.def !== undefined) {
       const inner = spellWord(ref.def, null, vars, { cap, braces, vanish, nest: nest + 1 });
       wild ||= inner.wild;
-      const defs = inner.alts.map((list) => list.map((v) => fill(v, ref.dq)).join(ref.dq ? " " : BREAK));
+      const defs = [...new Set(inner.alts.flatMap((list) => [0, -1].map((way) =>
+        list.map((v) => fills(v, ref.dq).at(way)).join(ref.dq ? " " : BREAK))))];
       raws = raws.flatMap((r) => [r + text + asTyped, ...defs.map((v) => r + text + v)]);
     } else if (vals === undefined) {
       raws = raws.map((r) => r + text + asTyped);
@@ -2009,7 +2193,7 @@ function spellWord(word, spans, vars, { cap, braces, vanish = false, nest = 0 })
       wild = true;
       raws = raws.map((r) => r + text + typed);
     } else {
-      raws = raws.flatMap((r) => vals.map((v) => r + text + fill(v, ref.dq)));
+      raws = raws.flatMap((r) => vals.flatMap((v) => fills(v, ref.dq).map((filled) => r + text + filled)));
     }
     if (raws.length > cap || raws.some((r) => r.length > MAX_VALUE)) return { alts: [[word]], wild: true, open };
   }

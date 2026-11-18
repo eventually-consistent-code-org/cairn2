@@ -72,8 +72,15 @@
  *   nest past the reader's MAX_NEST, a line past its budget, MAX_READ or MAX_SEGMENTS (too costly to
  *   read inside the hook's timeout, #522), a substitution past the reader's depth,
  *   a line left open at its end (a quote, a `${` or a substitution it never
- *   closes, #584), and tee fed by xargs. Asserted: writeguard.test.ts, "a
- *   redirect inside a nested shell", and "(#584)" for the open line. A script
+ *   closes, #584), a line its shells read differently (#533: a `#` at a word
+ *   start inside the parentheses of `(( ))`, `[[ ]]`, a pattern or a case arm,
+ *   or inside `$[ ]`; a `#` or the end of a heredoc's delimiter right after a
+ *   character past ASCII that a locale makes a blank; a NUL), and tee fed by
+ *   xargs. A word is read both ways, broken at every whitespace character and
+ *   whole as bash holds it, and a `#` after a carriage return is text, as bash
+ *   reads it (#533). Asserted: writeguard.test.ts, "a
+ *   redirect inside a nested shell", "(#584)" for the open line and "(#533)"
+ *   for the last two sentences. A script
  *   a shell reads through a descriptor the line opened (`exec 3<<< '...'; sh
  *   <&3`, `0>&3`) or from the redirect of a group or a function call around
  *   it (`{ sh; } <<< '...'`) is read like a here-string of its own (#593,
@@ -161,7 +168,7 @@ import { isAbsolute, relative, resolve } from "node:path";
 import { projectRoot, projectRoots, readCairnConfig } from "./lib.mjs";
 import {
   MAX_NEST, RUNNER_HOPS, SHELLS, argCommands, assignVars, braceExpand, childVars, commandName, evalCommandString, expandAssigned, freshGuess, leftOpen, lineVars, literalHead,
-  overBudget, pagerCommands, readBudget, runnerCommands, seedVars, shellCommandString, shellReadsStdin, shellSegments, spellWords, suCommandString, tooDeep, unwrap,
+  overBudget, pagerCommands, partedOver, readBudget, runnerCommands, seedVars, shellCommandString, shellReadsStdin, shellSegments, spellWords, suCommandString, tooDeep, unwrap,
 } from "./shell-words.mjs";
 // #593 -- what a shell reads as its script, by every way the line feeds it
 import { movesStdin, stdinLines } from "./shell-words.mjs";
@@ -343,7 +350,9 @@ function shellWrites(command, cwd) {
     if (overBudget(READ.budget)) { unread("a line longer than the guard reads"); return from; }
     // #581, #582, #584 -- or one that never closes a quote, brace or substitution
     if (tooDeep(segs)) {
-      unread(leftOpen(READ.budget) ? "a line left open at its end" : "a line nested deeper than the guard reads");
+      // #533 -- or one its shells read differently: a `#` one takes for a comment, a delimiter, a NUL
+      unread(partedOver(READ.budget) ? "a line its shells read differently"
+        : leftOpen(READ.budget) ? "a line left open at its end" : "a line nested deeper than the guard reads");
       return from;
     }
     let { dirs } = from;

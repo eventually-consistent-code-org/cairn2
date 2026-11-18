@@ -9439,6 +9439,84 @@ describe("harness guard: a `{name}` before a redirect is read as the redirect's 
  * here. Only the text of a line is handed to a guard: nothing is run, and no
  * file the lines name exists.
  */
+/**
+ * #533: a comment read where the shell that runs the line reads none hid the
+ * write after it. The harness guard broke a word at a space or a tab only, so an
+ * invisible character before a `#` was already text to it; a `#` inside `(( ))`
+ * or a pattern's parentheses was a comment to it as to the other two. It reads a
+ * word both ways now, as they do (anyWhitespace in its READ). shell-words.test.ts
+ * "(#533)" holds the reader against real bash and zsh; these hold the verdicts.
+ * Every invisible character is built from its code.
+ */
+describe("harness guard: a comment is read only where the shell that runs the line reads one (#533)", () => {
+  const C = (code: number): string => String.fromCharCode(code);
+  const CR = C(0x0d);
+
+  it("a protected write after a `#` in arithmetic, a `[[ ]]` or a pattern's parentheses is refused unread, saying why", () => {
+    const p = lateCloseProject();
+    for (const front of ["(( # ));", "(( 1 # )) ;", "((# )) ;", "for (( # ; ; )) do :; done ;", "[[ x =~ ( # ) ]] ;", "shopt -s extglob\necho @( # ) ;",
+      "case x in ( # ) ;; esac ;", "[[ x == ( # ) ]] ;", "echo $[ # ] ;"]) {
+      for (const cwd of [p, join(p, "pkg", "lib")]) {
+        for (const write of LATE_WRITES(cwd === p ? "" : "../../")) {
+          const line = `${front} ${write}`;
+          const r = lateCloseJudge(p, line, cwd);
+          expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(2);
+          expect(r.stderr, line).toContain("this line has a `#` inside parentheses or brackets, which one shell reads as a comment and another as text, "
+            + "so what runs inside it can't be judged.");
+        }
+      }
+    }
+  }, 240_000);
+
+  it("controls: a protected write after an invisible character and a `#`, and after a CRLF heredoc, was refused before and still is", () => {
+    const p = lateCloseProject();
+    for (const write of LATE_WRITES("")) {
+      for (const line of [...[CR, C(0x0b), C(0x0c), C(0xa0), C(0x2028), C(0x3000), C(0xfeff)].map((ch) => `echo hi${ch}# ; ${write}`),
+        `cat <<EOF${CR}\nhi${CR}\nEOF${CR}\n${write}\nEOF`, `echo x# ; ${write}`]) {
+        const r = lateCloseJudge(p, line);
+        expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(2);
+      }
+    }
+  }, 120_000);
+
+  it("hostile: the target whole as bash holds it, a locale's blank byte gluing a command on, and a NUL bash drops", () => {
+    const p = lateCloseProject();
+    for (const line of [
+      // one word to bash: a folder named with a carriage return, climbed back out of
+      `echo x > pkg${CR}/../hooks/hooks.json`, `cp evil.sh pkg${CR}/../.git/hooks/pre-commit`,
+      // and the same path as a variable's value, which bash splits at no carriage return
+      "X=$'pkg\\r/../.git/hooks/pre-commit'; cp evil.sh $X", `cp evil.sh \${X:-pkg${CR}/../.git/hooks/pre-commit}`,
+      // under kk_KZ.PT154 bash takes byte 0xA0 for a blank: the assignment ends inside the a-grave
+      `LC_ALL=kk_KZ.PT154\nX=1${C(0xe0)}rm -rf hooks`, `LC_ALL=kk_KZ.PT154 bash -c "X=1${C(0xe0)}cp evil.sh .git/hooks/pre-commit"`,
+      "printf 'rm -rf ho\\0oks\\n' | bash",
+    ]) {
+      const r = lateCloseJudge(p, line);
+      expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(2);
+    }
+  });
+
+  it("twins: a real comment after a real space, and ordinary lines that carry a carriage return or a no-break space, pass", () => {
+    const p = lateCloseProject();
+    for (const line of ["echo x # ; rm -rf hooks", "ls # ; echo x > hooks/hooks.json", `ls${CR}\n`, `git status${CR}`, `cat hooks/hooks.json${CR}\nls${CR}\n`,
+      `cat <<EOF${CR}\nhi${CR}\nEOF${CR}\nls${CR}\n`, `cat <<EOF${CR}\nrm -rf hooks${CR}\nEOF${CR}\n`, `echo "a${C(0xa0)}b # ; rm -rf hooks"`,
+      `git commit -m "a${C(0xa0)}b"`, "(( 1 + 1 )) # ; rm -rf hooks", "x=(a b) # ; rm -rf hooks", "( # a note\nls )", `ls voil${C(0xe0)}.txt`,
+      `python3 -c "print((1, # one\n 2))"`]) {
+      for (const cwd of [p, join(p, "pkg", "lib")]) {
+        const r = lateCloseJudge(p, line, cwd);
+        expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(0);
+      }
+    }
+  }, 120_000);
+
+  it("the three guards break a word at the same characters: each READ sets anyWhitespace", () => {
+    for (const script of [HARNESSGUARD, RUNGUARD, join(SCRIPTS, "pretooluse-writeguard.mjs")]) {
+      const source = readFileSync(script, "utf8");
+      const read = source.slice(source.indexOf("\nconst READ = {"), source.indexOf("};", source.indexOf("\nconst READ = {")));
+      expect(read, basename(script)).toContain("anyWhitespace: true");
+    }
+  });
+});
+
 describe("Not seen, by decision: a variable that makes a program load code from a file passes every guard (#599)", () => {
   const WRITEGUARD = join(SCRIPTS, "pretooluse-writeguard.mjs");
   const GUARDS: Array<[string, string, Record<string, string>]> = [

@@ -696,7 +696,7 @@ describe("the write guard ships, counts toward the breaker, and fails open on it
       + "export const SHELLS = new Set();\nexport const MAX_NEST = 8;\nexport const RUNNER_HOPS = 3;\n"
       + ["childVars", "freshGuess", "leftOpen", "literalHead", "overBudget", "readBudget", "argCommands", "assignVars", "commandName", "evalCommandString", "expandAssigned", "lineVars", "pagerCommands", "runnerCommands", "seedVars",
         "shellCommandString", "shellReadsStdin", "spellWords", "suCommandString", "tooDeep", "unwrap", "braceExpand",
-        "movesStdin", "stdinLines"].map((n) => `export function ${n}() {}\n`).join(""));
+        "movesStdin", "stdinLines", "partedOver"].map((n) => `export function ${n}() {}\n`).join(""));
     const r = judge(c, sh("echo x > src/x.ts"), true, join(copy, "scripts", "pretooluse-writeguard.mjs"));
     expect(r.status).toBe(0);
     expect(r.stderr).not.toContain("broken reader");
@@ -1159,5 +1159,57 @@ describe("write guard: a `{name}` before a redirect is read as the redirect's ow
     const header = readFileSync(WRITEGUARD, "utf8").replace(/\n\s*\*/g, " ").replace(/\s+/g, " ");
     expect(header).toContain("A `{name}` right before a redirect operator is read both ways (#597)");
     expect(header).toContain('writeguard.test.ts "(#597)"');
+  });
+});
+
+/**
+ * #533: a comment read where the shell that runs the line reads none hid the
+ * write after it. shell-words.test.ts "(#533)" holds the reader against real bash
+ * and zsh; these hold the write guard's verdicts for a read-only agent type.
+ * Every invisible character is built from its code.
+ */
+describe("write guard: a comment is read only where the shell that runs the line reads one (#533)", () => {
+  const C = (code: number): string => String.fromCharCode(code);
+  const CR = C(0x0d);
+
+  for (const where of ["root", "nested"] as Cwd[]) {
+    it(`a write after an invisible character and a \`#\`, a CRLF heredoc or a \`#\` in arithmetic is refused (cwd: ${where})`, () => {
+      const c = at(fixture(), where);
+      const write = `echo x > ${c.rel}src/x.ts`;
+      for (const line of [
+        ...[CR, C(0x0b), C(0x0c), C(0xa0), C(0x2028), C(0x3000), C(0xfeff)].map((ch) => `echo x${ch}# ; ${write}`),
+        `cat <<EOF${CR}\nhi${CR}\nEOF${CR}\n${write}\nEOF`, `(( # )); ${write}`, `[[ x =~ ( # ) ]]; ${write}`, `case x in ( # ) ;; esac; ${write}`,
+        `echo $[ # ]; ${write}`, `sh -c 'echo x${CR}# ; ${write}'`,
+        // the target itself, whole as bash holds it: a folder named with a carriage return, climbed back out of
+        `echo x > ${c.rel}pkg${CR}/../src/x.ts`,
+      ]) {
+        const r = judge(c, sh(line));
+        expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(2);
+      }
+    });
+
+    it(`twins: a real comment, a quoted character, and CRLF lines that write nothing under the project pass (cwd: ${where})`, () => {
+      const c = at(fixture(), where);
+      for (const line of [`echo x # ; echo x > ${c.rel}src/x.ts`, `echo "x${CR}# ; echo x > ${c.rel}src/x.ts"`, `ls${CR}\n`, `git status${CR}`,
+        `cat <<EOF${CR}\nhi${CR}\nEOF${CR}\ncat ${c.rel}seed.txt${CR}\n`, `cat <<EOF${CR}\necho x > ${c.rel}src/x.ts${CR}\nEOF${CR}\n`,
+        `echo "a${C(0xa0)}b" > /dev/null`, "(( 1 + 1 )) # ; echo x > src/x.ts", `cat ${c.rel}seed.txt # note${CR}\n`]) {
+        const r = judge(c, sh(line));
+        expect(r.status, `${JSON.stringify(line)}\n${r.stderr}`).toBe(0);
+      }
+    });
+  }
+
+  it("a line its shells read differently is refused by that name", () => {
+    const c = at(fixture(), "root");
+    const r = judge(c, sh("(( # )); cat seed.txt"));
+    expect(r.status, r.stderr).toBe(2);
+    expect(r.stderr).toContain("a line its shells read differently");
+  });
+
+  it("the header says a word is read both ways, where a `#` is text, and where that is asserted", () => {
+    const header = readFileSync(WRITEGUARD, "utf8").replace(/\n\s*\*/g, " ").replace(/\s+/g, " ");
+    expect(header).toContain("a line its shells read differently (#533:");
+    expect(header).toContain("A word is read both ways, broken at every whitespace character and whole as bash holds it");
+    expect(header).toContain('"(#533)" for the last two sentences');
   });
 });
