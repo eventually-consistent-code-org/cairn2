@@ -377,6 +377,22 @@
  *   older git than the one the classes were read against (2.56) prints a
  *   shorter list, and the walk is then reported as not run. Asserted:
  *   harnessguard-configkeys.test.ts "(#617, #618)" and "(#618)".
+ *   Two more classes came out of the same walk. A key whose value names a
+ *   file git writes (git-effects.mjs WRITTEN_KEYS: the three trace2
+ *   targets, which the global config turns into an append to that file by
+ *   every later git command, and gc.repackFilterTo, beside which gc writes
+ *   a pack) is judged as that write, saved or given for one command; a
+ *   switch, a descriptor or a socket passes as it does in GIT_TRACE2
+ *   (#595). And an alias spelled `alias.<name>.command` is the alias,
+ *   inline and saved, to both guards (git-effects.mjs inlineAlias,
+ *   resolveAlias). What both stand on is measured by the test each run.
+ *
+ *   Not seen, dated 2026-11-18 (#618, by the decision of #506; pinned by
+ *   harnessguard-configkeys.test.ts "Not seen (#618)"): a command-carrying
+ *   or file-naming key in text written into a git config file -- only the
+ *   pointer words are read there (#465, #617), since judging every
+ *   `editor =` line would refuse daily configuration; and a key git's own
+ *   list does not print and no documentation read so far names.
  *
  *   Not seen, dated 2026-11-14 (#586, by the decision of #289; pinned by
  *   harnessguard-wrappers.test.ts "(#586)"): a program a carrier names
@@ -803,6 +819,8 @@ import {
 // #593 -- what a shell reads as its script, by every way the line feeds it
 import { fedStdin, movesStdin, scriptLines } from "./shell-words.mjs";
 import { SHELL_ALIAS, aliasWords, carriedCommands, envConfig, longNames, parseInvocation, resolveAlias, runsCommand } from "./git-effects.mjs";
+// #618 -- the config keys whose value names a file git writes
+import { writtenConfigs, writtenKey } from "./git-effects.mjs";
 import { projectRoots } from "./lib.mjs";
 import { OWNER_ONLY_KEYS, OWNER_ONLY_SAFE } from "./owner-keys.mjs";
 
@@ -3574,6 +3592,9 @@ function gitConfigTargets(rest, seg, ctx, add, out) {
   if (runsCommand(key) && keyed[1] !== undefined && !section) {
     gather(out, shellAliasTargets(keyed[1].replace(/^!/, ""), ctx.dir, ctx));
   }
+  // #618 -- a key whose value names a file git writes, saved: judged as that write
+  const written = section || keyed[1] === undefined ? undefined : writtenKey(key);
+  if (written) for (const v of keyPaths(written, keyed[1])) add(v, "write", ctx.dir);
   // a section renamed onto one holds the same key under the new name
   const onto = section && keyed[1] !== undefined ? keyed[1] : null;
   // #617 -- any key of the hook section, set, unset, removed or renamed: a
@@ -3593,6 +3614,16 @@ function gitConfigTargets(rest, seg, ctx, add, out) {
   }
   // #585 -- saved, core.worktree moves the tree every later checkout writes into
   else if (could(key, WORK_TREE_KEY)) out.push({ raw: `${key} (a git config key)`, what: WORK_TREE_WHAT });
+}
+
+/**
+ * The paths a WRITTEN_KEYS key's value names (#618): the value itself, unless
+ * it is empty, a device, or what the variable carrying the same setting
+ * takes as a switch, a descriptor or a socket (`trace2.eventTarget=1`).
+ */
+function keyPaths(row, value) {
+  const paths = row.as ? writtenPaths([`${row.as}=${value}`], []).map((x) => x.value) : value === "" ? [] : [value];
+  return paths.filter((v) => !DEVICE.test(v));
 }
 
 /**
@@ -3840,6 +3871,11 @@ function gitTargets(args, seg, ctx, add, out) {
     if (!tops.length) gather(out, shellAliasTargets(line, dir, ctx));
     for (const t of tops) gather(out, shellAliasTargets(line, dir, ctx, [`${c.top}=${t}`]));
   }
+  // #618 -- a key given for this one command that names a file git writes:
+  // judged as that write where git stands. git 2.56.1 ignores a trace2 target
+  // given this way (measured 2026-11-17); another git may not, and the key
+  // that names where gc puts a filtered pack is honoured.
+  for (const { value, row } of writtenConfigs(inv)) for (const v of keyPaths(row, value)) add(v, "write", dir);
   if (sub === SHELL_ALIAS) {
     // git hands a shell alias the words typed after it, and runs it from the top of the tree it writes into
     out.push(...shellAliasTargets([inv.shell, ...rest.map(quoteWord)].join(" "), dir, ctx, [], tree().tops.filter((t) => !isLost(t))));
@@ -3847,7 +3883,8 @@ function gitTargets(args, seg, ctx, add, out) {
   }
   // a subcommand from a stream or a substitution could be any of them; an
   // alias whose value the guard can't read could be any line
-  const aliased = sub && !GIT_BUILTINS.has(sub) && inv.unread.find((u) => u.key === "*" || fold(u.key) === `alias.${fold(sub)}`);
+  const aliased = sub && !GIT_BUILTINS.has(sub) &&
+    inv.unread.find((u) => u.key === "*" || fold(u.key) === `alias.${fold(sub)}` || fold(u.key) === `alias.${fold(sub)}.command`);
   if (STANDINS.some((m) => sub.includes(m)) || unspelled(sub, ctx) || aliased) {
     const shown = aliased ? aliased.from : sub;
     out.push({ raw: `${shown} (a git subcommand the guard can't read)`, what: HOOKS_PATH_WHAT });

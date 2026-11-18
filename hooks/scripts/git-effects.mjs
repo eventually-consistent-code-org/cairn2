@@ -438,7 +438,8 @@ export function aliasWords(value) {
 
 /**
  * The value an inline `-c alias.<name>=<value>` of `inv` gives `name`
- * (#430), as git reads it: the last one wins, the key in any letter case.
+ * (#430), as git reads it: the last one wins, the key in any letter case,
+ * in either spelling of the key (`alias.<name>`, `alias.<name>.command`).
  * Undefined when none does, or for a bare `-c alias.<name>` (git refuses
  * it as a missing value).
  */
@@ -447,7 +448,10 @@ export function inlineAlias(inv, name) {
   let found;
   for (const c of inv.configs) {
     const eq = c.indexOf("=");
-    if (eq > 0 && c.slice(0, eq).toLowerCase() === want) found = c.slice(eq + 1);
+    if (eq <= 0) continue;
+    const key = c.slice(0, eq).toLowerCase();
+    // #618 -- `alias.<name>.command` is the same alias in its subsection spelling (measured, git 2.56.1)
+    if (key === want || key === `${want}.command`) found = c.slice(eq + 1);
   }
   return found;
 }
@@ -475,7 +479,8 @@ export function resolveAlias(inv, lookup = () => undefined, builtin = () => fals
   const seen = new Set();
   while (inv.sub && !TABLED.has(inv.sub) && !builtin(inv.sub) && !seen.has(inv.sub)) {
     seen.add(inv.sub);
-    const value = inlineAlias(inv, inv.sub) ?? lookup(inv.sub);
+    // #618 -- a saved alias is asked for under both of its spellings: `alias.<name>`, then `alias.<name>.command`
+    const value = inlineAlias(inv, inv.sub) ?? lookup(inv.sub) ?? lookup(`${inv.sub}.command`);
     if (typeof value !== "string" || value === "") return inv;
     inv.alias ??= inv.sub;
     if (value.startsWith("!")) {
@@ -1021,6 +1026,45 @@ export const COMMAND_KEYS = Object.freeze([
 export function runsCommand(key) {
   const k = String(key).toLowerCase();
   return COMMAND_KEYS.some((re) => re.test(k));
+}
+
+/**
+ * The config keys whose value names a file or folder git writes (#618, found
+ * by the walk of git's key list), matched in lower case. `as` is the
+ * variable that carries the same setting (shell-words.mjs WRITTEN_VARS), so
+ * a value that is a switch, a descriptor or a socket there is one here.
+ * Measured 2026-11-17 with git 2.56.1: a trace2 target is honoured from the
+ * global and system config only, and git appends to the file it names or
+ * makes a new file in the folder; gc with gc.repackFilter writes
+ * `<value>-<hash>.pack`, .idx and .rev beside the name gc.repackFilterTo
+ * gives, from any config.
+ */
+export const WRITTEN_KEYS = Object.freeze([
+  Object.freeze({ key: /^trace2\.normaltarget$/, as: "GIT_TRACE2" }),
+  Object.freeze({ key: /^trace2\.perftarget$/, as: "GIT_TRACE2_PERF" }),
+  Object.freeze({ key: /^trace2\.eventtarget$/, as: "GIT_TRACE2_EVENT" }),
+  Object.freeze({ key: /^gc\.repackfilterto$/ }),
+]);
+
+/** The WRITTEN_KEYS row of a config key, in any letter case; undefined for a key that names no file git writes. */
+export function writtenKey(key) {
+  const k = String(key).toLowerCase();
+  return WRITTEN_KEYS.find((row) => row.key.test(k));
+}
+
+/**
+ * Every `key=value` an invocation's own config gives a WRITTEN_KEYS key
+ * (#618), as { key, value, row }: -c, --config-env and GIT_CONFIG_COUNT
+ * alike, since `configs` holds them all.
+ */
+export function writtenConfigs(inv) {
+  const out = [];
+  for (const c of inv.configs) {
+    const eq = c.indexOf("=");
+    const row = eq > 0 ? writtenKey(c.slice(0, eq)) : undefined;
+    if (row) out.push({ key: c.slice(0, eq), value: c.slice(eq + 1), row });
+  }
+  return out;
 }
 
 /** Every value `args` give one COMMAND_OPTS row: `--long=V`, `--long V`, `-x V`, `-xV`, or ending a cluster (`-ix V`). */
