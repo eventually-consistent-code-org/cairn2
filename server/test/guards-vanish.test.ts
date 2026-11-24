@@ -466,6 +466,7 @@ describe("seeded lines: wherever bash hands a writer a protected destination, th
       wroteProtected++;
       if (guard("harness", P, line) !== 2) missed.push(line);
     }
+    console.info(`#642 seeded: ${lines.length} lines, ${wroteProtected} wrote a protected path in bash, ${missed.length} of those passed the harness guard`);
     expect(lines.length).toBe(COUNT);
     // a generator none of whose lines bash wrote with would pass for nothing
     expect(wroteProtected).toBeGreaterThan(COUNT / 3);
@@ -556,6 +557,11 @@ const PRICE: [string, string][] = [
   ["g() { cp f .git/hooks/pre-commit $1; }; g out", "harness"],
   // arguments past what the guard follows, as a writer's last word
   ['set -- a out; shift; cp f "$1"', "harness"],
+  // nullglob is read off the words alone: a subshell's does not outlive it, and neither bash takes it from BASHOPTS
+  ["(shopt -s nullglob); cp f .git/hooks/pre-commit x*zz", "harness"],
+  ["BASHOPTS=nullglob bash -c 'install f .git/hooks/pre-commit x*zz'", "harness"],
+  // `""{,}` is two empty words to bash, and none to a reader that keeps no quote in a word
+  ['cp f .git/hooks/pre-commit ""{,}', "harness"],
 ];
 
 describe("everyday lines still pass every guard (#642, the price measured)", () => {
