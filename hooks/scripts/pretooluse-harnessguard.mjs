@@ -452,6 +452,24 @@
  *   pointer, a claim from its manual dated 2026-11-18, measured by the test
  *   wherever git-lfs is installed). An alias does not stand in for such a
  *   program: git runs the one on PATH first, so the name typed is judged.
+ *   An alias that expands to such a subcommand (#643) is judged as the
+ *   subcommand typed, by the same function (gitTool): `git -c alias.x='lfs
+ *   install --force' x` is `git lfs install --force`. The walk is git's
+ *   own (measured, git 2.56.1, by the test each run): under each name --
+ *   the one typed, each one an alias gives on the way, the one the walk
+ *   ends on -- git looks for a command of its own, then a program on PATH,
+ *   and reads the alias of that name last; the first name a program
+ *   answers to is the tool run, with the words that follow it there, a
+ *   reviewed verb passing as it does typed. Every road the resolver reads
+ *   an alias by is covered, since it is the resolver's result that is
+ *   judged: -c, --config-env, GIT_CONFIG_COUNT, the `alias.<name>.command`
+ *   spelling, a key in any letter case, options ahead of the subcommand in
+ *   the value, a chain to any length (git stops a loop, and so does the
+ *   walk), and an alias saved in any file git reads for the folder the
+ *   command runs in -- asked of git itself, under the git folder the line
+ *   names (--git-dir, GIT_DIR). An alias whose value the guard can't read
+ *   is refused as before (#506). Asserted: harnessguard-gittools.test.ts
+ *   "(#643)", each refused line run through real git with a stand-in tool.
  *   With no git to ask, no name is git's own. A name no program answers
  *   to passes -- git refuses the word itself and runs nothing -- unless the
  *   call spells git-<tool>, when an earlier step may be what installs it,
@@ -3965,28 +3983,29 @@ function onPath(program, ctx) {
 /**
  * The git tool one command runs that is not git's own (#634), as { name,
  * args }, or null. A subcommand the installed git does not ship is a program
- * named git-<name> from PATH; and so is the name first typed when an alias
- * stood in for it, where such a program exists: git runs the program ahead
- * of the alias (measured, git 2.56.1). Null for one of git's own, for a
- * reviewed subcommand-and-verb pair (REVIEWED_TOOLS, the verb the first
- * word), for a tool only asked what it is, and for a name no program
- * answers to (onPath): git refuses that word itself and runs nothing
- * (measured, same git).
+ * named git-<name> from PATH. Null for one of git's own, for a reviewed
+ * subcommand-and-verb pair (REVIEWED_TOOLS, the verb the first word), for a
+ * tool only asked what it is, and for a name no program answers to (onPath):
+ * git refuses that word itself and runs nothing (measured, git 2.56.1).
+ *
+ * #643 -- an alias is walked the way git walks it: under each name it looks
+ * for a command of its own, then for a program on PATH, and only then reads
+ * the alias (measured, git 2.56.1: the program runs ahead of an alias of its
+ * name, typed or met part-way down a chain). So every name an alias stood in
+ * for (resolveAlias's `steps`) is judged in order, with the words that follow
+ * it there, and then the name the walk ends on -- each by the one rule a
+ * typed subcommand is judged by. The walk stops where git stops: at the
+ * first name that is git's own or that a program answers to.
  */
-function gitTool(words, inv, ctx) {
-  let name = inv.sub;
-  let args = inv.args;
-  if (inv.alias !== undefined) {
-    if (ownCommand(inv.alias) || !onPath(`git-${inv.alias}`, ctx)) return null;
-    const typed = parseInvocation(["git", ...words], { aliases: false });
-    name = typed.sub;
-    args = typed.args;
+function gitTool(inv, ctx) {
+  for (const { sub: name, args } of [...(inv.steps ?? []), { sub: inv.sub, args: inv.args }]) {
+    if (!name || name === SHELL_ALIAS) return null;
+    if (ownCommand(name)) return null;
+    if (!onPath(`git-${name}`, ctx)) continue; // no program: git reads the alias of this name, or refuses the word
+    const reviewed = REVIEWED_TOOLS.get(name);
+    return reviewed && (reviewed.has(args[0]) || args.every((a) => TOOL_ASKS.has(a))) ? null : { name, args };
   }
-  if (!name) return null;
-  const reviewed = REVIEWED_TOOLS.get(name);
-  if (reviewed && (reviewed.has(args[0]) || args.every((a) => TOOL_ASKS.has(a)))) return null;
-  if (inv.alias === undefined && (ownCommand(name) || !onPath(`git-${name}`, ctx))) return null;
-  return { name, args };
+  return null;
 }
 
 /** The hit for an exec path the guard can't vouch for (#596), named as the line spelled it. */
@@ -4114,7 +4133,16 @@ function gitInvocation(words, ctx) {
   };
   const place = (dirs) => dirs.reduce((at, d) => dirTarget(d, at, ctx.shellDir ?? ctx.dir)[0], ctx.dir);
   const at = place(inv.dirs);
-  resolveAlias(inv, (name) => askGit(["config", "--get", `alias.${name}`], at) || undefined, (sub) => GIT_BUILTINS.has(sub));
+  // #643 -- a saved alias is git's to answer under the git folder the line names (--git-dir, GIT_DIR,
+  // GIT_COMMON_DIR), since that says whose config holds it; one the guard can't read is asked nowhere
+  const repo = {};
+  for (const name of GIT_REPO_VARS) {
+    const held = inv.opts[name] === undefined ? heldEnv(name, ctx) : [inv.opts[name]];
+    if (held.length) repo[name] = held.at(-1);
+  }
+  const dark = Object.values(repo).some((v) => v === UNREADABLE || /[$`]/.test(v));
+  const saved = (name) => (dark ? undefined : askGit(["config", "--get", `alias.${name}`], at, repo) || undefined);
+  resolveAlias(inv, saved, (sub) => GIT_BUILTINS.has(sub));
   return { inv, dir: place(inv.dirs) };
 }
 
@@ -4210,7 +4238,7 @@ function gitTargets(args, seg, ctx, add, out) {
   // #634 -- a subcommand that is not git's own is a program from PATH, and
   // what it writes no word of the line says: where the project has hooks to
   // protect, it is the owner's to run. Its words are still judged below.
-  const tool = hooksGuarded() ? gitTool(words, inv, ctx) : null;
+  const tool = hooksGuarded() ? gitTool(inv, ctx) : null;
   if (tool) out.push({ raw: `git ${tool.name} (git-${tool.name}, a program found on PATH)`, what: TOOL_WHAT });
   if (sub === "maintenance" && rest.find((a) => !a.startsWith("-")) === "start") {
     out.push({ raw: "git maintenance start (a job the system's scheduler runs every hour)", what: SCHEDULE_WHAT });

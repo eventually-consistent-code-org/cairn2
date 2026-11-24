@@ -2436,7 +2436,8 @@ that transport on (#632, #633, asserted by
 `harnessguard-remotes.test.ts`); a git subcommand that is not git's own
 (`git lfs install`, any `git-<tool>` on PATH), which is yours to run
 where the project has git hooks to protect, save a short reviewed list
-of verbs (#634, asserted by `harnessguard-gittools.test.ts`); a config key whose value
+of verbs, whether the subcommand is typed or an alias expands to it
+(#634, #643, asserted by `harnessguard-gittools.test.ts`); a config key whose value
 names a file git writes (a `trace2` target, `gc.repackFilterTo`), judged
 as that write; the file
 sed's own script writes (`w file`, the `w` flag of `s`), read by sed's
