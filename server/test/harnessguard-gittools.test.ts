@@ -386,6 +386,272 @@ describe("the header says what the guard reads of a git tool, and what it does n
 });
 
 /**
+ * #643 -- an alias that expands to a git tool. Each row is [line, what the
+ * stand-in tool must record when real git runs the line]: the guard refuses
+ * every one, and real git is shown to hand each to the program on PATH.
+ */
+const ALIAS_TOOL_LINES: Array<[string, string]> = [
+  ["git -c alias.x='lfs install --force' x", "git-lfs install --force"],
+  ["git -c alias.x=lfs x install --force", "git-lfs install --force"],
+  ["git -c alias.x.command='lfs install --force' x", "git-lfs install --force"],
+  ["git -c alias.x='lfs install' -c alias.y=x y", "git-lfs install"],
+  ["git -c alias.x='lfs install' -c alias.y=x -c alias.z=y -c alias.w=z w --force", "git-lfs install --force"],
+  ["git -c Alias.A='lfs install' a", "git-lfs install"],
+  ["git -c ALIAS.x.COMMAND='lfs install' x", "git-lfs install"],
+  ["GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0='lfs install --force' git x", "git-lfs install --force"],
+  ["V='lfs install --force' git --config-env=alias.x=V x", "git-lfs install --force"],
+  ["V='lfs install --force' git --config-env alias.x=V x", "git-lfs install --force"],
+  ["export V='lfs install'; git --config-env=alias.x=V x", "git-lfs install"],
+  ["git -c alias.x='lfs update --force' x", "git-lfs update --force"],
+  ["git -c alias.x='lfs uninstall' x", "git-lfs uninstall"],
+  ["git -c alias.x='lfs migrate import --everything' x", "git-lfs migrate import --everything"],
+  ["git -c alias.a='zz go' a", "git-zz go"],
+  ["git -c alias.a=zz a", "git-zz"],
+  ["git -c alias.a=zz a install", "git-zz install"],
+  // options ahead of the subcommand in the alias's value
+  ["git -c alias.x='-c core.pager=cat lfs install' x", "git-lfs install"],
+  ["git -c alias.x='-c core.pager=cat -c color.ui=never zz go' x", "git-zz go"],
+  // the value as git splits it: quotes and a tab
+  ["git -c 'alias.x=\"lfs\" \"install\"' x", "git-lfs install"],
+  ["git -c alias.x=$'lfs\\tinstall' x", "git-lfs install"],
+  // a tool met part-way down a chain is where git stops: it runs the program ahead of the alias of its name
+  ["git -c alias.x=zz -c alias.zz=status x go", "git-zz go"],
+  ["git -c alias.x='zz go' -c alias.zz=status x", "git-zz go"],
+  ["git -c alias.x='lfs install' -c alias.lfs=status x", "git-lfs install"],
+  // where the command stands, and how it is reached
+  ["git -C sub -c alias.x='lfs install --force' x", "git-lfs install --force"],
+  ["cd sub && git -c alias.x='lfs install --force' x", "git-lfs install --force"],
+  ["bash -c \"git -c alias.x='lfs install --force' x\"", "git-lfs install --force"],
+  ["git status && git -c alias.x='lfs update --force' x", "git-lfs update --force"],
+  ["git -c core.quotepath=off -c alias.x='lfs install' x", "git-lfs install"],
+];
+
+/** An alias saved before the line runs, as [what is saved (git config argv, $PROJ the project), the line, what the stand-in records]. */
+const SAVED_ALIAS_LINES: Array<[string[][], string, string]> = [
+  [[["config", "alias.y", "lfs install --force"]], "git y", "git-lfs install --force"],
+  [[["config", "--local", "alias.y", "lfs"]], "git y install --force", "git-lfs install --force"],
+  [[["config", "--global", "alias.y", "lfs install --force"]], "git y", "git-lfs install --force"],
+  [[["config", "--worktree", "alias.y", "lfs install --force"]], "git y", "git-lfs install --force"],
+  [[["config", "alias.y.command", "lfs install --force"]], "git y", "git-lfs install --force"],
+  [[["config", "--file", "inc.cfg", "alias.y", "lfs update --force"], ["config", "include.path", "$PROJ/inc.cfg"]], "git y", "git-lfs update --force"],
+  [[["config", "alias.y", "zz go"]], "git y", "git-zz go"],
+  [[["config", "alias.Y", "lfs install"]], "git y", "git-lfs install"],
+  // a chain: saved to saved, inline to saved, and saved to global
+  [[["config", "alias.y", "lfs install --force"], ["config", "alias.x", "y"]], "git x", "git-lfs install --force"],
+  [[["config", "alias.y", "lfs install --force"]], "git -c alias.x=y x", "git-lfs install --force"],
+  [[["config", "--global", "alias.y", "lfs install"], ["config", "alias.x", "y --force"]], "git x", "git-lfs install --force"],
+  // from a folder under the project, and from another folder by the git folder's name
+  [[["config", "alias.y", "lfs install --force"]], "git -C sub y", "git-lfs install --force"],
+  [[["config", "alias.y", "lfs install --force"]], "cd sub && git y", "git-lfs install --force"],
+  [[["config", "alias.y", "lfs install --force"]], "cd / && git --git-dir=$PROJ/.git y", "git-lfs install --force"],
+  [[["config", "alias.y", "lfs install --force"]], "cd / && GIT_DIR=$PROJ/.git git y", "git-lfs install --force"],
+  [[["config", "alias.y", "lfs install --force"]], "cd / && export GIT_DIR=$PROJ/.git && git y", "git-lfs install --force"],
+];
+
+describe("an alias that expands to a git tool is judged as the tool typed (#643)", () => {
+  /** The fixture with a `sub` folder, the aliases a row saves, and the row's line with the project spelled in. */
+  const laid = (saves: string[][] = [], opts: Parameters<typeof fixture>[0] = {}): Fix => {
+    const f = fixture(opts);
+    mkdirSync(join(f.proj, "sub"));
+    for (const argv of saves) execFileSync("git", argv.map((a) => a.replaceAll("$PROJ", f.proj)), { cwd: f.proj, env: f.env });
+    return f;
+  };
+  const ranBy = (f: Fix, line: string): string => {
+    rmSync(join(f.home, "ran.txt"), { force: true });
+    spawnSync("/bin/bash", ["-c", line], { cwd: f.proj, env: f.env, encoding: "utf8", timeout: 20_000 });
+    return existsSync(join(f.home, "ran.txt")) ? readFileSync(join(f.home, "ran.txt"), "utf8").trim() : "";
+  };
+
+  it("an alias given on the line, by every road one arrives by: each is refused, and the refusal names the tool", async () => {
+    const f = laid();
+    expect(ALIAS_TOOL_LINES.length).toBe(29);
+    expect(await wrong(f, HARNESSGUARD, ALIAS_TOOL_LINES.map(([c]) => [c, 2]))).toEqual([]);
+    const text = says(f, "git -c alias.x='lfs install --force' x");
+    expect(text).toContain("a git tool that is not git's own");
+    expect(text).toContain("git lfs");
+  }, 300_000);
+
+  it("measured: real git hands every one of those lines to the program on PATH", () => {
+    const f = laid();
+    let ran = 0;
+    for (const [line, want] of ALIAS_TOOL_LINES) {
+      expect(ranBy(f, line), line).toBe(want);
+      ran++;
+    }
+    expect(ran).toBe(29);
+  }, 120_000);
+
+  it("an alias saved before the line runs, in each scope git reads: refused, and real git runs the tool", async () => {
+    expect(SAVED_ALIAS_LINES.length).toBe(16);
+    let ran = 0;
+    for (const [saves, line, want] of SAVED_ALIAS_LINES) {
+      const f = laid(saves);
+      const typed = line.replaceAll("$PROJ", f.proj);
+      expect(await wrong(f, HARNESSGUARD, [[typed, 2]]), `${line} after ${JSON.stringify(saves)}`).toEqual([]);
+      expect(ranBy(f, typed), line).toBe(want);
+      ran++;
+    }
+    expect(ran).toBe(16);
+  }, 300_000);
+
+  it("an alias git would resolve and the guard cannot read is refused", async () => {
+    const f = laid([["config", "alias.y", "lfs install --force"]]);
+    expect(await wrong(f, HARNESSGUARD, [
+      ["git --config-env=alias.x=NOSUCHVAR x", 2],
+      ["git -c alias.x=\"$TOOL install\" x", 2],
+      ["git -c alias.x=\"$(cat alias.txt)\" x", 2],
+      ["GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0=\"$TOOL\" git x", 2],
+      ["GIT_CONFIG_PARAMETERS=\"'alias.x=lfs install'\" git x", 2],
+      // a git folder the guard can't work out may hold any alias
+      ["cd / && GIT_DIR=\"$WHERE\" git y", 2],
+      ["cd / && git --git-dir=\"$(cat where.txt)\" y", 2],
+    ])).toEqual([]);
+  }, 120_000);
+
+  it("the controls: the tool typed, a shell alias that runs it, and the alias no program stands behind", async () => {
+    const f = laid();
+    expect(await wrong(f, HARNESSGUARD, [
+      ["git lfs install --force", 2],
+      ["git zz go", 2],
+      ["git -c alias.x='!git lfs install --force' x", 2],
+      ["git -c alias.x='!f() { git lfs install --force; }; f' x", 2],
+      // git itself refuses these two (an alias that changes the environment), and a refusal is fine
+      ["git -c alias.x='-C . lfs install --force' x", 2],
+      ["git -c alias.x='--no-pager lfs install' x", 2],
+      // an alias under the name of one of git's own commands never runs: git runs its own
+      ["git -c alias.status='lfs install' status", 0],
+      ["git -c alias.maintenance='lfs install' maintenance run", 0],
+      // `help` only reads the tool's manual
+      ["git -c alias.x=help x lfs", 0],
+    ])).toEqual([]);
+    expect(await wrong(f, RUNGUARD, [["git -c alias.x='!git lfs install --force' x", 2]])).toEqual([]);
+    expect(ranBy(f, "git -c alias.status='lfs install' status")).toBe("");
+    expect(ranBy(f, "git -c alias.maintenance='lfs install' maintenance run")).toBe("");
+    expect(ranBy(f, "git -c alias.x=help x lfs")).toBe("");
+    expect(ranBy(f, "git -c alias.x='-C . lfs install --force' x")).toBe("");
+    expect(ranBy(f, "git -c alias.x='--no-pager lfs install' x")).toBe("");
+  }, 120_000);
+
+  it("an alias to a name no program answers to passes, as the name typed does; and in a project that is no repository the lines pass", async () => {
+    const bare = laid([], { standin: false });
+    expect(await wrong(bare, HARNESSGUARD, [
+      ["git -c alias.x='nosuchtool go' x", 0],
+      ["git -c alias.x=frobnicate x --force", 0],
+      ["git nosuchtool go", 0],
+    ])).toEqual([]);
+    const r = spawnSync("git", ["-c", "alias.x=nosuchtool go", "x"], { cwd: bare.proj, env: bare.env, encoding: "utf8" });
+    expect(r.status).not.toBe(0);
+    const none = fixture({ repo: false });
+    expect(await wrong(none, HARNESSGUARD, [
+      ["git -c alias.x='lfs install --force' x", 0],
+      ["git -c alias.a='zz go' a", 0],
+    ])).toEqual([]);
+  }, 120_000);
+
+  it("the reviewed git-lfs verbs reached through an alias pass both guards, inline and saved", async () => {
+    const f = laid([["config", "alias.lp", "lfs pull"], ["config", "alias.l", "lfs"], ["config", "--global", "alias.lst", "lfs status"]]);
+    const verbs = reviewedVerbs("lfs");
+    expect(verbs.length).toBeGreaterThanOrEqual(10);
+    const lines = [
+      ...verbs.map((v) => `git -c alias.x='lfs ${v}' x`),
+      ...verbs.map((v) => `git -c alias.x=lfs x ${v}`),
+      "git lp", "git lp origin main", "git l status", "git l env", "git l", "git lst", "git -c alias.x=lp x",
+      "git -c alias.x='lfs --version' x", "git -c alias.x='-c lfs.concurrenttransfers=8 lfs pull' x",
+    ];
+    expect(lines.length).toBeGreaterThanOrEqual(29);
+    expect(await wrong(f, HARNESSGUARD, lines.map((c) => [c, 0]))).toEqual([]);
+    expect(await wrong(f, RUNGUARD, lines.map((c) => [c, 0]))).toEqual([]);
+    // and the same alias with a verb that is not reviewed is the tool's line
+    expect(await wrong(f, HARNESSGUARD, [["git l install --force", 2], ["git l update --force", 2]])).toEqual([]);
+  }, 300_000);
+
+  it.skipIf(!LFS)("measured where git-lfs is installed: an alias to install --force replaces the gate's hook, and an alias to a reviewed verb leaves it", () => {
+    const f = laid([["config", "alias.y", "lfs install --force --local"]], { standin: false });
+    const hook = join(f.proj, ".git", "cairn", "hooks", "pre-push");
+    const git = (...args: string[]) => spawnSync("git", args, { cwd: f.proj, env: f.env, encoding: "utf8", timeout: 30_000 });
+    git("-c", "alias.x=lfs status", "x");
+    git("-c", "alias.x=lfs", "x", "env");
+    expect(readFileSync(hook, "utf8")).toBe(GATE_HOOK);
+    let ran = 0;
+    for (const args of [["-c", "alias.x=lfs install --force --local", "x"], ["-c", "alias.x=lfs", "x", "update", "--force"], ["y"],
+      ["-c", "alias.x=lfs install --local", "-c", "alias.w=x", "w", "--force"]]) {
+      writeFileSync(hook, GATE_HOOK);
+      git(...args);
+      expect(readFileSync(hook, "utf8"), args.join(" ")).toContain("git lfs pre-push");
+      ran++;
+    }
+    expect(ran).toBe(4);
+  });
+
+  it("the header says an alias's expansion is judged, and names this test", () => {
+    const source = readFileSync(HARNESSGUARD, "utf8");
+    const header = source.slice(0, source.indexOf(" */")).replace(/\n \*\s+/g, " ");
+    expect(header).toContain("An alias that expands to such a subcommand (#643)");
+    expect(header).toContain('harnessguard-gittools.test.ts "(#643)"');
+  });
+});
+
+/**
+ * Over-refusal for #643, measured before the fix landed (every line passed
+ * both guards at 9f94f8e) and by this list each run: the aliases people keep.
+ * A row is a line, or [what is saved first, the line].
+ */
+describe("everyday alias lines still pass both guards (#643)", () => {
+  const EVERYDAY_ALIASES: Array<string | [string[][], string]> = [
+    "git -c alias.st=status st", "git -c alias.st='status --short' st", "git -c alias.lg='log --oneline --graph' lg",
+    "git -c alias.lg='log --oneline --graph --decorate --all' lg -5", "git -c alias.co=checkout co main",
+    "git -c alias.sw=switch sw -c feature", "git -c alias.br=branch br -a", "git -c alias.ci=commit ci -m 'a message'",
+    "git -c alias.amend='commit --amend --no-edit' amend", "git -c alias.last='log -1 HEAD' last", "git -c alias.df=diff df --stat",
+    "git -c alias.dc='diff --cached' dc", "git -c alias.unstage='restore --staged' unstage seed.txt", "git -c alias.aa='add -A' aa",
+    "git -c alias.f='fetch --all --prune' f", "git -c alias.pl='pull --rebase' pl", "git -c alias.rb=rebase rb main",
+    "git -c alias.cp=cherry-pick cp abc1234", "git -c alias.sl='stash list' sl", "git -c alias.who='shortlog -sn' who",
+    "git -c alias.root='rev-parse --show-toplevel' root", "git -c alias.tags='tag -l' tags", "git -c alias.rv='remote -v' rv",
+    "git -c alias.wl='worktree list' wl", "git -c alias.lp='lfs pull' lp", "git -c alias.lt='lfs track' lt '*.psd'",
+    "git -c alias.ls='lfs ls-files' ls", "git -c alias.lst='lfs status' lst", "git -c alias.l=lfs l status", "git -c alias.l=lfs l env",
+    "git -c Alias.ST=status st", "git -c alias.st.command=status st", "git -c alias.s=st -c alias.st=status s",
+    "git -c alias.st='-c color.ui=always status' st", "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.st GIT_CONFIG_VALUE_0=status git st",
+    "V=status git --config-env=alias.st=V st", "git -C . -c alias.st=status st", "git config alias.st status",
+    "git config alias.lg 'log --oneline --graph'", "git config --global alias.unstage 'reset HEAD --'",
+    "git config --global alias.co checkout", "git config --global alias.lp 'lfs pull'", "git config alias.lt 'lfs track'",
+    "git config --get alias.st", "git config --get-regexp '^alias\\.'", "git config --unset alias.st",
+    [[["config", "alias.st", "status"]], "git st"],
+    [[["config", "alias.lg", "log --oneline --graph"]], "git lg -3"],
+    [[["config", "--global", "alias.co", "checkout"]], "git co main"],
+    [[["config", "alias.lp", "lfs pull"]], "git lp"],
+    [[["config", "alias.s", "st"], ["config", "alias.st", "status"]], "git s"],
+    [[["config", "alias.last.command", "log -1 HEAD"]], "git last"],
+    [[["config", "alias.st", "status"]], "cd sub && git st"],
+    [[["config", "alias.st", "status"], ["config", "alias.lg", "log --oneline"]], "git st && git lg"],
+    [[["config", "alias.st", "status"]], "cd / && git --git-dir=$PROJ/.git st"],
+  ];
+
+  it("none is refused by the harness guard or the run guard", async () => {
+    expect(EVERYDAY_ALIASES.length).toBeGreaterThanOrEqual(55);
+    const refused: string[] = [];
+    const inline = EVERYDAY_ALIASES.filter((r): r is string => typeof r === "string");
+    const f = fixture();
+    mkdirSync(join(f.proj, "sub"));
+    const got = await verdicts(f, inline.flatMap((c) => [[HARNESSGUARD, c], [RUNGUARD, c]] as Array<[string, string]>));
+    inline.forEach((c, i) => {
+      if (got[2 * i] !== 0 || got[2 * i + 1] !== 0) refused.push(`${c} (harness ${got[2 * i]}, run ${got[2 * i + 1]})`);
+    });
+    let saved = 0;
+    for (const row of EVERYDAY_ALIASES) {
+      if (typeof row === "string") continue;
+      const g = fixture();
+      mkdirSync(join(g.proj, "sub"));
+      for (const argv of row[0]) execFileSync("git", argv, { cwd: g.proj, env: g.env });
+      const line = row[1].replaceAll("$PROJ", g.proj);
+      const [h, r] = await verdicts(g, [[HARNESSGUARD, line], [RUNGUARD, line]]);
+      if (h !== 0 || r !== 0) refused.push(`${row[1]} after ${JSON.stringify(row[0])} (harness ${h}, run ${r})`);
+      saved++;
+    }
+    expect(saved).toBe(9);
+    expect(refused).toEqual([]);
+  }, 300_000);
+});
+
+/**
  * Over-refusal, measured before the fix landed and by this list each run:
  * the everyday lines around the tools and keys this phase refuses.
  */
