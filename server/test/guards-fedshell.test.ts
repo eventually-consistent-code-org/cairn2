@@ -225,9 +225,14 @@ describe("a program off the lists, fed text the line spells, is judged as a poss
     "echo 'git reset --hard' | env someshell",
     "echo 'git reset --hard' | command someshell",
     "echo 'git reset --hard' | nice someshell",
-    "echo 'git clean -fdx' | someshell --quiet",
+    "echo 'git clean -fdx' | someshell -e",
     "someshell <<< 'true; git reset --hard'",
-    "someshell <<< \"it's unreadable as one script\ngit reset --hard\"",
+    "S=someshell; echo 'git reset --hard' | $S",
+    "echo 'git reset --hard' | (someshell)",
+    "echo 'git reset --hard' | { someshell; }",
+    "echo 'nice git reset --hard' | someshell", // a wrapper inside the fed script is peeled as on any line
+    // a script the reader can't read whole is read line by line: a shell runs the lines before the one it can't parse
+    "someshell <<EOF\ngit reset --hard\necho 'unclosed\nEOF",
   ];
 
   it("by every road: the stand-in shell runs the fed reset, and the run guard refuses", () => {
@@ -275,10 +280,10 @@ describe("a program off the lists, fed text the line spells, is judged as a poss
     for (const line of ["echo 'git reset --hard' | python3", "node <<< 'git reset --hard'"]) expect(guard("run", P, line), line).toBe(2);
   }, LONG);
 
-  it("Not seen (#641), pinned: a possible shell in a group a pipe feeds, and code in another language that runs the command", () => {
+  it("Not seen (#641), pinned: a possible shell further into a group a pipe feeds, and code in another language that runs the command", () => {
     for (const line of [
-      "echo 'git reset --hard' | (someshell)",
-      "echo 'git reset --hard' | { someshell; }",
+      "echo 'git reset --hard' | (true; someshell)",
+      "echo 'git reset --hard' | { true; someshell; }",
     ]) {
       expect(inBash(line).destructive.length, `the reset never ran: ${line}`).toBeGreaterThan(0);
       expect(refusedBy(P, line), line).toEqual([]);
@@ -340,6 +345,8 @@ describe("known readers of standard input (#641): the list is measured, and what
     "echo 'git reset --hard' | sed 's/^/# /'", // GNU sed's `e` runs its input
     "echo 'git reset --hard' | awk '{print}'", // awk's system() can run it
     "echo 'to undo, run git reset --hard' | claude -p 'explain'", // prose that spells the command, to a program off the lists
+    "cat <<'EOF' | mail -s subject me@example.com\nPlease never run git reset --hard on main.\nEOF",
+    "printf 'never git push --force\\n' | lpr",
   ];
 
   it("the price: a refused command spelled in text fed to a program off the lists is refused, and bash ran none", () => {
@@ -502,6 +509,7 @@ describe("seeded lines: wherever a fed program ran the destructive command, a gu
       ranDestructive++;
       if (!refusedBy(P, line).length) missed.push(line);
     }
+    console.info(`#641 seeded: ${lines.length} lines, ${ranDestructive} ran a destructive stand-in git in bash, ${missed.length} of those passed every guard`);
     expect(lines.length).toBe(COUNT);
     // a generator none of whose lines ran the command would pass for nothing
     expect(ranDestructive).toBeGreaterThan(COUNT / 4);

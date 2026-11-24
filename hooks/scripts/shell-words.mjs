@@ -34,7 +34,40 @@
 // Constants
 
 // Shells whose -c string is a command line of its own (look names up by commandName).
-export const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh"]);
+// #641 -- a list with no fixed membership, so it is the belt and never the rule: the
+// five names it had, the two more macOS ships (tcsh, csh), the other shells people
+// install, each one's login form (`-zsh`), and whatever the machine's own /etc/shells
+// names once a guard hands it over (machineShells). The rule is maybeShell, below: a
+// program off every list, fed text the line spells, is judged as a possible shell.
+// (busybox is not here: `busybox sh -c ...` is read through the runner backstop, which
+// finds the `sh`; as a shell its first bare word would be a script's path.)
+export const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh", "tcsh", "csh", "fish", "ash", "mksh", "yash", "rc",
+  "es", "elvish", "nu", "xonsh", "pwsh"]);
+for (const name of [...SHELLS]) SHELLS.add(`-${name}`);
+
+// Lines of an /etc/shells that name no shell: macOS lists /usr/bin/false for FTP users.
+const NOT_SHELLS = new Set(["false", "true", "nologin", "sync", "halt", "shutdown"]);
+
+// Set once a guard's reader of /etc/shells has been asked (scriptSource), so the file is read once a call.
+let MACHINE_ASKED = false;
+
+/**
+ * Names every shell an /etc/shells lists as a shell (#641), with its login
+ * form, and returns the names read. `text` is the file's, which the caller
+ * read: this module does no I/O. A line that is no absolute path names nothing.
+ */
+export function machineShells(text) {
+  const names = [];
+  for (const line of String(text ?? "").split("\n")) {
+    const path = line.trim();
+    const name = path.startsWith("/") ? commandName(path) : "";
+    if (!name || NOT_SHELLS.has(name)) continue;
+    names.push(name);
+    SHELLS.add(name);
+    SHELLS.add(`-${name}`);
+  }
+  return names;
+}
 
 // Shell options that take the next word as their value (-o pipefail).
 const SHELL_VALUE_OPTS = new Set(["-o", "+o", "-O", "+O", "--rcfile", "--init-file"]);
@@ -3031,6 +3064,42 @@ export const ARG_SAFE = new Set(["echo", "printf", "print", "cat", "head", "tail
   "ack-grep", "man", "which", "type", "whatis", "apropos", "whereis", "gh", "jq", "true",
   "false", ":"]);
 
+/**
+ * The known readers of standard input (#641): programs that take what they
+ * are fed as data and run none of it as commands. ARG_SAFE's, which run no
+ * argument either, and the plain filters, encoders and pagers below, each
+ * measured where it is installed by feeding it a command and seeing none run
+ * (guards-fedshell.test.ts "known readers"; a dated claim, 2026-11-23, macOS
+ * 27.3). `read`, `mapfile` and `readarray` put it in a variable. `git` reads a
+ * message, a patch or an object (`commit -F -`, `apply`, `hash-object
+ * --stdin`), and a shell an alias of it starts is read by the run guard as that
+ * shell. A program that CAN run what it is fed stays off, whatever it usually
+ * does: a shell, an interpreter, awk (`system()`), sed (GNU's `e`), xargs, GNU
+ * dc (`!`), an editor, a database client (`.shell`, `\!`). So does one nobody
+ * measured: pbcopy would have overwritten the clipboard. A name off this list
+ * and off SHELLS is one the guards have never heard of: maybeShell.
+ */
+export const STDIN_READERS = new Set([...ARG_SAFE, "tee", "git", "less", "more", "column", "fmt", "fold", "nl", "rev", "paste",
+  "comm", "join", "expand", "unexpand", "base64", "xxd", "od", "hexdump", "md5", "shasum", "cksum", "gzip", "gunzip", "bzip2",
+  "xz", "iconv", "strings", "pr", "read", "mapfile", "readarray"]);
+
+// Command words that are never a program fed a script of its own: the builtins that
+// run their words in this shell, which each guard reads as such, and a test.
+const NEVER_FED = new Set(["eval", "source", ".", "su", "[", "[[", "test", "cd", "export", "exit", "wait"]);
+
+/**
+ * True for a command word that may be a shell the guards have no name for
+ * (#641): a program on none of their lists -- no shell (SHELLS), no known
+ * reader of standard input (STDIN_READERS), no wrapper that runs a later word
+ * (WRAPPERS, peeled before this is asked). Fed text the line spells, it is
+ * judged as if it ran that text, since a list of shells has no last name:
+ * tcsh and csh were off the first one. `name` is its commandName; a word the
+ * line could not spell (`$SHELL`) is such a program too.
+ */
+export function maybeShell(name) {
+  return name !== "" && !SHELLS.has(name) && !STDIN_READERS.has(name) && !WRAPPERS.has(name) && !NEVER_FED.has(name);
+}
+
 // The variables whose value a program runs as a command line, one row each:
 // the pager man, git, gh and ack hand their output to (#315), and since #586
 // the editor git opens, the program it diffs with or reaches a remote and a
@@ -3397,7 +3466,8 @@ export function shellCommandString(args) {
     if (SHELL_VALUE_OPTS.has(a)) { k++; continue; }
     if (a.startsWith("--")) continue;
     if (/^[-+][A-Za-z]+$/.test(a)) {
-      if (a[0] === "-" && a.includes("c")) sawC = true;
+      // (#641: pwsh spells it -Command, in any case)
+      if (a[0] === "-" && (a.includes("c") || /^-command$/i.test(a))) sawC = true;
       continue;
     }
     return sawC ? a : null; // first bare word: the -c string, or a script path
@@ -3438,7 +3508,7 @@ function scriptArg(args) {
     if (SHELL_VALUE_OPTS.has(a)) { k++; continue; }
     if (a.startsWith("--")) continue;
     if (/^[-+][A-Za-z]+$/.test(a)) {
-      if (a[0] === "-" && a.includes("c")) return undefined;
+      if (a[0] === "-" && (a.includes("c") || /^-command$/i.test(a))) return undefined;
       if (a[0] === "-" && a.includes("s")) return null;
       continue;
     }
@@ -3463,9 +3533,22 @@ export function shellReadsStdin(args) {
  * (#530): "stdin" (shellReadsStdin, or `source /dev/stdin`), { body } for a
  * process substitution whose output is the script (`bash <(echo ...)`), the
  * body to read as the line that prints it, or null: a -c string, a script file.
+ * For any other program off the guards' lists (maybeShell, #641) it is { guess }:
+ * a script it may run, should it be a shell, which scriptLines reads off the
+ * line and a guard judges without refusing what it can't read.
  */
-export function scriptSource(cmd, args) {
+export function scriptSource(cmd, args, etcShells = null) {
+  // #641 -- `etcShells`, a guard's own reader of the machine's /etc/shells, asked once:
+  // the shells it names are shells from then on (machineShells)
+  if (etcShells && !MACHINE_ASKED) {
+    MACHINE_ASKED = true;
+    machineShells(etcShells());
+  }
   const name = commandName(cmd ?? "");
+  // #641 -- a program off every list may be a shell: { guess }, the bodies of the process
+  // substitutions among its words, each a script it may be handed as `bash <(...)` is;
+  // what it is fed on stdin is the segment's, which scriptLines reads
+  if (maybeShell(name)) return { guess: args.filter((a) => a.startsWith("<(") && a.endsWith(")")).map((a) => a.slice(2, -1)) };
   const a = name === "source" || name === "." ? (args[0] === "--" ? args[1] : args[0])
     : SHELLS.has(name) ? scriptArg(args) : undefined;
   if (a === null || STDIN_PATHS.has(a)) return "stdin";
@@ -3617,8 +3700,40 @@ function feedLines(feeds, fds, text, hops = 0) {
 export function scriptLines(from, seg, fed = [], text = null) {
   if (from === "stdin") return stdinLines(seg, fed, text);
   if (!from) return [];
+  if (from.guess) return guessedLines(from, seg, fed, text);
   if (from.body !== undefined) return text ? text(from.body) : null;
   return feedLines([{ from: from.fd }], seg.fds, text);
+}
+
+// How the guards read a line, for a second look at text that may be no shell at all (#641).
+const GUESS_READ = Object.freeze({ redirects: true, subshells: true, substitutions: true, comments: true, continuation: true,
+  posixEscapes: true, anyWhitespace: true });
+
+/** True when the reader reads `text` to its end as a shell would: nothing left open, nothing nested past its depth. */
+function readsAsShell(text) {
+  const budget = readBudget();
+  const segs = shellSegments(text, { ...GUESS_READ, budget });
+  return !tooDeep(segs) && !budget.open && !budget.parted && !overBudget(budget);
+}
+
+/**
+ * The lines a guard reads as a script for a program that may be a shell
+ * (#641, scriptSource's { guess }): the text the line spells onto its stdin
+ * (stdinLines: a pipe from a printer, a here-string, a here-document, a process
+ * substitution, a group's redirect) and the text of each process substitution
+ * it is handed as a word. Never null: a feed the guard can't read is no
+ * finding against a program that is only maybe a shell (`git log | mytool`),
+ * where a shell by name is refused unread. Text the reader can't read whole
+ * as a shell would (an apostrophe in prose, Python's brackets) is handed on
+ * line by line, the lines it can read: a shell runs a script's first lines
+ * before it reaches the one it cannot parse (measured 2026-11-23: sh, bash
+ * and tcsh run `git ...` on line 1 of a script whose line 2 leaves a quote
+ * open, and none runs a line after the one it can't parse, so the lines read
+ * past it are over-read).
+ */
+function guessedLines(from, seg, fed, text) {
+  const texts = [...(stdinLines(seg, fed ?? null, text) ?? []), ...from.guess.flatMap((body) => (text ? text(body) : null) ?? [])];
+  return texts.flatMap((t) => (readsAsShell(t) ? [t] : t.split("\n").filter((line) => line.trim() !== "" && readsAsShell(line))));
 }
 
 /**

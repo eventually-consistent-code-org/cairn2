@@ -184,6 +184,32 @@
  *   the hard reset and `eval echo git reset --hard` is an echo. Asserted by
  *   runguard-guards.test.ts (#283).
  *
+ *   Which program is a shell is no closed list (#641): `echo 'git reset --hard'
+ *   | tcsh` ran unseen while the list had five names, and macOS ships tcsh and
+ *   csh. The list is longer now -- shell-words.mjs SHELLS, with each name's
+ *   login form and whatever this machine's /etc/shells names, read as the
+ *   guard starts -- and it is the belt. The rule: a program on none of the
+ *   guards' lists (no shell, no wrapper, no known reader of standard input,
+ *   shell-words.mjs STDIN_READERS, each measured), fed text the line spells,
+ *   is judged as a possible shell. The text -- a pipe from echo, printf or a
+ *   cat of its heredoc, a here-string, a heredoc, a process substitution on
+ *   its stdin or handed it as a word -- is walked as the script it would run,
+ *   so `echo 'git reset --hard' | some-tool` is the hard reset, and harmless
+ *   text passes (`echo 'print(1)' | python3`, SQL into psql). Text the guard
+ *   can't read whole as a shell would is read line by line, the lines it can.
+ *   Text the line does not spell is no finding against such a program (`git
+ *   log | some-tool`), where a shell by name is refused unread. The price,
+ *   named and measured by guards-fedshell.test.ts "the price": prose that
+ *   spells a refused command where a shell would run it, fed to a program off
+ *   both lists (pbcopy, mail, sed, awk, another agent's CLI). Asserted,
+ *   against bash 3.2 and 5.3 with every shell the machine lists, a stand-in
+ *   that runs its stdin, one that only reads it, and seeded lines:
+ *   guards-fedshell.test.ts. Not seen, dated 2026-11-23 (#641, pinned there
+ *   under "Not seen"): a possible shell further into a group a pipe feeds
+ *   (`echo ... | (true; some-tool)`), which only a shell by name is refused
+ *   for; and source in another language that runs the command by its own
+ *   call (`subprocess.run([...])` fed to python3), as before.
+ *
  *   What a shell reads on stdin is its script (#530): a heredoc or here-string
  *   fed to it, `bash /dev/stdin`, `source /dev/stdin` and `. /dev/fd/0`, the
  *   literal text the command before it pipes in -- echo's words, printf's
@@ -580,6 +606,14 @@ import {
   fedStdin, holdsBraceList, leftOpen, lineVars, movesStdin, overBudget, pagerCommands, partedOver, printedText, quoteWord, readBudget, runnerCommands,
   scriptLines, scriptSource, seedVars, shellCommandString, shellSegments, spellWords, tooDeep, toolCommandLines, unreadWhy, unwrap,
 } from "./shell-words.mjs";
+// #641 -- the shells this machine's own /etc/shells names are shells by name too
+import { machineShells } from "./shell-words.mjs";
+
+try {
+  machineShells(readFileSync("/etc/shells", "utf8"));
+} catch {
+  // no such file on this machine: the names shell-words.mjs holds stand
+}
 import {
   DISCARDS_WORK, EFFECT_TABLE, MOVES_SHARED_REF, PUSH_READ, TOUCHES_OWNER_CHECKOUT, carriedCommands, classify, effectLine,
   envConfig, ghAliasSet, longNames, parseInvocation, pushArgs, pushWild, readArgs, resolveAlias, rootSpelling,
@@ -1002,6 +1036,17 @@ function readLine(line, known = null) {
           else if (docs.length) for (const doc of docs) walk(doc, depth + 1, { ...env, fed: false, args: given });
           else out.steps.push(true); // a script file, or stdin the guard can't see: anything at all
           continue;
+        }
+        // #641 -- a program off every list (no shell by name, no known reader of
+        // stdin), fed text the line spells, may be a shell: the text is walked as the
+        // script it would run. Text the guard can't read is no finding against a
+        // program that is only maybe a shell, and its own words are still read below.
+        // (a function the line defines is no unknown program: its body is read where it stands)
+        if (from?.guess && !out.defines.includes(cmd)) {
+          const docs = scriptLines(from, form, piped ? fedBy(piped, vars, inherit) : pipedBefore || inherit.fed || out.moved ? null : [],
+            (body) => substitutionText(body, vars, inherit));
+          if (docs.length && depth >= MAX_NEST) { out.deep = true; return; }
+          for (const doc of docs) walk(doc, depth + 1, { ...env, fed: false });
         }
         // #283 -- eval joins its words with one space and runs the result as
         // a line: read that line, the way the harness guard reads it (the

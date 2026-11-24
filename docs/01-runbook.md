@@ -2095,7 +2095,28 @@ line opened (`exec 3<<< '…'; bash <&3`, `bash /dev/fd/3`), or the
 redirect of a group around it (`{ bash; } <<< '…'`). Where the line
 can't say what the shell reads (a descriptor it never opened, a
 coprocess, `exec <<< '…'; bash`), the line is refused unread
-(`runguard-guards.test.ts` and `hooks.test.ts`, "(#593)"). The commands
+(`runguard-guards.test.ts` and `hooks.test.ts`, "(#593)"). A shell is
+known by more names than `sh`, `bash`, `zsh`, `dash` and `ksh` (#641):
+`tcsh` and `csh`, which macOS ships, `fish`, `ash`, `mksh`, `yash`,
+`rc`, `es`, `elvish`, `nu`, `xonsh` and `pwsh`, each one's login form
+(`-zsh`), and whatever the machine's `/etc/shells` lists. That list is
+the belt. The rule is that a program on none of the guards' lists, fed
+text the line spells (a pipe from `echo`, `printf` or `cat <<`, a
+here-string, a here-document, a process substitution), is judged as a
+possible shell: the text is read as the script it would run, and the
+line is refused when that script holds what a guard refuses. So `echo
+'git reset --hard' | some-tool` is refused, while `echo 'print(1)' |
+python3` and a `psql <<EOF` of SQL pass. A known reader of standard
+input (`cat`, `grep`, `jq`, `sort`, `tee`, `git`, `less`, `base64` and
+the like: `STDIN_READERS` in `shell-words.mjs`, each measured where it
+is installed) is not read that way, so `echo 'git reset --hard' | tee
+notes.md` passes. The price: prose that spells a refused command where
+a shell would run it, fed to a program off both lists (`pbcopy`,
+`mail`, `sed`, `awk`, another agent's CLI), is refused; write it to a
+file with a redirect or `tee`. Text the line does not spell (`git log
+| some-tool`) is not read, where the same feed into a shell by name is
+refused unread (asserted by `guards-fedshell.test.ts`, against bash 3.2
+and 5.3 with every shell the machine lists and stand-in programs). The commands
 inside bash 5.3's `${ cmd; }` and `${| cmd; }` are read like a `$(…)`
 (#594, same suites). A `#` starts a comment where the shell that runs
 the line starts one, after a space, a tab, a newline or an operator

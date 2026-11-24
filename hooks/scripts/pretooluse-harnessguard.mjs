@@ -108,7 +108,16 @@
  *   through wrappers and program runners (xcrun, script, flock, #307;
  *   strace, runuser, #311), bash -c, su -c, find -exec, xargs and a heredoc
  *   fed to a shell (asserted: hooks.test.ts "Not seen block (#289)", and
- *   the #383 rows). A descriptor number in front of the feed is no word of
+ *   the #383 rows). A shell is no closed list of names (#641): tcsh, csh,
+ *   fish and kin, each one's login form and this machine's /etc/shells are
+ *   shells by name (shell-words.mjs SHELLS), and past any list a program
+ *   that is no known reader of standard input (STDIN_READERS), fed text the
+ *   line spells, is judged as a possible shell -- the text is read as the
+ *   script it would run, as a guess, and a write in it is refused (`echo
+ *   'echo x > hooks/x' | some-tool`, `some-tool <<< 'cp evil hooks/x'`);
+ *   text the guard can't read is no finding against such a program.
+ *   Asserted, against bash 3.2 and 5.3 with a stand-in that runs its stdin:
+ *   guards-fedshell.test.ts. A descriptor number in front of the feed is no word of
  *   the shell (#583): `bash 0<<< '...'`, `0<<EOF` and a pipe into `bash
  *   0<&0` are read like the bare forms (asserted: hooks.test.ts "(#583)").
  *   And every other way the line feeds a shell its script (#593), each read
@@ -5247,7 +5256,10 @@ function writeTargets(seg, ctx) {
   // eval's line is its words joined by one space (#283), through the
   // function the run guard reads it with, so the two guards agree on it.
   // #530 -- `source` and `.` of a path that names stdin read it like a shell.
-  const from = cmd === "su" ? "stdin" : cmd === "eval" ? null : scriptSource(cmd, args);
+  // #641 -- the shells this machine's /etc/shells names are shells by name too: the
+  // reader asks for the file once a call, here, where a shell is first told from any
+  // other program (the run and write guards hand it over as they start)
+  const from = cmd === "su" ? "stdin" : cmd === "eval" ? null : scriptSource(cmd, args, () => readText("/etc/shells"));
   if (SHELLS.has(cmd) || cmd === "eval" || cmd === "su" || ((cmd === "source" || cmd === ".") && from)) {
     // what this command reads on stdin is a pipe or text, so a shell its string runs is fed it too
     const fed = Boolean(ctx.fed || STDIN_MOVED || ctx.up.length || fedStdin(seg));
@@ -5287,6 +5299,18 @@ function writeTargets(seg, ctx) {
     // #642 -- a script read from stdin runs under the shell's bare words (`bash -s a b`), which the guard does not count
     else for (const text of texts) nest(text, args.some((a) => !/^[-+]/.test(a)) ? null : []);
     return out;
+  }
+  // #641 -- a program off every list (no shell by name, no known reader of stdin),
+  // fed text the line spells -- a pipe from a printer, a here-string, a heredoc, a
+  // process substitution -- may be a shell: the text is read as the script it would
+  // run, as a guess (its unknown commands' words are no writes), and its redirects
+  // and writers are judged. Text the guard can't read is no finding here, and the
+  // program itself is still judged below by its own words. (A function the line
+  // defines is no unknown program: its body is read where it stands.)
+  if (from?.guess && !ctx.shadow?.names.has(cmd)) {
+    for (const text of scriptLines(from, seg, ctx.up.length ? fedText(ctx.up) : ctx.fed || STDIN_MOVED ? null : [], substitutionText)) {
+      gather(out, deeper(text, { ...ctx, guess: true }));
+    }
   }
   // `rm -rf {hooks,}` is `rm -rf hooks`: spell braces out first, as bash does (#258)
   // (#556: the words as typed are kept for a script or a line of code, whose braces are its own)
