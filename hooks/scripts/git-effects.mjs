@@ -478,6 +478,12 @@ export function inlineAlias(inv, name) {
  * `builtin` names what else git runs itself, for a caller whose own rows
  * sit off this table (the harness guard's `config`, #506): no alias stands
  * in for one, an inline `-c alias.config=status` included.
+ *
+ * #643 -- `steps` on the result holds each name an alias stood in for, in
+ * the order git met them, as { sub, args }: the name and the words after it
+ * at that point of the walk. git looks for a program of its own and then one
+ * on PATH under each of those names before it reads the alias, so a caller
+ * that knows the PATH judges every step, not the last name alone.
  */
 export function resolveAlias(inv, lookup = () => undefined, builtin = () => false) {
   const seen = new Set();
@@ -487,6 +493,7 @@ export function resolveAlias(inv, lookup = () => undefined, builtin = () => fals
     const value = inlineAlias(inv, inv.sub) ?? lookup(inv.sub) ?? lookup(`${inv.sub}.command`);
     if (typeof value !== "string" || value === "") return inv;
     inv.alias ??= inv.sub;
+    (inv.steps ??= []).push({ sub: inv.sub, args: inv.args });
     if (value.startsWith("!")) {
       inv.sub = SHELL_ALIAS;
       inv.shell = value.slice(1);

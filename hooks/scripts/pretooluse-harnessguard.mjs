@@ -461,6 +461,24 @@
  *   pointer, a claim from its manual dated 2026-11-18, measured by the test
  *   wherever git-lfs is installed). An alias does not stand in for such a
  *   program: git runs the one on PATH first, so the name typed is judged.
+ *   An alias that expands to such a subcommand (#643) is judged as the
+ *   subcommand typed, by the same function (gitTool): `git -c alias.x='lfs
+ *   install --force' x` is `git lfs install --force`. The walk is git's
+ *   own (measured, git 2.56.1, by the test each run): under each name --
+ *   the one typed, each one an alias gives on the way, the one the walk
+ *   ends on -- git looks for a command of its own, then a program on PATH,
+ *   and reads the alias of that name last; the first name a program
+ *   answers to is the tool run, with the words that follow it there, a
+ *   reviewed verb passing as it does typed. Every road the resolver reads
+ *   an alias by is covered, since it is the resolver's result that is
+ *   judged: -c, --config-env, GIT_CONFIG_COUNT, the `alias.<name>.command`
+ *   spelling, a key in any letter case, options ahead of the subcommand in
+ *   the value, a chain to any length (git stops a loop, and so does the
+ *   walk), and an alias saved in any file git reads for the folder the
+ *   command runs in -- asked of git itself, under the git folder the line
+ *   names (--git-dir, GIT_DIR). An alias whose value the guard can't read
+ *   is refused as before (#506). Asserted: harnessguard-gittools.test.ts
+ *   "(#643)", each refused line run through real git with a stand-in tool.
  *   With no git to ask, no name is git's own. A name no program answers
  *   to passes -- git refuses the word itself and runs nothing -- unless the
  *   call spells git-<tool>, when an earlier step may be what installs it,
@@ -831,6 +849,35 @@
  *   through the real sed again, and the seeded differential with every
  *   script cut into two to four pieces.
  *
+ *   A script the line feeds sed (#644): a script that reaches sed by a road
+ *   the line spells is read as one given with -e, by the same grammar and
+ *   under the same readings. The -f word is read by the shared reader, as a
+ *   shell's script word is: standard input by its names (/dev/stdin,
+ *   /dev/fd/0, /proc/self/fd/0, and `-`: `-f -` is standard input to BSD sed
+ *   (measured 2026-11-23 with /usr/bin/sed of macOS 27.3) and to GNU sed by
+ *   its manual, read the same day), a process substitution, a descriptor the
+ *   line opened -- the path in any spelling the shell brings to one of those
+ *   names: `/dev/./stdin`, a climb of `../`, a pattern (`/dev/stdi?`),
+ *   braces; and what feeds it is read as a shell's fed script is -- a
+ *   here-string, a heredoc quoted or not, the text echo, printf or `cat
+ *   <<EOF` pipes in or a substitution prints, a group's redirect. The text
+ *   stands among the -e pieces where its -f stood. Text the shell works on
+ *   before sed reads it (a `$` or a backtick; a backslash in an unquoted
+ *   heredoc) is read as typed, with the names the line assigned spelled out,
+ *   and its words judged as an unread script's besides. A fed script the
+ *   guard can't read -- a pipe from a program that is no plain printer, a
+ *   printer's word the shell still works out, a descriptor the line never
+ *   opened -- is judged by what the line spells: every word of what feeds
+ *   it, and every stretch after a `w`, as a file sed writes, and every word
+ *   of the sed command as an unknown program's (#556); so `cat x.sed | sed
+ *   -f - hooks/hooks.json` is refused and `cat x.sed | sed -f - notes.txt`
+ *   passes, the script being content the line doesn't spell. One fed through
+ *   a pipe or a moved stdin around a shell the line nests (`echo ... | bash
+ *   -c 'sed -f /dev/stdin f'`) is out of this reader's sight and refused
+ *   unread. Asserted: harnessguard-sed.test.ts "(#644)" -- the FED rows,
+ *   each run through the real sed again, and a seeded differential with
+ *   every generated script handed over by each road.
+ *
  *   Git's working-tree writers (#557) are judged by their pathspec: checkout,
  *   restore, checkout-index (its -a and --prefix), read-tree -u --prefix,
  *   clean, stash, and any subcommand off the list of those that only read or
@@ -939,7 +986,7 @@
  *
  *   Not seen, dated 2026-11-18 (#631, by the decision of #556; pinned by
  *   harnessguard-sed.test.ts "(#631)", the BOUNDARY rows marked unseen): a
- *   write a sed script file holds, with -e pieces beside the -f as without
+ *   write a sed script file holds, where the line feeds sed none of that file's text (#644), with -e pieces beside the -f as without
  *   them -- `sed -e p -f x` writes what x's own `w` names. GNU sed at an -e
  *   boundary was read from its manual and not run: no gsed on the machine
  *   that measured.
@@ -947,7 +994,7 @@
  *   Not seen, dated 2026-11-10 (#556, by the decision of #289; pinned by
  *   harnessguard-writers.test.ts "(#556)"): a reader's option off its row that
  *   writes a file; code an interpreter runs (`python3 -c`, `node -e`) and the
- *   script sed -f or awk -f reads, which is content the line doesn't spell;
+ *   script sed -f or awk -f reads from a file, content the line doesn't spell or wrote there a step earlier (one the line feeds sed is read, #644);
  *   a word of an unlisted program that the guard can't spell, as
  *   a variable the line never assigns is not (#291); a path inside
  *   a larger word that no `=`, `:` or `,` sets apart; an unlisted program
@@ -1354,6 +1401,11 @@ const SED_READINGS = Object.freeze([
   Object.freeze({ short: false, brackets: false }), Object.freeze({ short: true, brackets: true }),
 ]);
 const SED_BLIND = "runs what sed's input holds as a command (GNU sed's `e`), which the guard can't read";
+// #644 -- why a sed whose script comes through a pipe or a moved stdin around its shell is refused, and how many readings of fed scripts are kept
+const SED_FEED_UNREAD = "feeds sed its script from text another command makes, which the guard can't read";
+const SED_FED_CAP = 32;
+// the files a pattern in sed's -f word may find that are standard input or a descriptor (sedScriptNames)
+const SED_FED_NAMES = Object.freeze(["/dev/stdin", ...Array.from({ length: 10 }, (_, n) => [`/dev/fd/${n}`, `/proc/self/fd/${n}`]).flat()]);
 // awk's `print > "file"` and `>> "file"`.
 const AWK_WRITE = />>?\s*"([^"]+)"/g;
 // An interpreter runs the first bare word it is handed as its script, which
@@ -3990,28 +4042,29 @@ function onPath(program, ctx) {
 /**
  * The git tool one command runs that is not git's own (#634), as { name,
  * args }, or null. A subcommand the installed git does not ship is a program
- * named git-<name> from PATH; and so is the name first typed when an alias
- * stood in for it, where such a program exists: git runs the program ahead
- * of the alias (measured, git 2.56.1). Null for one of git's own, for a
- * reviewed subcommand-and-verb pair (REVIEWED_TOOLS, the verb the first
- * word), for a tool only asked what it is, and for a name no program
- * answers to (onPath): git refuses that word itself and runs nothing
- * (measured, same git).
+ * named git-<name> from PATH. Null for one of git's own, for a reviewed
+ * subcommand-and-verb pair (REVIEWED_TOOLS, the verb the first word), for a
+ * tool only asked what it is, and for a name no program answers to (onPath):
+ * git refuses that word itself and runs nothing (measured, git 2.56.1).
+ *
+ * #643 -- an alias is walked the way git walks it: under each name it looks
+ * for a command of its own, then for a program on PATH, and only then reads
+ * the alias (measured, git 2.56.1: the program runs ahead of an alias of its
+ * name, typed or met part-way down a chain). So every name an alias stood in
+ * for (resolveAlias's `steps`) is judged in order, with the words that follow
+ * it there, and then the name the walk ends on -- each by the one rule a
+ * typed subcommand is judged by. The walk stops where git stops: at the
+ * first name that is git's own or that a program answers to.
  */
-function gitTool(words, inv, ctx) {
-  let name = inv.sub;
-  let args = inv.args;
-  if (inv.alias !== undefined) {
-    if (ownCommand(inv.alias) || !onPath(`git-${inv.alias}`, ctx)) return null;
-    const typed = parseInvocation(["git", ...words], { aliases: false });
-    name = typed.sub;
-    args = typed.args;
+function gitTool(inv, ctx) {
+  for (const { sub: name, args } of [...(inv.steps ?? []), { sub: inv.sub, args: inv.args }]) {
+    if (!name || name === SHELL_ALIAS) return null;
+    if (ownCommand(name)) return null;
+    if (!onPath(`git-${name}`, ctx)) continue; // no program: git reads the alias of this name, or refuses the word
+    const reviewed = REVIEWED_TOOLS.get(name);
+    return reviewed && (reviewed.has(args[0]) || args.every((a) => TOOL_ASKS.has(a))) ? null : { name, args };
   }
-  if (!name) return null;
-  const reviewed = REVIEWED_TOOLS.get(name);
-  if (reviewed && (reviewed.has(args[0]) || args.every((a) => TOOL_ASKS.has(a)))) return null;
-  if (inv.alias === undefined && (ownCommand(name) || !onPath(`git-${name}`, ctx))) return null;
-  return { name, args };
+  return null;
 }
 
 /** The hit for an exec path the guard can't vouch for (#596), named as the line spelled it. */
@@ -4139,7 +4192,16 @@ function gitInvocation(words, ctx) {
   };
   const place = (dirs) => dirs.reduce((at, d) => dirTarget(d, at, ctx.shellDir ?? ctx.dir)[0], ctx.dir);
   const at = place(inv.dirs);
-  resolveAlias(inv, (name) => askGit(["config", "--get", `alias.${name}`], at) || undefined, (sub) => GIT_BUILTINS.has(sub));
+  // #643 -- a saved alias is git's to answer under the git folder the line names (--git-dir, GIT_DIR,
+  // GIT_COMMON_DIR), since that says whose config holds it; one the guard can't read is asked nowhere
+  const repo = {};
+  for (const name of GIT_REPO_VARS) {
+    const held = inv.opts[name] === undefined ? heldEnv(name, ctx) : [inv.opts[name]];
+    if (held.length) repo[name] = held.at(-1);
+  }
+  const dark = Object.values(repo).some((v) => v === UNREADABLE || /[$`]/.test(v));
+  const saved = (name) => (dark ? undefined : askGit(["config", "--get", `alias.${name}`], at, repo) || undefined);
+  resolveAlias(inv, saved, (sub) => GIT_BUILTINS.has(sub));
   return { inv, dir: place(inv.dirs) };
 }
 
@@ -4235,7 +4297,7 @@ function gitTargets(args, seg, ctx, add, out) {
   // #634 -- a subcommand that is not git's own is a program from PATH, and
   // what it writes no word of the line says: where the project has hooks to
   // protect, it is the owner's to run. Its words are still judged below.
-  const tool = hooksGuarded() ? gitTool(words, inv, ctx) : null;
+  const tool = hooksGuarded() ? gitTool(inv, ctx) : null;
   if (tool) out.push({ raw: `git ${tool.name} (git-${tool.name}, a program found on PATH)`, what: TOOL_WHAT });
   if (sub === "maintenance" && rest.find((a) => !a.startsWith("-")) === "start") {
     out.push({ raw: "git maintenance start (a job the system's scheduler runs every hour)", what: SCHEDULE_WHAT });
@@ -4806,8 +4868,10 @@ function sedReadings(args) {
       const value = c + 1 < a.length ? a.slice(c + 1) : args[++i];
       if (a[c] === "e") {
         if (value !== undefined) bsd.scripts.push(value);
-      } else if (a[c] === "f") bsd.filed = true;
-      else bsd.inplace = true;
+      } else if (a[c] === "f") {
+        bsd.filed = true;
+        if (value !== undefined) bsd.scripts.push({ file: value }); // #644 -- where the script file stands among the pieces
+      } else bsd.inplace = true;
       break;
     }
   }
@@ -4835,7 +4899,8 @@ function gnuSedReading(args, anywhere) {
         const value = eq < 0 ? args[++i] : a.slice(eq + 1);
         if (value !== undefined) gnu.scripts.push(value);
       } else if (named("--file")) {
-        if (eq < 0) i++;
+        const value = eq < 0 ? args[++i] : a.slice(eq + 1);
+        if (value !== undefined) gnu.scripts.push({ file: value });
         gnu.filed = true;
       } else if (named("--line-length") && eq < 0) i++;
       continue;
@@ -4857,11 +4922,108 @@ function gnuSedReading(args, anywhere) {
       const value = c + 1 < a.length ? a.slice(c + 1) : args[++i];
       if (a[c] === "e") {
         if (value !== undefined) gnu.scripts.push(value);
-      } else if (a[c] === "f") gnu.filed = true;
+      } else if (a[c] === "f") {
+        gnu.filed = true;
+        if (value !== undefined) gnu.scripts.push({ file: value });
+      }
       break;
     }
   }
   return gnu;
+}
+
+/**
+ * The script a `-f` word names when the line itself feeds it to sed (#644),
+ * or null for a script in a file. The word is read by the shared reader, as
+ * the script word of `source` is (scriptSource): standard input by any of
+ * its names -- and `-`, which BSD sed (measured 2026-11-23, /usr/bin/sed of
+ * macOS 27.3) and GNU sed (its manual, the same day) both read as standard
+ * input -- a process substitution, or a descriptor the line opened. What
+ * feeds it is read as a shell's fed script is (scriptLines): a heredoc, a
+ * here-string, the text a printer pipes in, a substitution's printed text.
+ * Gives { texts, open, dark, hidden, feeder }: each way the text may read;
+ * `open` when the shell works on it before sed sees it -- a `$` or a
+ * backtick, or a backslash in an unquoted heredoc -- and then the names the
+ * line assigned are spelled out as well (expandAssigned); `dark` when the
+ * guard can't read it at all; `hidden` when what feeds it is out of this
+ * reader's sight, a pipe or a moved stdin around a shell the line nests;
+ * `feeder`, the words of whatever feeds it, for a dark one to be judged by.
+ * Nothing feeding a stdin name, or a file redirected onto it, is a script
+ * in a file. The one writer of STDIN_MOVED is the command walk; this reads.
+ */
+function sedFed(value, seg, ctx) {
+  if (!seg) return null;
+  // the word may come to several names once the shell has spelled it: each is read, and what any of them feeds counts
+  const found = sedScriptNames(value, ctx).map((name) => sedFedFrom(name === "-" ? "stdin" : scriptSource("source", [name]), seg, ctx)).filter(Boolean);
+  if (!found.length) return null;
+  return {
+    texts: [...new Set(found.flatMap((f) => f.texts))], open: found.some((f) => f.open), dark: found.some((f) => f.dark),
+    hidden: found.some((f) => f.hidden), feeder: found.map((f) => f.feeder).join("\n"),
+  };
+}
+
+/**
+ * The names a `-f` word comes to once the shell has spelled it (#644): each
+ * word its braces give (`-f /dev/{stdin,null}`), a path made plain from the
+ * folder sed runs in (`/dev/./stdin`, `//dev/stdin`, a climb of `../`), and,
+ * for a path with a `*`, a `?` or a `[` in it, every name of standard input
+ * or of a descriptor the pattern matches (`/dev/stdi?`), since those are
+ * files the shell finds there. `-` and a process substitution stay as typed.
+ */
+function sedScriptNames(value, ctx) {
+  const names = new Set();
+  for (const word of braceExpand(value, ANY)) {
+    if (word === "-" || word.startsWith("<(") || !word.includes("/")) {
+      names.add(word);
+      continue;
+    }
+    const path = resolve(isLost(ctx.dir) ? "/" : ctx.dir, expandHome(word));
+    if (!/[*?[]/.test(path)) {
+      names.add(path);
+      continue;
+    }
+    let pattern = null;
+    try {
+      pattern = new RegExp(`^${path.replace(/[.+^${}()|\\]/g, "\\$&").replace(/\*/g, "[^/]*").replace(/\?/g, "[^/]").replace(/\[!/g, "[^")}$`);
+    } catch {
+      // a pattern this reader can't make sense of may match any of them
+    }
+    for (const name of SED_FED_NAMES) if (!pattern || pattern.test(name)) names.add(name);
+  }
+  return [...names];
+}
+
+/** What one source of a fed script holds (sedFed), where scriptSource read the `-f` word as `from`. */
+function sedFedFrom(from, seg, ctx) {
+  if (!from) return null;
+  const up = ctx.up ?? [];
+  const piped = up.length ? fedText(up) : ctx.fed || STDIN_MOVED ? null : [];
+  const lines = scriptLines(from, seg, from === "stdin" ? piped : [], substitutionText);
+  const bodies = from.body !== undefined ? [from.body]
+    : [...(seg.feeds ?? []), ...(seg.around ?? []), ...(seg.fds ?? [])].map((f) => f.sub).filter((b) => b !== undefined);
+  const feeder = [...(from === "stdin" ? up.map((u) => u.words.join(" ")) : []), ...bodies].join("\n");
+  if (lines === null) return { texts: [], open: false, dark: true, hidden: from === "stdin" && feeder.trim() === "" && Boolean(ctx.fed || STDIN_MOVED), feeder };
+  if (!lines.length) return null;
+  // a heredoc the shell expands, here or in the printer that pipes it: a backslash in it is the shell's too
+  const docs = [seg, ...up].flatMap((s) => s.heredocs ?? []);
+  for (const body of bodies) for (const s of shellSegments(body, READ)) docs.push(...(s.heredocs ?? []));
+  const raw = new Set(docs.filter((h) => !h.quoted).map((h) => h.body));
+  const texts = [];
+  let open = false;
+  let dark = false;
+  for (const line of lines) {
+    texts.push(line);
+    if (!/[$`]/.test(line) && !(raw.has(line) && line.includes("\\"))) continue;
+    open = true;
+    // as typed, and as the shell hands an unquoted heredoc on: a backslash-newline gone, `\\`, `\$` and a `\` before a backtick unescaped
+    const handed = raw.has(line) ? [line, line.replace(/\\\n/g, "").replace(/\\([\\$`])/g, "$1")] : [line];
+    for (const one of handed) {
+      const spelt = expandAssigned(one, ctx.vars, MAX_PLACES);
+      if (spelt.lost) dark = true;
+      texts.push(one, ...spelt.raws);
+    }
+  }
+  return { texts: [...new Set(texts)], open, dark, hidden: false, feeder };
 }
 
 /**
@@ -4887,7 +5049,7 @@ function gnuSedReading(args, anywhere) {
  * well, readable or not, since the file's last line can leave open what a
  * piece closes.
  */
-function sedTargets(args, ctx, out, add) {
+function sedTargets(args, ctx, out, add, seg) {
   const name = (raw) => {
     const from = raw.replace(/^[ \t]+/, "");
     const cut = from.search(/[;}]/);
@@ -4907,13 +5069,44 @@ function sedTargets(args, ctx, out, add) {
   };
   // each reading's script as the pieces it came in (#631): two readings may join to one text and part where a piece ends
   const scripts = new Map();
+  let unread = false;
+  const feeds = new Map();
   for (const r of sedReadings(args)) {
     const typed = r.scripts.length > 0 || r.filed;
     if (r.inplace) for (const f of typed ? r.files : r.files.slice(1)) add(f);
-    const pieces = typed ? r.scripts : r.files.slice(0, 1);
-    if (pieces.length) scripts.set(JSON.stringify([r.filed, pieces]), { pieces, filed: r.filed });
+    // #644 -- a script file the line itself feeds sed stands among the pieces as its text, in each way the
+    // line may spell it; one in a file stays out, as before, and the pieces beside it are half a script
+    let lists = [[]];
+    let filed = false;
+    for (const piece of typed ? r.scripts : r.files.slice(0, 1)) {
+      if (typeof piece === "string") {
+        for (const list of lists) list.push(piece);
+        continue;
+      }
+      if (!feeds.has(piece.file)) feeds.set(piece.file, sedFed(piece.file, seg, ctx));
+      const fed = feeds.get(piece.file);
+      const over = fed !== null && lists.length * fed.texts.length > SED_FED_CAP;
+      // text the shell works on before sed reads it (`open`) is judged as read and as a script nobody could read
+      if (fed === null || fed.dark || fed.open || over) filed = true;
+      if (over) unread = true;
+      else if (fed?.texts.length) lists = lists.flatMap((list) => fed.texts.map((text) => [...list, text]));
+    }
+    for (const pieces of lists) if (pieces.length) scripts.set(JSON.stringify([filed, pieces]), { pieces, filed });
   }
-  let unread = false;
+  // a fed script the guard can't read (#644): what feeds it is judged word by word as names sed might write, and
+  // every word of the command as an unknown program's; one fed from where this reader can't look is refused unread
+  for (const fed of feeds.values()) {
+    if (!fed?.dark) continue;
+    unread = true;
+    if (fed.hidden) out.push({ deep: true, why: SED_FEED_UNREAD });
+    const told = fed.feeder.replace(/['"]/g, "");
+    for (let k = 0; k < told.length; k++) {
+      if (told[k] !== "w" && told[k] !== "W") continue;
+      const e = told.indexOf("\n", k);
+      guess(told.slice(k + 1, e < 0 ? told.length : e));
+    }
+    for (const word of told.split(/\s+/)) guess(word);
+  }
   for (const { pieces, filed } of scripts.values()) {
     const text = pieces.join("\n");
     // where each piece but the last ends in the joined text: the newline that stands for the boundary
@@ -5353,7 +5546,7 @@ function writeTargets(seg, ctx) {
       args.some((a) => /^-[A-Za-z]*i/.test(a) || a.startsWith("--in-place"))) {
     for (const o of plain(args)) add(o);
     // #619 -- and sed's script writes what it writes, in place or not
-    if (SEDS.has(cmd)) sedTargets(typed, ctx, out, add);
+    if (SEDS.has(cmd)) sedTargets(typed, ctx, out, add, seg);
   } else if (cmd === "dd") {
     for (const a of args) if (a.startsWith("of=")) add(a.slice(3));
   } else if (cmd === "curl") curlTargets(args, ctx, add);
@@ -5401,7 +5594,7 @@ function writeTargets(seg, ctx) {
   else {
     // #556 -- what the program itself writes: sed and awk by their script, a
     // reader by its row, any other by every path its words spell
-    if (SEDS.has(cmd)) sedTargets(typed, ctx, out, add);
+    if (SEDS.has(cmd)) sedTargets(typed, ctx, out, add, seg);
     else if (AWKS.has(cmd)) awkTargets(typed, add);
     else {
       namedTargets(cmd, typed, args, ctx, out, add);

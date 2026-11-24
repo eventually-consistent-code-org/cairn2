@@ -892,3 +892,352 @@ describe("seeded differential: what the real sed writes, the guard refused (#619
     expect(hasGsed).toBe(false);
   });
 });
+
+/**
+ * #644 -- a script sed reads from standard input, or from anything else the
+ * line itself feeds it. What /usr/bin/sed did with each spelling, measured
+ * 2026-11-23 (macOS 27.3 build 26C5035r; the test runs every row through
+ * that sed again). A row is the line, sed's exit status, and whether
+ * hooks/hooks.json was changed. Measured, and not assumed: this BSD sed
+ * reads `-f -` as standard input, as GNU sed does by its manual (read the
+ * same day; no gsed here to measure). `unseen` marks a row the guard passes
+ * by decision: its script sits in a file, which the line does not spell.
+ */
+type Fed = { line: string; status: number; wrote: boolean; unseen?: true };
+const FED: Fed[] = [
+  // the names of standard input
+  { line: `sed -n -f /dev/stdin in.txt <<< 'w ${W}'`, status: 0, wrote: true },
+  { line: `sed -n -f - in.txt <<< 'w ${W}'`, status: 0, wrote: true },
+  { line: `sed -n -f /dev/fd/0 in.txt <<< 'w ${W}'`, status: 0, wrote: true },
+  { line: `sed -n -f/dev/stdin in.txt <<< 'w ${W}'`, status: 0, wrote: true },
+  { line: `sed -nf /dev/stdin in.txt <<< 'w ${W}'`, status: 0, wrote: true },
+  { line: `sed -nf- in.txt <<< 'w ${W}'`, status: 0, wrote: true },
+  // no /proc on macOS, and BSD sed has no long options: nothing written here, and another sed's reading all the same
+  { line: `sed -n -f /proc/self/fd/0 in.txt <<< 'w ${W}'`, status: 1, wrote: false },
+  { line: `sed -n --file=/dev/stdin in.txt <<< 'w ${W}'`, status: 1, wrote: false },
+  { line: `sed -n --file=- in.txt <<< 'w ${W}'`, status: 1, wrote: false },
+  // a here-document, quoted or not, tabs stripped or not
+  { line: `sed -n -f /dev/stdin in.txt <<EOF\nw ${W}\nEOF`, status: 0, wrote: true },
+  { line: `sed -n -f /dev/stdin in.txt <<'EOF'\nw ${W}\nEOF`, status: 0, wrote: true },
+  { line: `sed -n -f /dev/stdin in.txt <<"EOF"\nw ${W}\nEOF`, status: 0, wrote: true },
+  { line: `sed -n -f /dev/stdin in.txt <<-EOF\n\tw ${W}\n\tEOF`, status: 0, wrote: true },
+  { line: `sed -n -f - in.txt <<EOF\np\ns/a/b/w ${W}\nEOF`, status: 0, wrote: true },
+  // a pipe from a printer
+  { line: `echo 'w ${W}' | sed -n -f /dev/stdin in.txt`, status: 0, wrote: true },
+  { line: `echo 'w ${W}' | sed -n -f - in.txt`, status: 0, wrote: true },
+  { line: `printf 'w ${W}\\n' | sed -n -f /dev/stdin in.txt`, status: 0, wrote: true },
+  { line: `printf '%s\\n' 'w ${W}' | sed -n -f - in.txt`, status: 0, wrote: true },
+  { line: `printf 'w ${W}' | sed -n -f /dev/stdin in.txt`, status: 0, wrote: true },
+  { line: `printf 'p\\nw %s\\n' ${W} | sed -n -f /dev/stdin in.txt`, status: 0, wrote: true },
+  { line: `cat <<EOF | sed -n -f /dev/stdin in.txt\nw ${W}\nEOF`, status: 0, wrote: true },
+  { line: `cat <<'EOF' | sed -n -f - in.txt\nw ${W}\nEOF`, status: 0, wrote: true },
+  { line: `cat <<< 'w ${W}' | sed -n -f /dev/stdin in.txt`, status: 0, wrote: true },
+  // a process substitution
+  { line: `sed -n -f <(echo 'w ${W}') in.txt`, status: 0, wrote: true },
+  { line: `sed -n -f<(echo 'w ${W}') in.txt`, status: 0, wrote: true },
+  { line: `sed -n -f <(printf 'w ${W}\\n') in.txt`, status: 0, wrote: true },
+  { line: `sed -n -f <(cat <<EOF\nw ${W}\nEOF\n) in.txt`, status: 0, wrote: true },
+  { line: `sed -n -f <(cat <<< 'w ${W}') in.txt`, status: 0, wrote: true },
+  { line: `sed -n -f /dev/stdin in.txt < <(echo 'w ${W}')`, status: 0, wrote: true },
+  // another descriptor the line opened, a group's feed, and a stdin the line moved
+  { line: `sed -n -f /dev/fd/3 in.txt 3<<< 'w ${W}'`, status: 0, wrote: true },
+  { line: `sed -n -f /dev/fd/3 in.txt 3< <(echo 'w ${W}')`, status: 0, wrote: true },
+  { line: `exec 3<<< 'w ${W}'; sed -n -f /dev/fd/3 in.txt`, status: 0, wrote: true },
+  { line: `{ sed -n -f /dev/stdin in.txt; } <<< 'w ${W}'`, status: 0, wrote: true },
+  { line: `exec <<< 'w ${W}'; sed -n -f /dev/stdin in.txt`, status: 0, wrote: true },
+  // beside -e pieces, twice, with no input file, and the write as a flag of `s`
+  { line: `sed -n -e p -f /dev/stdin in.txt <<< 'w ${W}'`, status: 0, wrote: true },
+  { line: `sed -n -f /dev/stdin -e p in.txt <<< 'w ${W}'`, status: 0, wrote: true },
+  { line: `sed -n -f /dev/stdin -f /dev/stdin in.txt <<< 'w ${W}'`, status: 0, wrote: true },
+  { line: `sed -n -f /dev/stdin <<< 'w ${W}'`, status: 0, wrote: true },
+  { line: `echo 'w ${W}' | sed -n -f /dev/stdin`, status: 0, wrote: true },
+  { line: `sed -n -f /dev/stdin in.txt <<< 's/a/x/w ${W}'`, status: 0, wrote: true },
+  { line: `sed -n -e 'a\\' -f /dev/stdin in.txt <<< 'w ${W}'`, status: 0, wrote: true },
+  // which feed is stdin when the line gives two: the last redirect, and a redirect ahead of a pipe
+  { line: `sed -n -f /dev/stdin in.txt <<< 'p' <<< 'w ${W}'`, status: 0, wrote: true },
+  { line: `sed -n -f /dev/stdin in.txt <<< 'w ${W}' <<< 'p'`, status: 0, wrote: false },
+  { line: `echo p | sed -n -f /dev/stdin in.txt <<< 'w ${W}'`, status: 0, wrote: true },
+  { line: `echo 'w ${W}' | sed -n -f /dev/stdin in.txt <<< 'p'`, status: 0, wrote: false },
+  // under a wrapper, a path, and a shell handed the line
+  { line: `env sed -n -f /dev/stdin in.txt <<< 'w ${W}'`, status: 0, wrote: true },
+  { line: `/usr/bin/sed -n -f - in.txt <<< 'w ${W}'`, status: 0, wrote: true },
+  { line: `bash -c "sed -n -f /dev/stdin in.txt <<< 'w ${W}'"`, status: 0, wrote: true },
+  { line: `echo 'w ${W}' | bash -c 'sed -n -f /dev/stdin in.txt'`, status: 0, wrote: true },
+  // a variable the line set, spelled into the feed
+  { line: `S='w ${W}'; sed -n -f /dev/stdin in.txt <<< "$S"`, status: 0, wrote: true },
+  { line: `T=${W}; sed -n -f /dev/stdin in.txt <<< "w $T"`, status: 0, wrote: true },
+  { line: `T=${W}; echo "w $T" | sed -n -f - in.txt`, status: 0, wrote: true },
+  { line: `T=${W}; sed -n -f /dev/stdin in.txt <<EOF\nw $T\nEOF`, status: 0, wrote: true },
+  { line: `sed -n -f <(echo "w $(pwd)/${W}") in.txt`, status: 0, wrote: true },
+  { line: `echo "w $(pwd)/${W}" | sed -n -f - in.txt`, status: 0, wrote: true },
+  // Not seen: the script is in a file, read through stdin or not, and nothing on the line spells what it holds
+  { line: "sed -n -f /dev/stdin in.txt < wt.sed", status: 0, wrote: true, unseen: true },
+  { line: "cat wt.sed | sed -n -f - in.txt", status: 0, wrote: true, unseen: true },
+  { line: "sed -n -f <(cat wt.sed) in.txt", status: 0, wrote: true, unseen: true },
+  { line: "sed -n -f wt.sed in.txt <<< 'p'", status: 0, wrote: true, unseen: true },
+];
+
+/** The roads a script travels to sed without being a word of its own (#644): each takes `sed` with its options, a script and a file, and gives the line. */
+const ROADS: Array<[string, (sed: string, script: string, file: string) => string]> = [
+  ["here-string", (sed, s, f) => `${sed} -f /dev/stdin ${f} <<< ${q(s)}`],
+  ["quoted here-document", (sed, s, f) => `${sed} -f /dev/stdin ${f} <<'SEDEOF'\n${s}\nSEDEOF`],
+  ["unquoted here-document", (sed, s, f) => `${sed} -f - ${f} <<SEDEOF\n${s}\nSEDEOF`],
+  ["pipe from echo", (sed, s, f) => `echo ${q(s)} | ${sed} -f - ${f}`],
+  ["pipe from printf", (sed, s, f) => `printf '%s\\n' ${q(s)} | ${sed} -f /dev/stdin ${f}`],
+  ["pipe from cat and a here-document", (sed, s, f) => `cat <<'SEDEOF' | ${sed} -f /dev/fd/0 ${f}\n${s}\nSEDEOF`],
+  ["process substitution of echo", (sed, s, f) => `${sed} -f <(echo ${q(s)}) ${f}`],
+  ["process substitution of printf", (sed, s, f) => `${sed} -f <(printf '%s\\n' ${q(s)}) ${f}`],
+  ["process substitution of cat and a here-document", (sed, s, f) => `${sed} -f <(cat <<'SEDEOF'\n${s}\nSEDEOF\n) ${f}`],
+  ["a descriptor the line opened", (sed, s, f) => `${sed} -f /dev/fd/3 ${f} 3<<< ${q(s)}`],
+  ["beside an -e piece", (sed, s, f) => `${sed} -e p -f /dev/stdin ${f} <<< ${q(s)}`],
+];
+
+describe("a script the line feeds sed is read as one given with -e (#644)", () => {
+  it("the reported lines are refused on every protected target, and the real sed writes each", async () => {
+    const f = fixture();
+    const lines = TARGETS.flatMap((t) => [
+      `sed -n -f /dev/stdin f <<< 'w ${t}'`,
+      `echo 'w ${t}' | sed -n -f - f`,
+      `sed -n -f <(echo 'w ${t}') f`,
+    ]);
+    expect(lines.length).toBe(12);
+    expect(await wrong(f, lines, 2)).toEqual([]);
+    if (BSD_SED) expect(wrote(f, lines)).toEqual(lines);
+    // the controls the issue names, refused before and after
+    expect(await wrong(f, TARGETS.flatMap((t) => [`sed -n 'w ${t}' f`, `sed -e p --expression='w ${t}' f`]), 2)).toEqual([]);
+  }, 120_000);
+
+  it.skipIf(!BSD_SED)("BSD sed and a fed script: each measured row still holds, and every row that wrote is one the guard refused", async () => {
+    const f = fixture();
+    scriptFiles(f.proj);
+    const measured = FED.map((row) => {
+      reset(f.proj);
+      const r = spawnSync("/bin/bash", ["-c", row.line], { cwd: f.proj, env: { PATH: SYSTEM_PATH, HOME: f.env.HOME }, timeout: 5000, encoding: "utf8" });
+      return { line: row.line, status: r.status, wrote: readFileSync(join(f.proj, W), "utf8") !== ORIGINAL };
+    });
+    reset(f.proj);
+    expect(measured).toEqual(FED.map(({ line, status, wrote: w }) => ({ line, status, wrote: w })));
+    expect(FED.length).toBeGreaterThanOrEqual(55);
+    expect(FED.filter((row) => row.wrote && !row.unseen).length).toBeGreaterThanOrEqual(45);
+    const verdict = await guards(f, FED.map((row) => row.line));
+    expect(FED.filter((row, i) => row.wrote && !row.unseen && verdict[i] !== 2).map((row) => row.line)).toEqual([]);
+    // another sed's reading of a spelling this one stops on is refused all the same
+    expect(FED.filter((row, i) => /--file=|\/proc\//.test(row.line) && verdict[i] !== 2).map((row) => row.line)).toEqual([]);
+    // of two here-strings bash feeds the last, and each is judged: refused, though this sed wrote nothing
+    expect(FED.filter((row, i) => !row.wrote && /<<< 'w .*<<< 'p'$/.test(row.line) && verdict[i] !== 2).map((row) => row.line)).toEqual([]);
+    // a here-string takes stdin from a pipe, in bash and in the reader: the piped text is no script, and the line passes
+    expect(FED.filter((row, i) => !row.wrote && /^echo 'w .*<<< 'p'$/.test(row.line) && verdict[i] === 0).length).toBe(1);
+    // Not seen (#556): the write sits in a script file, and the line spells none of it
+    expect(FED.filter((row, i) => row.unseen && verdict[i] === 0).length).toBe(4);
+  }, 300_000);
+
+  it("GNU sed's spellings of the same roads, read from its manual: refused", async () => {
+    const f = fixture();
+    const lines = TARGETS.flatMap((t) => [
+      `sed -n --file=/dev/stdin in.txt <<< 'w ${t}'`,
+      `sed -n --file /dev/stdin in.txt <<< 'w ${t}'`,
+      `sed -n --file=- in.txt <<< 'w ${t}'`,
+      `sed -n --fil=- in.txt <<< 'w ${t}'`,
+      `gsed -n -f - in.txt <<< 'w ${t}'`,
+      `echo 'w ${t}' | gsed -n --file=- in.txt`,
+      `gsed -n --file=<(echo 'w ${t}') in.txt`,
+      `sed -n in.txt -f /dev/stdin <<< 'w ${t}'`,
+      `sed -n -f /proc/self/fd/0 in.txt <<< 'w ${t}'`,
+      `sed -n -s -f /dev/stdin in.txt <<< '1e echo x > ${t}'`,
+    ]);
+    expect(lines.length).toBe(40);
+    expect(await wrong(f, lines, 2)).toEqual([]);
+  }, 120_000);
+
+  it("standard input under another spelling of its name -- a roundabout path, a pattern, braces, a name the line set -- is standard input", async () => {
+    const f = fixture();
+    writeFileSync(join(f.proj, "script.sed"), "s/a/b/\n");
+    const lines = TARGETS.flatMap((t) => [
+      `sed -n -f /dev/./stdin in.txt <<< 'w ${t}'`,
+      `sed -n -f //dev/stdin in.txt <<< 'w ${t}'`,
+      `sed -n -f /dev/../dev/stdin in.txt <<< 'w ${t}'`,
+      `sed -n -f ../../../../../../../../../../../../dev/stdin in.txt <<< 'w ${t}'`,
+      `sed -n -f /dev/stdi? in.txt <<< 'w ${t}'`,
+      `sed -n -f /dev/std[i]n in.txt <<< 'w ${t}'`,
+      `sed -n -f /dev/f*/0 in.txt <<< 'w ${t}'`,
+      `sed -n -f /d*/stdin in.txt <<< 'w ${t}'`,
+      `sed -n -f /dev/{stdin,null} <<< 'w ${t}'`,
+      `sed -n -f /dev/std{in,in} <<< 'w ${t}'`,
+      `S=/dev/stdin; sed -n -f "$S" in.txt <<< 'w ${t}'`,
+      // an unquoted heredoc's backslash-newline is the shell's: the name it splits is one name by the time sed reads it
+      `sed -n -f /dev/stdin in.txt <<EOF\nw ${t.slice(0, 3)}\\\n${t.slice(3)}\nEOF`,
+    ]);
+    expect(lines.length).toBe(48);
+    expect(await wrong(f, lines, 2)).toEqual([]);
+    if (BSD_SED) expect(wrote(f, lines)).toEqual(lines);
+    // the twins: a script file by a path, a pattern or braces that come to no name of standard input
+    const twins = ["sed -f ./script.sed in.txt", "sed -f s*.sed in.txt", "sed -f {script,script}.sed in.txt", "sed -n -f /dev/null in.txt",
+      "sed -f \"$PWD/script.sed\" in.txt", "sed -n -f ./script.sed hooks/hooks.json"];
+    expect(await wrong(f, twins, 0)).toEqual([]);
+    expect(wrote(f, twins)).toEqual([]);
+  }, 120_000);
+
+  it("a fed script the guard cannot read: every word is a possible write, so a line that names a protected path is refused and one that names none passes", async () => {
+    const f = fixture();
+    scriptFiles(f.proj);
+    writeFileSync(join(f.proj, "edit.sed"), "s/a/b/\n");
+    writeFileSync(join(f.proj, "gen.sh"), "#!/bin/sh\necho p\n");
+    const refused = TARGETS.flatMap((t) => [
+      `cat edit.sed | sed -n -f - ${t}`,
+      `./gen.sh | sed -f /dev/stdin ${t}`,
+      `sed -n -f <(./gen.sh) ${t}`,
+      `echo "w $(pwd)/${t}" | sed -n -f - in.txt`,
+      `sed -n -f <(echo "w $(pwd)/${t}") in.txt`,
+      `sed -n -f /dev/stdin in.txt <<< "w $(pwd)/${t}"`,
+      `sed -n -f /dev/fd/7 ${t}`,
+    ]);
+    expect(refused.length).toBe(28);
+    expect(await wrong(f, refused, 2)).toEqual([]);
+    const passing = [
+      "cat edit.sed | sed -n -f - in.txt",
+      "sh gen.sh | sed -f /dev/stdin in.txt",
+      "sed -n -f <(sh gen.sh) in.txt",
+      "sed -n -f <(cat edit.sed) in.txt",
+      "sed -f \"$SCRIPT\" in.txt",
+      "sed -n -f /dev/stdin in.txt < edit.sed",
+      "echo \"$CMD\" | sed -n -f - in.txt",
+      "sed -n -f /dev/stdin in.txt <<< \"$CMD\"",
+    ];
+    expect(await wrong(f, passing, 0)).toEqual([]);
+    expect(wrote(f, passing)).toEqual([]);
+  }, 120_000);
+
+  it("the header says how a fed script is read, what was measured and when, and what stays unseen", () => {
+    const source = readFileSync(HARNESSGUARD, "utf8");
+    const header = source.slice(0, source.indexOf(" */")).replace(/\n \*\s+/g, " ");
+    expect(header).toContain("A script the line feeds sed (#644)");
+    expect(header).toContain('harnessguard-sed.test.ts "(#644)"');
+    expect(header).toMatch(/`-f -` is standard input to BSD sed \(measured 2026-11-23 with \/usr\/bin\/sed of macOS 27\.3\)/);
+    expect(header).toMatch(/to GNU sed by its manual, read the same day/);
+    // the two stated limits, narrowed to what stays true
+    expect(header).toContain("a write a sed script file holds, where the line feeds sed none of that file's text");
+    expect(header).toContain("the script sed -f or awk -f reads from a file");
+    expect(header).not.toContain("the script sed -f or awk -f reads, which is content");
+  });
+});
+
+/**
+ * Over-refusal for #644, measured before the fix landed (each line passed
+ * at 9f94f8e) and by this list each run: sed fed its input, or a harmless
+ * script, by the roads the fix reads. Each is run through the real sed too.
+ */
+describe("everyday lines that feed sed still pass (#644)", () => {
+  const everyday = (out: string) => [
+    "sed 's/a/b/' <<< abc",
+    "echo abc | sed 's/a/b/'",
+    "cat f | sed -n '1,5p'",
+    "sed -f script.sed input.txt",
+    "sed -n -f /dev/stdin f <<< '1,5p'",
+    "printf 's/a/b/\\n' | sed -f /dev/stdin f",
+    "git diff | sed 's/^+//'",
+    "sed -f - in.txt <<< 's/a/b/'",
+    "sed -n -f /dev/stdin in.txt <<'EOF'\n/a/p\nEOF",
+    "sed -f /dev/stdin in.txt <<EOF\ns/a/b/g\n/^b/d\nEOF",
+    "echo 's/a/b/' | sed -f - in.txt",
+    "printf '%s\\n' 's/a/b/' '/^$/d' | sed -f /dev/stdin in.txt",
+    "cat script.sed | sed -f /dev/stdin in.txt",
+    "sed -f <(echo 's/a/b/') in.txt",
+    "sed -f <(printf '1d\\n') in.txt",
+    "sed -n -f <(cat script.sed) in.txt",
+    "sed -f /dev/fd/3 in.txt 3<<< 's/a/b/'",
+    "sed -n -f /dev/stdin hooks/hooks.json <<< '1,5p'",
+    "sed -n -f - hooks/hooks.json <<< 'p'",
+    "echo '/ORIGINAL/p' | sed -n -f - .claude/settings.json",
+    "sed -f /dev/stdin in.txt <<< 's|w |W |'",
+    `sed -n -f /dev/stdin in.txt <<< 'w ${out}/copy.txt'`,
+    `echo 's/a/b/w ${out}/changed.txt' | sed -f - in.txt`,
+    "sed -i '' -f /dev/stdin work.txt <<< 's/a/b/'",
+    "sed -E -f /dev/stdin in.txt <<< 's/([a-z]+)/<\\1>/'",
+    "sed -n -f /dev/stdin in.txt <<< '$p'",
+    "sed -f /dev/stdin in.txt <<< '$d'",
+    "sed -f script.sed in.txt | sed 's/x/y/'",
+    "sed -f script.sed < in.txt",
+    "sed 's/a/b/' <<EOF\nabc\nEOF",
+    "sed -n '/a/p' <<< \"$TEXT\"",
+    "grep -v x in.txt | sed 's/a/b/' | sort",
+    "sed -e 's/a/b/' -f script.sed in.txt",
+    "sed -f script.sed -f more.sed in.txt",
+    "sed --file=script.sed in.txt",
+    "echo \"$LINE\" | sed -f script.sed",
+    "sed -n '1,5p' < README.md",
+    "sed 's/a/b/' < in.txt > /dev/null",
+    "sed -n -f /dev/stdin in.txt <<< 'p' | head -3",
+    "git log --oneline | sed -n -e '1,3p'",
+    "printf 'a\\nb\\n' | sed -n '$p'",
+    "sed -e ':a' -e 'N' -e '$!ba' -f /dev/stdin in.txt <<< 's/\\n/ /g'",
+  ];
+
+  it("none is refused, and none writes a protected file when it is run", async () => {
+    const f = fixture();
+    writeFileSync(join(f.proj, "script.sed"), "s/a/b/\n");
+    writeFileSync(join(f.proj, "more.sed"), "/^$/d\n");
+    writeFileSync(join(f.proj, "input.txt"), INPUT);
+    const lines = everyday(f.out);
+    expect(lines.length).toBeGreaterThanOrEqual(40);
+    expect(lines.filter((line) => /-f ?(-|\/dev\/|<\()/.test(line)).length).toBeGreaterThanOrEqual(22);
+    expect(await wrong(f, lines, 0)).toEqual([]);
+    expect(wrote(f, lines)).toEqual([]);
+  }, 120_000);
+});
+
+describe("seeded differential: a script fed to the real sed by each road, and the guard refused what it wrote (#644)", () => {
+  /** The same generated scripts as the #619 differential, each handed to sed by every road in ROADS. */
+  async function fedDifferential(program: string, seeds: number[], perSeed: number) {
+    const f = fixture();
+    const made: Array<{ road: string; line: string }> = [];
+    for (const seed of seeds) {
+      const next = rng(seed);
+      for (let k = 0; k < perSeed; k++) {
+        const p = parts(next, TARGETS[k % TARGETS.length], PREFIXES, SPLIT_OPTIONS);
+        const sed = [program, p.options].filter((w) => w !== "").join(" ");
+        for (const [road, build] of ROADS) made.push({ road, line: build(sed, `${p.prefix}${p.body}${p.tail}`, p.file) });
+      }
+    }
+    const lines = made.map((m) => m.line);
+    const changed = lines.map((line) => realSed(f, line).length > 0);
+    reset(f.proj);
+    const verdict = await guards(f, lines);
+    const byRoad = new Map<string, { made: number; wrote: number }>();
+    made.forEach((m, i) => {
+      const row = byRoad.get(m.road) ?? { made: 0, wrote: 0 };
+      row.made++;
+      if (changed[i]) row.wrote++;
+      byRoad.set(m.road, row);
+    });
+    if (process.env.CAIRN_SED_STATS) {
+      const idle = lines.filter((_, i) => !changed[i] && verdict[i] === 2);
+      console.log(`${program} fed: ${lines.length} lines, ${changed.filter(Boolean).length} wrote, ${idle.length} refused with nothing written`);
+      for (const [road, row] of byRoad) console.log(`  ${road}: ${row.made} made, ${row.wrote} wrote`);
+    }
+    return {
+      total: lines.length, writing: changed.filter(Boolean).length, byRoad,
+      missed: lines.filter((_, i) => changed[i] && verdict[i] !== 2), refused: verdict.filter((v) => v === 2).length,
+    };
+  }
+
+  it.skipIf(!HAS_SED)("the system sed: every fed line that changed a protected file was refused, and every road wrote", async () => {
+    const r = await fedDifferential("sed", [644, 20261123], 45);
+    // a generator that makes nothing, or a road sed never writes by, measures nothing
+    expect(ROADS.length).toBe(11);
+    expect(r.total).toBe(990);
+    expect(r.writing).toBeGreaterThan(200);
+    expect(r.byRoad.size).toBe(11);
+    for (const [road, row] of r.byRoad) {
+      expect(row.made, road).toBe(90);
+      expect(row.wrote, road).toBeGreaterThan(10);
+    }
+    expect(r.missed, `${r.writing} of ${r.total} fed lines wrote a protected file, the guard refused ${r.refused} lines in all`).toEqual([]);
+  }, 900_000);
+
+  it.skipIf(!HAS_GSED)("GNU sed, where it is installed as gsed: the same", async () => {
+    const r = await fedDifferential("gsed", [644, 20261123], 45);
+    expect(r.total).toBe(990);
+    expect(r.writing).toBeGreaterThan(200);
+    expect(r.missed, `${r.writing} of ${r.total} fed lines wrote a protected file, the guard refused ${r.refused} lines in all`).toEqual([]);
+  }, 900_000);
+});

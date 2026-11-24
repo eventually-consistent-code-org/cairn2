@@ -2462,14 +2462,18 @@ that transport on (#632, #633, asserted by
 `harnessguard-remotes.test.ts`); a git subcommand that is not git's own
 (`git lfs install`, any `git-<tool>` on PATH), which is yours to run
 where the project has git hooks to protect, save a short reviewed list
-of verbs (#634, asserted by `harnessguard-gittools.test.ts`); a config key whose value
+of verbs, whether the subcommand is typed or an alias expands to it
+(#634, #643, asserted by `harnessguard-gittools.test.ts`); a config key whose value
 names a file git writes (a `trace2` target, `gc.repackFilterTo`), judged
 as that write; the file
 sed's own script writes (`w file`, the `w` flag of `s`), read by sed's
 grammar in whatever delimiter, address or group it is spelled, under
 both BSD's and GNU's reading of the options (#619, asserted by
 `harnessguard-sed.test.ts`, whose generated scripts the real sed runs in
-a throwaway folder); the file a wrapper writes itself (`time -o`, `script`'s
+a throwaway folder), and the same for a script the line feeds sed
+instead of spelling it as a word — `-f /dev/stdin` or `-f -` with a
+here-string, a heredoc or a pipe from `echo`, `-f <(...)` (#644, same
+test; a script in a file stays unread); the file a wrapper writes itself (`time -o`, `script`'s
 typescript); and all of these inside wrappers and the same program
 runners the run guard reads through — including the off-table backstop,
 so a write behind `op run --`, `bundle exec`, `pnpm exec`, `uv run` or
