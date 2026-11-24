@@ -61,6 +61,17 @@
  *   a limited type's unreadable target is refused, not guessed (asserted:
  *   writeguard.test.ts, "a redirect after a cd the guard can't read").
  *
+ *   #641: text the line feeds a program on none of the guards' lists (no
+ *   shell by name, no known reader of standard input, shell-words.mjs
+ *   STDIN_READERS) is read as the script a shell would run, for its
+ *   redirects, since the program may be a shell nobody listed: `echo 'echo x
+ *   > src/a.ts' | some-tool` is refused for a read-only type, as the same
+ *   line into tcsh, csh or fish is, shells by name now. Text the guard can't
+ *   read is no finding against such a program. A program whose words are code
+ *   in another language (TEXT_ARGS: python, node, awk, psql ...) is fed that
+ *   language too, and is not read: `>` and `=>` are no redirects there.
+ *   Asserted: writeguard.test.ts "(#641)".
+ *
  *   A nested line is read the same way (#511), through the reader's own
  *   helpers, with the words spelled first (spellWords): `sh -c`, `bash -lc`,
  *   `eval` (whose cd and assignments stay in this shell), `su -c`, a heredoc
@@ -183,6 +194,14 @@ import {
 } from "./shell-words.mjs";
 // #593 -- what a shell reads as its script, by every way the line feeds it
 import { movesStdin, stdinLines } from "./shell-words.mjs";
+// #641 -- a shell the lists don't name: the machine's own /etc/shells, and the text a program that may be one is fed
+import { machineShells, printedText, scriptLines, scriptSource } from "./shell-words.mjs";
+
+try {
+  machineShells(readFileSync("/etc/shells", "utf8"));
+} catch {
+  // no such file on this machine: the names shell-words.mjs holds stand
+}
 
 // #358 -- the breaker loads on its own: a breaker.mjs that is missing or
 // broken leaves this guard refusing exactly as before, never crashed
@@ -369,6 +388,9 @@ function shellWrites(command, cwd) {
     let { dirs } = from;
     let vars = seedVars(segs, from.vars, spell);
     let upstream = null;
+    // #641 -- the names the line makes functions of: a call to one is no unknown program
+    const defined = new Set(segs.flatMap((s) => (s.op === "(" && s.words.length === 1 ? [commandName(s.words[0])]
+      : s.reserved?.includes("function") ? [commandName(String(s.reserved[s.reserved.indexOf("function") + 1] ?? "").replace(/\(\)$/, ""))] : [])));
     for (const seg of segs) {
       if (overBudget(READ.budget)) { unread("a line longer than the guard reads"); return from; }
       const piped = upstream;
@@ -398,6 +420,18 @@ function shellWrites(command, cwd) {
         const pagers = pagerCommands(assigns, words);
         if (pagers.length && depth >= MAX_NEST) unread("a line nested deeper than the guard reads");
         else for (const inner of pagers) nest(inner);
+
+        // #641 -- a program off every list (no shell by name, no known reader of stdin),
+        // fed text the line spells, may be a shell: the text is read as the script it
+        // would run, for its redirects. Text the guard can't read is no finding here.
+        // Not a function the line defines, whose body is read where it stands, and not
+        // a program fed code in another language (TEXT_ARGS), where `>` is no redirect.
+        const maybe = scriptSource(name, args);
+        if (maybe?.guess && !defined.has(name) && !TEXT_ARGS.test(name)) {
+          const fed = scriptLines(maybe, seg, piped ? printedText(unwrap(piped.words, READ).words, piped) : STDIN_MOVED ? null : []);
+          if (fed.length && depth >= MAX_NEST) unread("a line nested deeper than the guard reads");
+          else for (const doc of fed) nest(doc);
+        }
 
         if (SHELLS.has(name) || name === "eval" || name === "su") {
           const script = name === "eval" ? evalCommandString(args)

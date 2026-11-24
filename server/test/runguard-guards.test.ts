@@ -3621,6 +3621,8 @@ describe("a flag, path or command the shell builds from a same-line variable mee
   const SPELLED = [
     "F=--hard; git reset $F", 'F=--hard; git reset "$F"', "F=--hard; git reset ${F}", "export F=--hard; git reset $F",
     "F=--har; git reset $F", "F=--hard\ngit reset $F", "G=--hard; F=$G; git reset $F",
+    // #642 -- an argument the line set is filled in like a variable it assigned
+    "set -- --hard; git reset $1", 'set -- reset --hard; git "$@"', "set -- x --hard; git reset ${@:2}",
     "C='git reset --hard'; $C", 'C=\'git reset --hard\'; eval "$C"', "C='git reset --hard'; eval $C",
     'C=\'git reset --hard\'; bash -c "$C"', "C=git; $C reset --hard", "S=reset; git $S --hard",
     'git rm -rf -- "$PWD"', 'git rm -rf -- "${PWD}"', 'git rm -rf -- "$PWD/"', 'git rm -rf "$PWD/*"',
@@ -3669,7 +3671,8 @@ describe("a flag, path or command the shell builds from a same-line variable mee
     ['B=$(cat x); git checkout "$B"', "$B"],
     ['B=$(cat x); git switch "$B"', "$B"],
     ["bash -c 'git reset $1' _ --hard", "$1"],
-    ["set -- --hard; git reset $1", "$1"],
+    // (#642: `set -- --hard; git reset $1` is spelled now, above; past a `shift` the guard does not follow it)
+    ["set -- x --hard; shift; git reset $1", "$1"],
     ['W=$(cat x); op run -- git reset "$W"', "$W"],
     ["for f in $(git ls-files); do git checkout -- $f; done", "$f"],
     ["for F; do git reset $F; done", "$F"],
@@ -6006,16 +6009,21 @@ describe("run guard: a command word the line itself makes is resolved and judged
       "read C <<< 'git reset --hard'; $C", "printf -v C '%s' 'git reset --hard'; $C",
       "set -- git reset --hard; $@", "set -- git reset --hard; $*", "set -- git; $1 reset --hard", 'set git reset --hard; "$@"',
       'set -e -- git reset --hard; "$@"',
+      // #642 -- arguments the line set and the guard can't follow: a shift, an operator it won't work out, words it can't spell
+      'set -- x git reset --hard; shift; "$@"', 'set -- git reset --hard; "${@: -3}"', 'set -- $(echo git reset --hard); "$@"',
     ];
+    // #642 -- the arguments a `set` spells are filled in, so the command is judged as what it runs, by name
+    const filled = (c: string): boolean => /^set /.test(c) && !/shift|: -3|\$\(/.test(c);
     for (const c of LINES) {
       expect(ranIn(BASHES, c), JSON.stringify(c)).toBe(BASHES.length);
       for (const cwd of [proj, sub]) {
         const r = guard(proj, home, c, {}, cwd);
         expect(r.status, `${JSON.stringify(c)}\n${r.stderr}`).toBe(2);
-        expect(r.stderr, c).toContain(MADE);
+        expect(r.stderr, c).toContain(filled(c) ? "`git reset --hard` is refused" : MADE);
       }
     }
-    expect(LINES.length).toBe(18);
+    expect(LINES.length).toBe(21);
+    expect(LINES.filter(filled).length).toBe(6);
   }, 120_000);
 
   it("zsh's split of a name the line assigned is an operator on it, and is refused", () => {

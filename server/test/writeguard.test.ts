@@ -696,7 +696,7 @@ describe("the write guard ships, counts toward the breaker, and fails open on it
       + "export const SHELLS = new Set();\nexport const MAX_NEST = 8;\nexport const RUNNER_HOPS = 3;\n"
       + ["childVars", "freshGuess", "leftOpen", "literalHead", "overBudget", "readBudget", "argCommands", "assignVars", "commandName", "evalCommandString", "expandAssigned", "lineVars", "pagerCommands", "runnerCommands", "seedVars",
         "shellCommandString", "shellReadsStdin", "spellWords", "suCommandString", "tooDeep", "unwrap", "braceExpand",
-        "movesStdin", "stdinLines", "partedOver"].map((n) => `export function ${n}() {}\n`).join(""));
+        "movesStdin", "stdinLines", "partedOver", "machineShells", "printedText", "scriptLines", "scriptSource"].map((n) => `export function ${n}() {}\n`).join(""));
     const r = judge(c, sh("echo x > src/x.ts"), true, join(copy, "scripts", "pretooluse-writeguard.mjs"));
     expect(r.status).toBe(0);
     expect(r.stderr).not.toContain("broken reader");
@@ -1284,5 +1284,51 @@ describe("write guard: a write kept as text that the shell reads again as code i
     const header = readFileSync(WRITEGUARD, "utf8").replace(/\n\s*\*/g, " ").replace(/\s+/g, " ");
     expect(header).toContain("#630: a substitution the line keeps as text");
     expect(header).toContain('writeguard.test.ts "(#630)"');
+  });
+});
+
+/**
+ * #641: a list of shells has no last name, so text the line feeds a program
+ * on none of the guards' lists is read as the script a shell would run. A
+ * read-only type's redirect in it is refused, as it is when fed to sh; what a
+ * known reader of standard input is fed is data. guards-fedshell.test.ts holds
+ * the rule against real bash with a stand-in program that runs its stdin.
+ */
+describe("write guard: text fed to a program that may be a shell is read for its redirects (#641)", () => {
+  it("a redirect under the project, fed by a pipe, a here-string or a heredoc, is refused for a read-only type", () => {
+    const c = at(fixture(), "root");
+    for (const line of [
+      "echo 'echo x > src/x.ts' | tcsh", "csh <<< 'echo x > src/x.ts'", "echo 'echo x > src/x.ts' | fish",
+      "echo 'echo x > src/x.ts' | some-tool", "some-tool <<< 'echo x > src/x.ts'", "some-tool <<EOF\necho x > src/x.ts\nEOF",
+      "cat <<EOF | some-tool\necho x > src/x.ts\nEOF", "printf 'echo x > src/x.ts\\n' | ./some-tool", "echo 'echo x > src/x.ts' | ruby-free-tool",
+    ]) expect(judge(c, sh(line)).status, line).toBe(2);
+  });
+
+  it("a program fed code in another language is not read: `>` and `=>` are no redirects there", () => {
+    const c = at(fixture(), "root");
+    for (const line of [
+      "python3 - <<'EOF'\nx = 3\nif x > limit:\n    print(x)\nEOF", "node <<'EOF'\nconst xs = [1, 2].map((x) => x * 2);\nEOF",
+      "echo 'echo x > src/x.ts' | python3", "psql <<'EOF'\nselect * from t where a > b;\nEOF", "awk '{print}' <<< 'a > src/x.ts'",
+    ]) expect(judge(c, sh(line)).status, line).toBe(0);
+    // and a function the line defines is no unknown program
+    expect(judge(c, sh("f() { cat; }; f <<< 'echo x > src/x.ts'")).status).toBe(0);
+  });
+
+  it("twins: the same text into a known reader, harmless text, and text the line does not spell, pass", () => {
+    const c = at(fixture(), "root");
+    for (const line of [
+      "echo 'echo x > src/x.ts' | cat", "echo 'echo x > src/x.ts' | grep echo", "echo 'echo x > src/x.ts' | wc -c",
+      "git commit -F - <<< 'echo x > src/x.ts'", "echo 'echo hello' | some-tool", "echo 'print(1)' | some-tool",
+      `echo 'echo x > ${c.home}/out.txt' | some-tool`, "git log | some-tool",
+    ]) expect(judge(c, sh(line)).status, line).toBe(0);
+    // the main session carries no agent type and is never limited
+    expect(judge(c, sh("echo 'echo x > src/x.ts' | some-tool", null)).status).toBe(0);
+  });
+
+  it("the header says so", () => {
+    const header = readFileSync(WRITEGUARD, "utf8").replace(/\n\s*\*/g, " ").replace(/\s+/g, " ");
+    expect(header).toContain("#641: text the line feeds a program on none of the guards' lists");
+    expect(header).toContain("is fed that language too, and is not read");
+    expect(header).toContain('writeguard.test.ts "(#641)"');
   });
 });

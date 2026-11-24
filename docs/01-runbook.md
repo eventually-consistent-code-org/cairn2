@@ -2068,9 +2068,14 @@ itself builds is resolved or refused, and is no unknown program (#539):
 a shell alias defined on an earlier line is read as its value, so
 `alias g=git` and then `g reset --hard` is the hard reset, with
 `shopt -s expand_aliases` or without; and a command word made from an
-operator on a variable the line set (`${C:-x}`), a `+=`, an array, a
-`read`, or the arguments `set --` gives is refused, since the guard
-can't say what it runs. `CMD=ls; $CMD`, `run() { "$@"; }; run npm test`
+operator on a variable the line set (`${C:-x}`), a `+=`, an array or a
+`read` is refused, since the guard can't say what it runs. The
+arguments a `set --` spells are filled in like a variable the line
+assigned (#642), so `set -- git reset --hard; "$@"` is the hard reset,
+refused by name; past what the guard follows (a `shift`, a `set` whose
+words it can't spell, an operator like `${@: -1}`) a positional as the
+command word is refused with the rest (`runguard-guards.test.ts`
+"(#539)", `guards-vanish.test.ts`). `CMD=ls; $CMD`, `run() { "$@"; }; run npm test`
 and `alias ll='ls -la'` pass. A command kept in an array and run from
 it (`cmd=(npm test); "${cmd[@]}"`) is refused with the rest, by
 decision: write the command out. A command word from outside the line
@@ -2090,7 +2095,28 @@ line opened (`exec 3<<< '…'; bash <&3`, `bash /dev/fd/3`), or the
 redirect of a group around it (`{ bash; } <<< '…'`). Where the line
 can't say what the shell reads (a descriptor it never opened, a
 coprocess, `exec <<< '…'; bash`), the line is refused unread
-(`runguard-guards.test.ts` and `hooks.test.ts`, "(#593)"). The commands
+(`runguard-guards.test.ts` and `hooks.test.ts`, "(#593)"). A shell is
+known by more names than `sh`, `bash`, `zsh`, `dash` and `ksh` (#641):
+`tcsh` and `csh`, which macOS ships, `fish`, `ash`, `mksh`, `yash`,
+`rc`, `es`, `elvish`, `nu`, `xonsh` and `pwsh`, each one's login form
+(`-zsh`), and whatever the machine's `/etc/shells` lists. That list is
+the belt. The rule is that a program on none of the guards' lists, fed
+text the line spells (a pipe from `echo`, `printf` or `cat <<`, a
+here-string, a here-document, a process substitution), is judged as a
+possible shell: the text is read as the script it would run, and the
+line is refused when that script holds what a guard refuses. So `echo
+'git reset --hard' | some-tool` is refused, while `echo 'print(1)' |
+python3` and a `psql <<EOF` of SQL pass. A known reader of standard
+input (`cat`, `grep`, `jq`, `sort`, `tee`, `git`, `less`, `base64` and
+the like: `STDIN_READERS` in `shell-words.mjs`, each measured where it
+is installed) is not read that way, so `echo 'git reset --hard' | tee
+notes.md` passes. The price: prose that spells a refused command where
+a shell would run it, fed to a program off both lists (`pbcopy`,
+`mail`, `sed`, `awk`, another agent's CLI), is refused; write it to a
+file with a redirect or `tee`. Text the line does not spell (`git log
+| some-tool`) is not read, where the same feed into a shell by name is
+refused unread (asserted by `guards-fedshell.test.ts`, against bash 3.2
+and 5.3 with every shell the machine lists and stand-in programs). The commands
 inside bash 5.3's `${ cmd; }` and `${| cmd; }` are read like a `$(…)`
 (#594, same suites). A `#` starts a comment where the shell that runs
 the line starts one, after a space, a tab, a newline or an operator
@@ -2448,7 +2474,17 @@ typescript); and all of these inside wrappers and the same program
 runners the run guard reads through — including the off-table backstop,
 so a write behind `op run --`, `bundle exec`, `pnpm exec`, `uv run` or
 `tmux new-session -d` is seen — `bash -c`, `su -c`, a heredoc fed to a
-shell, or shell keywords and grouping. Removing a protected
+shell, or shell keywords and grouping. A word bash expands to no word
+at all is no word to the guard either (#642), since `cp`, `install`,
+`ln`, `rsync` and `mv` write their last word: `cp f hooks/x {,}`, `cp f
+hooks/x "$@"` in a shell with no arguments, and `install f hooks/x
+*.none` after `shopt -s nullglob` all write `hooks/x`, and are refused.
+An argument the line sets is filled in (`set -- hooks/x; cp f "$1"`,
+`sh -c 'cp f "$1"' _ hooks/x`); one it can't follow, as a writer's
+operand, is refused. The price: more globs that may match nothing than
+the reader spells out (five, under nullglob) is a line refused unread
+(asserted by `guards-vanish.test.ts`, against bash 3.2 and 5.3 with
+stand-in programs and seeded lines). Removing a protected
 folder, or a folder that holds one (the project itself, your home),
 counts too. Past those, the guard keeps a list of programs that only
 *read* what they are handed (`cat`, `grep`, `jq`, `sort` and the like),
