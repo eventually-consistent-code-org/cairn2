@@ -432,9 +432,19 @@
  *   stand in: `git rm -rf -- "$PWD"` is `.`, or the repository root. What the
  *   reader can't spell is wild, and stays as typed: a substitution, a
  *   variable the line assigned from one or from `read`, `printf -v`,
- *   `mapfile`, `getopts`, `+=` or an array, a positional, and any operator on
+ *   `mapfile`, `getopts`, `+=` or an array, a positional the reader can't
+ *   fill, and any operator on
  *   a name the line assigned (${N:1}, ${N#x}, ${N/a/b}, ${!N}, ${N[0]},
- *   ${N:-x}). In a word a row of the effect table reads, a wild word could
+ *   ${N:-x}). A word bash expands to no word is no word in a reading (#642,
+ *   the same pass): an empty brace choice standing alone (`git {,} reset
+ *   --hard`), a positional the line never set, read as typed and as the
+ *   nothing a tool call's shell holds (`git $1 reset --hard`), and a glob with
+ *   nothing to match on a line that turns nullglob on. A positional the line
+ *   set with `set --` is filled in like a variable it assigned (`set --
+ *   --hard; git reset $1`); past a `shift`, a `set` whose words the reader
+ *   can't spell or an operator it won't work out, it stays as typed, wild.
+ *   Asserted, against bash 3.2 and 5.3 with a stand-in git:
+ *   guards-vanish.test.ts "run guard". In a word a row of the effect table reads, a wild word could
  *   be the one that fires it, so it refuses and names the word, under that
  *   row's effect; a value a flag swallows is not read, and a subcommand with
  *   no such row is untouched (`git commit -m "$MSG"`, `git add "$f"`, `git
@@ -458,7 +468,11 @@
  *   guard can't say what runs: a command word built from an operator on a
  *   name the line assigned (`${C:-x}`, `${C#x}`, `${!C}`, zsh's `${=C}` and
  *   `$=C`), from a `+=`, an array, a `read`, a `printf -v` or a `mapfile`; a
- *   positional as the command word where the line sets the arguments (`set
+ *   positional as the command word where the line sets the arguments and the
+ *   reader does not fill them in (#642: the arguments a `set --` spells are
+ *   filled in, so `set -- git reset --hard; "$@"` is the hard reset, refused
+ *   by name, and `set -- npm test; "$@"` is npm; a `set` followed by a
+ *   `shift` or holding a word the reader can't spell is not) (`set
  *   -- ...`, the words after a `sh -c` script or a sourced file, a function's call, unless the
  *   command is the arguments and nothing else, `"$@"` or `$1`, which the
  *   runner's guess reads off the call, and the function's name is one a

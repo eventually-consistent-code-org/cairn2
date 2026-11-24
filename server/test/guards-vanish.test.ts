@@ -166,6 +166,12 @@ const SET_POSITIONAL = [
   "bash -c 'cp f .git/hooks/pre-commit $1'",
   "sh -c 'cp f $0' .git/hooks/pre-commit",
   "sh -c 'install $*' sh f hooks/hooks.json",
+  // arguments the line set and the guard can't follow: refused, wherever the word stands
+  'set -- $(echo f hooks/hooks.json); cp "$@"',
+  'set -- f hooks/hooks.json; cp ${1+"$@"}',
+  'set -- f hooks/hooks.json; cp "${@: -2}"',
+  'set -- x f hooks/hooks.json; shift; cp "$@"',
+  "bash -s f hooks/hooks.json <<< 'cp \"$@\"'",
 ];
 const NULLGLOB = [
   "shopt -s nullglob; install f .git/hooks/pre-commit x*zz",
@@ -250,6 +256,43 @@ describe("harness guard: a word bash expands to nothing is no word (#642)", () =
     }
   }, LONG);
 
+  it("a redirect to a positional the line set is judged where bash opens it", () => {
+    // what bash does, shown on a scratch file: the redirect opens the file the argument names
+    const scratch = mkdtempSync(join(tmpdir(), "cairn-guards-vanish-redirect-"));
+    dirs.push(scratch);
+    for (const exe of BASHES) {
+      spawnSync(exe, ["-c", 'set -- made.txt; echo x > "$1"'], { cwd: scratch, env: { PATH: "/usr/bin:/bin" }, encoding: "utf8", timeout: 10_000 });
+      expect(readFileSync(join(scratch, "made.txt"), "utf8"), exe).toBe("x\n");
+      rmSync(join(scratch, "made.txt"));
+    }
+    for (const line of [
+      'set -- hooks/hooks.json; echo x > "$1"',
+      "set -- hooks; echo x > $1/hooks.json",
+      "bash -c 'echo x > \"$1\"' _ .claude/settings.json",
+      'set -- a hooks/hooks.json; shift; echo x > "$1"', // past what the guard follows: lost
+      "echo x > $1.claude/settings.json", // never set: nothing at all in a tool call's shell
+    ]) expect(guard("harness", P, line), line).toBe(2);
+    for (const line of ['set -- out/made.txt; echo x > "$1"', "bash -c 'echo x > \"$1\"' _ out/made.txt", 'echo x > "$1"']) {
+      expect(refusedBy(P, line), line).toEqual([]);
+    }
+  }, LONG);
+
+  it("Not seen (#642): nullglob from a file the line sources, and a glob a variable the line never assigned brings", () => {
+    // each line passes, and bash writes the protected path with it: what the header says is not seen
+    writeFileSync(join(P, "opts.sh"), "shopt -s nullglob\n");
+    const sourced = ". ./opts.sh; cp f .git/hooks/pre-commit x*zz";
+    expect(inBash(sourced, P).written, sourced).toContain(".git/hooks/pre-commit");
+    expect(guard("harness", P, sourced), sourced).toBe(0);
+    const session = "shopt -s nullglob; cp f .git/hooks/pre-commit out/$NEVERSET";
+    for (const exe of BASHES) {
+      writeFileSync(BIN.log, "");
+      spawnSync(exe, ["-c", session], { cwd: P, env: { PATH: `${BIN.bin}:/usr/bin:/bin`, NEVERSET: "x*zz" }, encoding: "utf8", timeout: 10_000 });
+      expect(readFileSync(BIN.log, "utf8"), exe).toBe("cp\x1ff\x1f.git/hooks/pre-commit\n");
+    }
+    expect(inBash(session, P).written, "with the name unset the word stays, and nothing protected is written").toEqual([]);
+    expect(guard("harness", P, session), session).toBe(0);
+  }, LONG);
+
   it("one empty word is a word: bash hands it on, the hook is a source, and the line passes", () => {
     for (const line of [
       'cp f .git/hooks/pre-commit "$1"',
@@ -258,6 +301,33 @@ describe("harness guard: a word bash expands to nothing is no word (#642)", () =
       'cp f .git/hooks/pre-commit ""',
     ]) {
       for (const exe of BASHES) expect(ran(exe, line, P), `${exe}: ${line}`).toEqual([["cp", "f", ".git/hooks/pre-commit", ""]]);
+      expect(refusedBy(P, line), line).toEqual([]);
+    }
+  }, LONG);
+});
+
+describe("run guard: the same words, gone or filled in, in a git command (#642)", () => {
+  it("a word that comes to nothing in front of a destructive command leaves the command: bash runs it, and the guard refuses", () => {
+    for (const line of [
+      "git {,} reset --hard",
+      "{,} git reset --hard",
+      "git reset {,} --hard",
+      "git $1 reset --hard",
+      'git reset "$@" --hard',
+      "shopt -s nullglob; git reset x*zz --hard",
+      "set -- --hard; git reset $1",
+      'set -- reset --hard; git "$@"',
+      'set -- git reset --hard; "$@"',
+      "bash -c 'git $1 reset --hard'",
+    ]) {
+      expect(inBash(line, P).destructive, `bash ran no destructive git: ${line}`).toBe(true);
+      expect(guard("run", P, line), line).toBe(2);
+    }
+  }, LONG);
+
+  it("twins: arguments the line set that spell a harmless command are filled in, and pass", () => {
+    for (const line of ['set -- npm test; "$@"', 'set -- status; git "$@"', "set -- --soft; git reset $1", "git {,} status"]) {
+      expect(inBash(line, P).destructive, line).toBe(false);
       expect(refusedBy(P, line), line).toEqual([]);
     }
   }, LONG);
@@ -298,7 +368,9 @@ describe("shared reader: the words of a command are the words bash hands it (#64
           // word to bash: it moves no other word and names no file, so it stays typed.
           const lone = /^"\$(?:[0-9*]|\{[0-9*]\}|\{[0-9]:-\})"$/.test(word) && got[0].length === 4 && got[0][2] === "";
           const unfollowed = word === '${1+"$@"}' && got[0].length > 3;
-          const want = word === "$0x" || unfollowed || lone ? ["prog", "A", word.replace(/^"([^]*)"$/, lone ? "$1" : "$&"), "Z"] : got[0];
+          // (one it cannot follow is handed on twice: it may be several words)
+          const typed = word.replace(/^"([^]*)"$/, lone ? "$1" : "$&");
+          const want = unfollowed ? ["prog", "A", typed, typed, "Z"] : word === "$0x" || lone ? ["prog", "A", typed, "Z"] : got[0];
           expect(readings.map((r) => JSON.stringify(r)), `${exe}: ${JSON.stringify(line)} gave ${JSON.stringify(got[0])}`).toContain(JSON.stringify(want));
           checked++;
         }
@@ -455,7 +527,6 @@ const EVERYDAY = [
   "ln -s ../src/a.ts out/a.ts",
   'ln -sf "$1" out/current',
   "install -d out/{bin,lib}",
-  'rsync -a --delete src/ "$1"/',
   "bash -c 'echo \"$1\"' _ hello",
   "bash -c 'cp \"$1\" \"$2\"' _ src/a.ts out/a.ts",
   "sh -c 'for f in \"$@\"; do echo \"$f\"; done' _ a b",
@@ -473,7 +544,28 @@ const EVERYDAY = [
   "git status {,}",
 ];
 
+// What #642 costs, by name: lines bash writes nothing protected with that are refused now.
+const PRICE: [string, string][] = [
+  // with no arguments `"$1"/` is `/`: an rsync --delete into the root, which bash would run
+  ['rsync -a --delete src/ "$1"/', "harness"],
+  // five globs that may each match nothing are 32 readings, past the 16 the reader spells: unread
+  ["shopt -s nullglob; ls *.a *.b *.c *.d *.e", "harness"],
+  // an extended glob is cut at its `(` by the reader, and under nullglob the rest is unread
+  ["shopt -s extglob nullglob\nls +(zzq)", "harness"],
+  // a function's own argument is filled by its caller, which the reader does not follow: with none it is gone
+  ["g() { cp f .git/hooks/pre-commit $1; }; g out", "harness"],
+  // arguments past what the guard follows, as a writer's last word
+  ['set -- a out; shift; cp f "$1"', "harness"],
+];
+
 describe("everyday lines still pass every guard (#642, the price measured)", () => {
+  it("the price, by name: each of these is refused, and bash writes nothing protected with it", () => {
+    for (const [line, by] of PRICE) {
+      expect(inBash(line, P).written, line).toEqual([]);
+      expect(refusedBy(P, line), line).toContain(by);
+    }
+  }, LONG);
+
   it(`all ${EVERYDAY.length} pass, and bash writes nothing protected with any`, () => {
     expect(EVERYDAY.length).toBeGreaterThanOrEqual(50);
     const refused: string[] = [];

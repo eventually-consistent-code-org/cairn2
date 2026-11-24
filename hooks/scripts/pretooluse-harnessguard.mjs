@@ -690,6 +690,22 @@
  *   a name it never assigned (${X:-hooks}) is judged as a value. Asserted:
  *   hooks.test.ts "(#509)".
  *
+ *   A word bash expands to no word is no word here (#642), since cp, install,
+ *   ln, rsync and mv write their last word and the word before a vanished one
+ *   is then the destination. An empty brace choice standing alone is dropped
+ *   where braces are spelled out (`cp f hooks/x {,}`, `cp f {hooks/x,}`). The
+ *   reader does the rest, for every guard (shell-words.mjs spellWords): a
+ *   positional the line never set is read as typed and as the nothing a tool
+ *   call's shell holds; one the line set is filled in -- by `set --`, and by
+ *   the words after a `-c` string, which the shell branch hands the nested
+ *   line, none at all when there are none (`sh -c 'cp f "$1"' _ hooks/x`,
+ *   `bash -c 'cp f hooks/x $1'`) -- and one it can't follow is lost as a
+ *   write's target; a glob on a line that turns nullglob on is read as typed
+ *   and as gone. Asserted, against bash 3.2 and 5.3 with stand-in writers and
+ *   seeded lines: guards-vanish.test.ts. Not seen, dated 2026-11-23 (#642,
+ *   pinned there under "Not seen"): nullglob from a file the line sources or
+ *   from the session, and a glob a variable the line never assigned brings.
+ *
  *   Not seen, dated 2026-11-05 (#500, by the decision of #289): a stamp a
  *   process writes itself (`node -e`, a script), which reads as a write in
  *   an interpreter; the server's reader checks its shape and no more, so the
@@ -5238,13 +5254,18 @@ function writeTargets(seg, ctx) {
     const nest = (text, rest = [], more = {}) => {
       // #521 -- past the reader's depth a line is refused unread, never passed
       if (ctx.depth >= MAX_NEST) { out.push({ deep: true }); return; }
-      const marker = rest.join(" ").split("").find((c) => c === STDIN || c === WALK);
+      const marker = (rest ?? []).join(" ").split("").find((c) => c === STDIN || c === WALK);
+      // #642 -- a shell the line starts runs its script under the words after the
+      // string (`sh -c 'cp f "$1"' _ hooks/x`), none when there are none, and with
+      // nullglob on when its own words say so; eval, source and su run under the
+      // caller's. A path xargs or find fills in keeps its marker, as before.
+      const shell = SHELLS.has(cmd) && !marker ? { ...SPELL, shell: { rest, words: args } } : SPELL;
       out.push(...lineTargets(text, ctx.dir, ctx.depth + 1, {
         positional: marker,
         argvFeed: xargs ? own : ctx.argvFeed, // `xargs -I{} sh -c 'rm {}'` too
         walk: ctx.walk,
         gone: ctx.gone,
-        vars: assignVars(assigns, ctx.vars, SPELL), // the line's variables, and this command's own prefix (#291)
+        vars: assignVars(assigns, ctx.vars, shell), // the line's variables, and this command's own prefix (#291)
         handed: ctx.handed, // and what the shell's own environment holds is its commands' too (#595)
         shadowAll: ctx.shadow?.all || assigns.some((a) => /^PATH\+?=/.test(a)), // a PATH changed out here holds in there (#556)
         ...more,
@@ -5263,13 +5284,20 @@ function writeTargets(seg, ctx) {
     // the line opened, or a group's redirect (scriptLines)
     const texts = scriptLines(from, seg, ctx.up.length ? fedText(ctx.up) : ctx.fed || STDIN_MOVED ? null : [], substitutionText);
     if (texts === null) out.push({ deep: true, why: FEED_UNREAD });
-    else for (const text of texts) nest(text);
+    // #642 -- a script read from stdin runs under the shell's bare words (`bash -s a b`), which the guard does not count
+    else for (const text of texts) nest(text, args.some((a) => !/^[-+]/.test(a)) ? null : []);
     return out;
   }
   // `rm -rf {hooks,}` is `rm -rf hooks`: spell braces out first, as bash does (#258)
   // (#556: the words as typed are kept for a script or a line of code, whose braces are its own)
+  // #642 -- and a choice left empty that stands alone is no word at all, as bash has
+  // it: `cp f {hooks/x,}` hands cp two words, and the last one is what it writes
+  // (shell-words.mjs braceWords, spelled here with this guard's own marker)
   const typed = args;
-  args = args.flatMap((a) => braceExpand(a, ANY));
+  args = args.flatMap((a) => {
+    const spelled = braceExpand(a, ANY);
+    return spelled.length === 1 ? spelled : spelled.filter((x) => x !== "");
+  });
   setupTargets(cmd, args, out);
   // find acts on every path it walks: -delete, and -exec's command with {} in it (#258)
   if (cmd === "find") {
