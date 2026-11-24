@@ -1023,8 +1023,10 @@ describe("a script the line feeds sed is read as one given with -e (#644)", () =
     expect(FED.filter((row, i) => row.wrote && !row.unseen && verdict[i] !== 2).map((row) => row.line)).toEqual([]);
     // another sed's reading of a spelling this one stops on is refused all the same
     expect(FED.filter((row, i) => /--file=|\/proc\//.test(row.line) && verdict[i] !== 2).map((row) => row.line)).toEqual([]);
-    // the feed that is not stdin when the line gives two is judged too: refused, though this sed wrote nothing
-    expect(FED.filter((row, i) => !row.wrote && / <<< 'p'$/.test(row.line) && verdict[i] !== 2).map((row) => row.line)).toEqual([]);
+    // of two here-strings bash feeds the last, and each is judged: refused, though this sed wrote nothing
+    expect(FED.filter((row, i) => !row.wrote && /<<< 'w .*<<< 'p'$/.test(row.line) && verdict[i] !== 2).map((row) => row.line)).toEqual([]);
+    // a here-string takes stdin from a pipe, in bash and in the reader: the piped text is no script, and the line passes
+    expect(FED.filter((row, i) => !row.wrote && /^echo 'w .*<<< 'p'$/.test(row.line) && verdict[i] === 0).length).toBe(1);
     // Not seen (#556): the write sits in a script file, and the line spells none of it
     expect(FED.filter((row, i) => row.unseen && verdict[i] === 0).length).toBe(4);
   }, 300_000);
@@ -1045,6 +1047,34 @@ describe("a script the line feeds sed is read as one given with -e (#644)", () =
     ]);
     expect(lines.length).toBe(40);
     expect(await wrong(f, lines, 2)).toEqual([]);
+  }, 120_000);
+
+  it("standard input under another spelling of its name -- a roundabout path, a pattern, braces, a name the line set -- is standard input", async () => {
+    const f = fixture();
+    writeFileSync(join(f.proj, "script.sed"), "s/a/b/\n");
+    const lines = TARGETS.flatMap((t) => [
+      `sed -n -f /dev/./stdin in.txt <<< 'w ${t}'`,
+      `sed -n -f //dev/stdin in.txt <<< 'w ${t}'`,
+      `sed -n -f /dev/../dev/stdin in.txt <<< 'w ${t}'`,
+      `sed -n -f ../../../../../../../../../../../../dev/stdin in.txt <<< 'w ${t}'`,
+      `sed -n -f /dev/stdi? in.txt <<< 'w ${t}'`,
+      `sed -n -f /dev/std[i]n in.txt <<< 'w ${t}'`,
+      `sed -n -f /dev/f*/0 in.txt <<< 'w ${t}'`,
+      `sed -n -f /d*/stdin in.txt <<< 'w ${t}'`,
+      `sed -n -f /dev/{stdin,null} <<< 'w ${t}'`,
+      `sed -n -f /dev/std{in,in} <<< 'w ${t}'`,
+      `S=/dev/stdin; sed -n -f "$S" in.txt <<< 'w ${t}'`,
+      // an unquoted heredoc's backslash-newline is the shell's: the name it splits is one name by the time sed reads it
+      `sed -n -f /dev/stdin in.txt <<EOF\nw ${t.slice(0, 3)}\\\n${t.slice(3)}\nEOF`,
+    ]);
+    expect(lines.length).toBe(48);
+    expect(await wrong(f, lines, 2)).toEqual([]);
+    if (BSD_SED) expect(wrote(f, lines)).toEqual(lines);
+    // the twins: a script file by a path, a pattern or braces that come to no name of standard input
+    const twins = ["sed -f ./script.sed in.txt", "sed -f s*.sed in.txt", "sed -f {script,script}.sed in.txt", "sed -n -f /dev/null in.txt",
+      "sed -f \"$PWD/script.sed\" in.txt", "sed -n -f ./script.sed hooks/hooks.json"];
+    expect(await wrong(f, twins, 0)).toEqual([]);
+    expect(wrote(f, twins)).toEqual([]);
   }, 120_000);
 
   it("a fed script the guard cannot read: every word is a possible write, so a line that names a protected path is refused and one that names none passes", async () => {

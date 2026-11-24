@@ -2444,7 +2444,10 @@ sed's own script writes (`w file`, the `w` flag of `s`), read by sed's
 grammar in whatever delimiter, address or group it is spelled, under
 both BSD's and GNU's reading of the options (#619, asserted by
 `harnessguard-sed.test.ts`, whose generated scripts the real sed runs in
-a throwaway folder); the file a wrapper writes itself (`time -o`, `script`'s
+a throwaway folder), and the same for a script the line feeds sed
+instead of spelling it as a word — `-f /dev/stdin` or `-f -` with a
+here-string, a heredoc or a pipe from `echo`, `-f <(...)` (#644, same
+test; a script in a file stays unread); the file a wrapper writes itself (`time -o`, `script`'s
 typescript); and all of these inside wrappers and the same program
 runners the run guard reads through — including the off-table backstop,
 so a write behind `op run --`, `bundle exec`, `pnpm exec`, `uv run` or
