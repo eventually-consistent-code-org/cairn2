@@ -112,7 +112,8 @@
  *   name`, `/.file/id=...`), `/.nofollow/<path>`, `/.resolve/<n>/<path>`,
  *   `/proc/<pid>/cwd`, `root`, `fd` and `task`, a path below a descriptor
  *   (`/dev/fd/3/x`, `/dev/stdin/x`), and a tilde the shell fills in from its
- *   own state or the password file (`~-`, `~2`, `~user`). No everyday line
+ *   own state or the password file (`~-`, `~2`, `~user` for a user of this
+ *   machine; `~nosuchuser` bash leaves as typed, and so does the guard). No everyday line
  *   writes through one, so none is resolved: the refusal says to spell the
  *   file's own path. Resolved, since people do type them: the data volume's
  *   own mount, `/System/Volumes/Data/<path>`, judged as `<path>` too, in any
@@ -749,6 +750,41 @@
  *   a name it never assigned (${X:-hooks}) is judged as a value. Asserted:
  *   hooks.test.ts "(#509)".
  *
+ *   A piece the guard can't spell, glued onto text it can, is compared by
+ *   what the name could become (#655): `.claude/settings.json$(true)` is the
+ *   settings file once bash has run the substitution, and `.mcp$(true).json`
+ *   the MCP config. Such a piece -- a `$(...)`, a backtick, a name the line
+ *   set from one or from `read`, `printf -v` or an array, an operator on a
+ *   name -- is read as any text and as none, wherever it stands in a
+ *   component: after the name, before it, in the middle, in several places,
+ *   in the file's name or in a folder's (`hooks$(true)/x`,
+ *   `.cl$(true)aude/settings.json`). Refused when the readable parts could
+ *   then form a protected name: every name the guard keeps by name
+ *   (SETTINGS_NAMES, MANIFEST_NAMES, CURSOR_NAMES, CURSOR_MCP, HOME_FILES,
+ *   `.mcp.json`, a protected script, a git config file while the call spells
+ *   a pointer, cairn.json for its owner-only keys), the ones it keeps by
+ *   pattern (`settings.<x>.json`, a manifest's `*.json`, a zone's `*.json`),
+ *   and every protected folder, each in any letter case as the plain matcher
+ *   folds it. A name the line never assigned, glued on, is read as empty
+ *   (#291: the session's value is not the line's to spell). A component that
+ *   is ALL unreadable counts as a file's name only in a folder that holds
+ *   harness files by name -- `.claude/`, `.claude-plugin/`, `.cursor/`, the
+ *   same two under the home folder, a zone's folder -- so `cp a
+ *   .claude/$(...)` is refused; it is never a folder's name. The same word
+ *   handed to a program off the reader list, to xargs or as a find start is
+ *   judged the same way. Asserted: harnessguard-gluednames.test.ts "(#655)",
+ *   where the 12 listed names crossed with the hole positions and 21 ways a
+ *   piece is unreadable are run in bash 3.2 and 5.3 against stand-ins, and no
+ *   write that landed had passed. Not seen, dated 2026-11-25 (#655, by the
+ *   decision of #509; pinned there under "ALL unreadable"): a whole name
+ *   computed right under the project or the home folder (`cp x
+ *   "$PWD/$(...)"`, `~/$(...)`), which may be `.mcp.json` or `~/.claude.json`
+ *   -- refusing it would refuse every computed file name in the two folders
+ *   work happens in. The price, each pinned there under "newly refused": a
+ *   computed piece that could complete a protected name is refused though it
+ *   may not (`$(date +%s).json` right under the project, `.claude/
+ *   $(date).json`, `h$(x)ooks/y`).
+ *
  *   A word bash expands to no word is no word here (#642), since cp, install,
  *   ln, rsync and mv write their last word and the word before a vanished one
  *   is then the destination. An empty brace choice standing alone is dropped
@@ -1066,7 +1102,7 @@
 
 import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, userInfo } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -1298,6 +1334,12 @@ const STDIN = "\u0002";
 const WALK = "\u0003";
 const STANDINS = [ANY, STDIN, WALK];
 const HAS_STANDIN = /[*?[\u0001-\u0003]/;
+
+// #655 -- a piece of a path the guard can't spell, where it is glued to text it
+// can: a substitution, a backtick, a name the line set from one, an operator on
+// a name. It matches any text, none included, like the stand-ins above; a
+// component that is nothing else is judged by the folder it sits in (could).
+const HOLE = "\u0006";
 
 // `$1`, `${2}`, `$@`, `$*` -- a nested shell's positional arguments.
 const POSITIONAL = /\$\{?[0-9@*]\}?/g;
@@ -1839,6 +1881,33 @@ function isLost(abs) {
   return abs === LOST || abs.startsWith(LOST + sep);
 }
 
+// Whether a name is a user on this machine, asked once a run per name (#656).
+const USERS = new Map();
+
+/**
+ * True when the shell would expand a word's leading tilde (#656): `~-` and a
+ * folder-stack entry always may, and `~name` when `name` is a user here --
+ * bash leaves `~nosuchuser` as typed (measured, bash 3.2.57 and 5.3.20,
+ * harnessguard-namespaces.test.ts), and so does this. The session's own user
+ * is known; any other is asked of `id`, and one that can't be asked counts
+ * as a user.
+ */
+function tildeExpands(raw) {
+  const name = /^~([A-Za-z_][\w.-]*)/.exec(raw)?.[1];
+  if (name === undefined) return true;
+  if (!USERS.has(name)) {
+    let known = true;
+    try {
+      if (userInfo().username !== name) {
+        READ.budget.asks++;
+        known = spawnSync("id", ["-u", name], { stdio: "ignore", timeout: GIT_WAIT_MS }).status !== 1;
+      }
+    } catch { /* no user database to ask: a user, for all the guard can tell */ }
+    USERS.set(name, known);
+  }
+  return USERS.get(name);
+}
+
 /**
  * A path as the command would reach it from `dir`. A tilde the shell fills in
  * is read here (#656), once for every writer: `~+` is the folder the shell
@@ -1848,7 +1917,7 @@ function isLost(abs) {
 function resolveIn(dir, raw) {
   if (raw.startsWith("~")) {
     if (/^~\+(?=\/|$)/.test(raw)) raw = `.${raw.slice(2)}`;
-    else if (TILDE_NAME.test(raw)) return join(NOWHERE, raw.slice(1));
+    else if (TILDE_NAME.test(raw) && tildeExpands(raw)) return join(NOWHERE, raw.slice(1));
   }
   if (isAbsolute(raw)) return resolve(raw);
   const abs = resolve(dir, raw);
@@ -1856,11 +1925,126 @@ function resolveIn(dir, raw) {
   return isLost(dir) && !isLost(abs) ? LOST : abs;
 }
 
-/** True when a path component is `name`, letter case aside, or a pattern the shell could expand to it. */
+/** True when a path component is `name`, letter case aside, or a pattern or a glued piece the shell could expand to it. */
 function names(comp, name) {
   if (comp === undefined) return false;
   if (same(comp, name)) return true;
-  return /[*?[]/.test(comp) && !STANDINS.some((m) => comp.includes(m)) && could(comp, name);
+  return /[*?[\u0006]/.test(comp) && !STANDINS.some((m) => comp.includes(m)) && could(comp, name);
+}
+
+/** Where a `$(` opened at `i` closes, quotes and nesting counted; the end of the text when it never does. */
+function closeSub(text, i) {
+  let depth = 0;
+  let quote = "";
+  for (let k = i; k < text.length; k++) {
+    const c = text[k];
+    if (quote) {
+      if (c === "\\" && quote === '"') k++;
+      else if (c === quote) quote = "";
+    } else if (c === "\\") k++;
+    else if (c === "'" || c === '"') quote = c;
+    else if (c === "(") depth++;
+    else if (c === ")" && --depth === 0) return k + 1;
+  }
+  return text.length;
+}
+
+/** True for a component that is nothing but pieces the guard can't spell. */
+const allHoles = (comp) => comp !== "" && [...comp].every((c) => c === HOLE);
+
+/** True when some component glues a piece the guard can't spell onto text it can. */
+const glued = (path) => path.split(/[/\\]/).some((c) => c.includes(HOLE) && !allHoles(c));
+
+/**
+ * A path with every piece the guard can't spell marked (#655), so a protected
+ * name with one glued on is compared by what it could become. Per component:
+ *   - beside readable text, a substitution (`$(...)`, a backtick), a name the
+ *     line set from something unreadable (`x=$(true)`, `read x`, `printf -v
+ *     x`, an array) and an operator on a name (`${x//a/}`, `${x[@]}`) become
+ *     HOLE, which matches any text and none; a name the line never assigned,
+ *     and a positional, are dropped -- read as empty, the way #291 reads one
+ *     (the session's value is not the line's to spell);
+ *   - a component that is ONLY such pieces becomes one HOLE when any of them
+ *     is a substitution or a name the line set, and stays as typed when all
+ *     are names it never assigned.
+ * A slash inside a substitution is no path separator, which splitting the
+ * typed text got wrong. `vars` is the line's variables; without them every
+ * name counts as never assigned.
+ */
+function markHoles(text, vars = undefined) {
+  if (!/[$`]/.test(text)) return text;
+  const comps = [[]];
+  const push = (piece) => comps[comps.length - 1].push(piece);
+  const named = (name, typed) => push(vars?.has(name) ? { hole: true } : { gone: typed });
+  let i = 0;
+  while (i < text.length) {
+    const c = text[i];
+    if (c === "/") {
+      comps.push([]);
+      i++;
+    } else if (c === "`") {
+      const end = text.indexOf("`", i + 1);
+      push({ hole: true });
+      i = end < 0 ? text.length : end + 1;
+    } else if (c === "$" && text[i + 1] === "(") {
+      push({ hole: true });
+      i = closeSub(text, i + 1);
+    } else if (c === "$" && text[i + 1] === "{") {
+      let depth = 0;
+      let end = i + 1;
+      for (; end < text.length; end++) {
+        if (text[end] === "{") depth++;
+        else if (text[end] === "}" && --depth === 0) break;
+      }
+      const body = text.slice(i + 2, end);
+      const typed = text.slice(i, end + 1);
+      if (/^[A-Za-z_]\w*$/.test(body)) named(body, typed);
+      else if (/^(?:\d+|[@*])$/.test(body)) push({ gone: typed });
+      else push({ hole: true });
+      i = end + 1;
+    } else if (c === "$" && /[A-Za-z_]/.test(text[i + 1] ?? "")) {
+      const name = /^[A-Za-z_]\w*/.exec(text.slice(i + 1))[0];
+      named(name, `$${name}`);
+      i += 1 + name.length;
+    } else if (c === "$" && /[0-9@*]/.test(text[i + 1] ?? "")) {
+      push({ gone: text.slice(i, i + 2) });
+      i += 2;
+    } else if (c === "$" && /[#?$!-]/.test(text[i + 1] ?? "")) {
+      push({ hole: true });
+      i += 2;
+    } else {
+      push({ lit: c });
+      i++;
+    }
+  }
+  return comps.map((pieces) => {
+    const readable = pieces.some((p) => p.lit !== undefined);
+    if (readable) return pieces.map((p) => p.lit ?? (p.hole ? HOLE : "")).join("").replace(/\u0006+/g, HOLE);
+    if (pieces.some((p) => p.hole)) return HOLE;
+    return pieces.map((p) => p.gone).join("");
+  }).join("/");
+}
+
+/** A marked path with each glued piece read as empty (#655); a component that is all pieces stays one. */
+function unholed(abs) {
+  return abs.split(sep).map((c) => (c.includes(HOLE) && !allHoles(c) ? c.split(HOLE).join("") : c)).join(sep);
+}
+
+/** Could a marked path be `target`, component by component (#655)? `holeOk`: a last component that is all pieces counts. */
+function couldBe(abs, target, holeOk = false) {
+  const p = abs.split(sep).filter(Boolean);
+  const t = target.split(sep).filter(Boolean);
+  return p.length === t.length && p.every((x, j) => could(x, t[j], true, holeOk && j === t.length - 1));
+}
+
+/** Could a component with a piece glued on start with `start`, or end with `end`, once the pieces are filled in (#655)? */
+function couldStart(comp, start) {
+  const head = fold(comp.slice(0, comp.indexOf(HOLE)));
+  return head.startsWith(start) || start.startsWith(head);
+}
+function couldEnd(comp, end) {
+  const tail = fold(comp.slice(comp.lastIndexOf(HOLE) + 1));
+  return tail.endsWith(end) || end.endsWith(tail);
 }
 
 /**
@@ -2601,6 +2785,8 @@ function holderRule(abs) {
 /** Could this name, once the shell expands it in `dir`, be a *.json file there? */
 function couldManifest(comp, dir) {
   if (STANDINS.includes(comp) || fold(comp).endsWith(".json")) return true;
+  // #655 -- a piece glued on, or the whole name computed: a *.json when what follows the last piece could end one
+  if (comp.includes(HOLE)) return couldEnd(comp, ".json");
   let names = [];
   try { names = readdirSync(dir); } catch { /* nothing there to expand to */ }
   return names.some((n) => fold(n).endsWith(".json") && could(comp, n));
@@ -2715,7 +2901,7 @@ function compRe(comp) {
   for (let i = 0; i < comp.length; i++) {
     const c = comp[i];
     const close = c === "[" ? comp.indexOf("]", i + 2) : -1;
-    if (STANDINS.includes(c)) pushAtom(atoms, { one: ANY_CHAR, star: true });
+    if (STANDINS.includes(c) || c === HOLE) pushAtom(atoms, { one: ANY_CHAR, star: true }); // #655: a glued piece is any text, none included
     else if (c === "*") pushAtom(atoms, { one: NOT_SLASH, star: true });
     else if (c === "?") atoms.push({ one: NOT_SLASH });
     else if (close > 0) {
@@ -2730,10 +2916,15 @@ function compRe(comp) {
 /**
  * Could this glob component expand to `name`, in any letter case (#295)?
  * Tried as typed and case-folded, so `[!A-Z]ooks` and `HOO*` both count
- * for hooks. A bare stand-in counts only when `anyOk`.
+ * for hooks. A bare stand-in counts only when `anyOk`. A component that is
+ * nothing but pieces the guard can't spell (#655) counts only when `holeOk`,
+ * which the callers pass for a file's name in a folder that holds harness
+ * files by name -- never for a folder's name, nor right under the project or
+ * the home folder, where a whole computed name is #509's everyday shape.
  */
-function could(comp, name, anyOk = true) {
+function could(comp, name, anyOk = true, holeOk = false) {
   if (STANDINS.includes(comp)) return anyOk;
+  if (allHoles(comp)) return holeOk;
   try { return compRe(comp).test(name) || compRe(fold(comp)).test(fold(name)); } catch { return true; }
 }
 
@@ -2755,7 +2946,11 @@ function globRule(abs, mode) {
         [".cursor", CURSOR_MCP, "Cursor's MCP server config"]]) {
         // the folder itself, or a settings / manifest file directly inside it
         if (i === c.length - 1 && could(c[i], dir, remove)) return dirRule(join(ROOTS[0], dir));
-        const named = i === c.length - 2 && names.some((n) => could(c[i + 1], n));
+        // #655 -- the file's name with a piece glued on, or all computed: any name on the list it could be,
+        // and the names the folder protects by pattern (settings.<x>.json, a manifest's *.json)
+        const leaf = c[i + 1] ?? "";
+        const named = i === c.length - 2 && (names.some((n) => could(leaf, n, true, true)) || (leaf.includes(HOLE) &&
+          ((dir === ".claude" && couldStart(leaf, "settings") && couldEnd(leaf, ".json")) || (dir === ".claude-plugin" && couldEnd(leaf, ".json")))));
         if (named && could(c[i], dir)) return what;
       }
       // .claude/hooks/, .claude/agents/ and .cursor/hooks/, the folder or anything in it (#267, #269)
@@ -2779,7 +2974,8 @@ function globRule(abs, mode) {
       if (dir && !could(p[n], dir)) continue;
       if (dir && p.length === n + 1 && could(p[n], dir, remove)) return what; // the folder itself
       const rest = p.slice(dir ? n + 1 : n);
-      if (rest.length === 1 && names.some((s) => could(rest[0], s))) return what;
+      // #655 -- a whole computed name counts inside ~/.claude and ~/.cursor, never right under the home folder
+      if (rest.length === 1 && names.some((s) => could(rest[0], s, true, Boolean(dir)))) return what;
     }
   }
   const zone = zoneGlob(p);
@@ -2788,7 +2984,7 @@ function globRule(abs, mode) {
   // to it that a removal takes or a copied folder's unknown contents fill
   for (const { path: s, what } of SCRIPTS) {
     const d = s.split(sep).filter(Boolean);
-    if (p.length > d.length || !p.every((x, j) => could(x, d[j]))) continue;
+    if (p.length > d.length || !p.every((x, j) => could(x, d[j], true, j === d.length - 1))) continue;
     if (p.length === d.length || STANDINS.includes(p[p.length - 1])) return what;
     if (remove || mode === "perm") return `the folder holding ${what}`;
   }
@@ -2842,14 +3038,20 @@ function reached(abs, maker) {
  */
 function judge(abs, mode, literal = false, maker = undefined) {
   const holder = mode === "remove" || mode === "perm";
-  for (const p of reached(abs, maker)) {
+  const all = reached(abs, maker);
+  // #655 -- a piece glued onto a name is judged both ways: as any text, by the
+  // pattern rules below, and as none at all, which is the plain path left
+  if (abs.includes(HOLE) && glued(abs)) all.push(...reached(unholed(abs), maker));
+  for (const p of all) {
     if (isLost(p)) return LINK_WHAT;
     // #656 -- a name no text places is refused before any rule compares it to one
     if (unplaced(p)) return UNPLACED_WHAT;
+    const holed = p.includes(HOLE);
     const what = fileRule(p) ??
       (mode !== "create" ? dirRule(p) : null) ??
       (holder ? holderRule(p) : null) ??
-      (!literal && HAS_STANDIN.test(p) ? globRule(p, mode) : null);
+      ((!literal && HAS_STANDIN.test(p)) || holed ? globRule(p, mode) : null) ??
+      (holed && GIT_CONFIGS.some((f) => couldBe(p, f)) ? GIT_CONFIG_WHAT : null);
     if (what) return what;
   }
   return null;
@@ -2927,7 +3129,9 @@ function ownerHit(raw, changed, text) {
 
 /** The hit for a shell line that writes cairn.json and spells an owner-only key (#281), or null -- a removal restores the defaults. */
 function ownerLineHit(targets, text) {
-  const t = targets.find((x) => x.abs && x.mode === "write" && !HAS_STANDIN.test(x.abs) && isProjectConfig(x.abs));
+  // #655 -- and cairn.json with a piece glued onto its name, which is cairn.json once the shell has filled it in
+  const gluedOn = (abs) => glued(abs) && spellings(abs).some((p) => ROOTS.some((root) => couldBe(p, join(root, "cairn.json"))));
+  const t = targets.find((x) => x.abs && x.mode === "write" && !HAS_STANDIN.test(x.abs) && (isProjectConfig(x.abs) || gluedOn(x.abs)));
   return t ? ownerHit(t.raw, undefined, text) : null;
 }
 
@@ -3359,7 +3563,9 @@ function holdersUnder(start) {
 function walkHit(spec, dir, mode = "write") {
   // `find ~/.cairn` walks the home folder (#263); a start that is a link the line makes walks its target (#546)
   const starts = spec.starts.flatMap((s) => {
-    const typed = resolveIn(dir, expandVars(s));
+    const marked = resolveIn(dir, markHoles(expandVars(s)));
+    // #655 -- a start with a piece glued onto its name walks the folder that name is with the piece empty
+    const typed = glued(marked) ? unholed(marked) : marked;
     // #656 -- and one under the data volume's mount walks the folder it is
     const twin = dataTwin(typed);
     return [...new Set([typed, ...(LINKS.length ? reached(typed) : []), ...(twin === null ? [] : spellings(twin))])].map((start) => ({ s, start }));
@@ -3442,7 +3648,7 @@ function feedHit(feed, mode) {
   for (const x of words) {
     if (!x || x.startsWith("-")) continue;
     // `echo ~/.cairn | xargs chmod 000`: the shell spelled out ~ before echo saw it (#299)
-    const what = judge(resolveIn(feed.dir, expandVars(x)), mode);
+    const what = judge(resolveIn(feed.dir, markHoles(expandVars(x))), mode);
     if (what) return { path: x, what };
   }
   return null;
@@ -5378,7 +5584,9 @@ function exportedBy(seg) {
  * `?` or `[` in it as the character it is.
  */
 function spelled(word, out, add, literal = false, mode = "write", dir = undefined) {
-  if (!word || word === "-" || URL_WORD.test(word) || COMPUTED.test(word)) return;
+  if (!word || word === "-" || URL_WORD.test(word)) return;
+  // a computed word names no path -- unless the computing is glued onto text that does (#655)
+  if (COMPUTED.test(word) && !glued(markHoles(word))) return;
   const from = out.length;
   add(word, mode, dir);
   for (let k = out.length - 1; k >= from; k--) {
@@ -5482,7 +5690,9 @@ function writeTargets(seg, ctx) {
       // from there, since the folder may be a protected one itself; a
       // computed name under a folder it knows (`/tmp/$(date +%s).bak`) is
       // judged there, as a $NAME the line never assigned is
-      const abs = lost || /^(?:\.\/)*(?:\$\(|`)[^]*\//.test(r) ? LOST : resolveIn(dir, r);
+      // #655 -- what stays unspelled is marked where it stands, so a protected name with a piece glued on
+      // (`.claude/settings.json$(true)`, `.mcp$(true).json`) is compared by what it could become
+      const abs = lost || /^(?:\.\/)*(?:\$\(|`)[^]*\//.test(r) ? LOST : resolveIn(dir, markHoles(r, ctx.vars));
       return { one, r, abs, typed };
     });
   };

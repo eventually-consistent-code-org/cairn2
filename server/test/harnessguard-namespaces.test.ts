@@ -386,7 +386,9 @@ describe("a file reached by another name the system gives it (#656)", () => {
       "cp evil.txt ~root/x.txt",
     ];
     expect(await wrong(f, refused, 2)).toEqual([]);
-    const passes = ["cp a ~+/notes-copy.txt", "echo x > ~+/src/out.txt", "cat ~+/hooks/hooks.json", "ls ~+ ~-", "cp a ~/scratch.txt", "echo ~root"];
+    // a name that is no user stays as typed, in bash and here: a file called ~nosuchuser_h14, and one under hooks/ still refused
+    const passes = ["cp a ~+/notes-copy.txt", "echo x > ~+/src/out.txt", "cat ~+/hooks/hooks.json", "ls ~+ ~-", "cp a ~/scratch.txt", "echo ~root",
+      "cp a ~nosuchuser_h14", "cp a ~nosuchuser_h14/x.txt"];
     expect(await wrong(f, passes, 0)).toEqual([]);
   }, 120_000);
 

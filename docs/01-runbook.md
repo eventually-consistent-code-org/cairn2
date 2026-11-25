@@ -2500,7 +2500,20 @@ and `~+` are resolved and judged as the path they are (asserted by
 `harnessguard-namespaces.test.ts`, where every writer crossed with every
 such name is run in real bash against stand-ins; what reaches a file was
 measured on macOS 27.3, 2026-11-25, and the Linux names are a claim not
-measured there). Removing a protected
+measured there). A piece the guard can't spell, glued onto a protected
+name, is compared by what the name could become (#655):
+`.claude/settings.json$(true)` and `.mcp$(true).json` are the settings
+file and the MCP config once bash has run the substitution, so a
+substitution, a backtick, a name the line set from one, or an operator
+on a name counts as any text and as none, in a file's name or a
+folder's, and the write is refused when the readable parts could then
+form a protected name; a name that is computed whole is refused inside
+`.claude/`, `.claude-plugin/` and `.cursor/`, and passes right under the
+project or the home folder, where computed file names are everyday work
+(asserted by `harnessguard-gluednames.test.ts`, whose seeded lines run
+in bash 3.2 and 5.3 against stand-ins). The price: `echo x > $(date
++%s).json` at the project root is refused, since it could be
+`.mcp.json`. Removing a protected
 folder, or a folder that holds one (the project itself, your home),
 counts too. Past those, the guard keeps a list of programs that only
 *read* what they are handed (`cat`, `grep`, `jq`, `sort` and the like),
