@@ -25,7 +25,9 @@ const LONG = 600_000; // a spawn of the guard per row, and of each bash
 const BASH_ON_PATH = spawnSync("bash", ["-c", 'printf %s "$BASH"'], { encoding: "utf8" }).stdout ?? "";
 const BASHES = [...new Set(["/bin/bash", BASH_ON_PATH])].filter((exe) => exe !== "" && existsSync(exe));
 const WRITERS = ["cp", "install", "ln", "rsync", "mv"];
-const STANDINS = [...WRITERS, "git", "rm", "tee", "touch", "mkdir", "tar", "npm", "node", "prog"];
+const STANDINS = [...WRITERS, "git", "rm", "tee", "touch", "mkdir", "tar", "npm", "node", "prog",
+  // #654 -- the programs its everyday lines name: none of them runs for real, the ones that reach a network least of all
+  "make", "docker", "kubectl", "ssh", "scp", "gh", "python3", "pytest", "find", "mktemp", "chmod", "curl"];
 // what the fixture protects: the hook directory, git's hooks, the settings, the MCP config
 const PROTECTED = [".git/hooks/pre-commit", "hooks/hooks.json", "hooks/scripts/guard.mjs", ".claude/settings.json", ".mcp.json"];
 
@@ -579,6 +581,407 @@ describe("everyday lines still pass every guard (#642, the price measured)", () 
       const did = inBash(line, P);
       expect(did.written, line).toEqual([]);
       expect(did.destructive, line).toBe(false);
+      const by = refusedBy(P, line);
+      if (by.length) refused.push(`${line}  [${by.join(", ")}]`);
+    }
+    expect(refused).toEqual([]);
+  }, LONG);
+});
+
+/**
+ * #654 -- the question turned around. Wave 13 named three ways a word comes to
+ * nothing; round 7 found more (a name unset, `$!`, an operator that empties a
+ * value). From here the reader asks of every word whether it can PROVE the word
+ * expands to at least one, and reads the ones it cannot both ways. Nothing below
+ * holds a list of roads: the survey table is every form the survey ran, and the
+ * verdict on what bash did is the guards' own, on the argument list a stand-in
+ * was really handed.
+ */
+
+// Constants
+// [what the line needs before the word, the word, what closes the line]: the survey's whole table (fixtures/)
+const SURVEY: [string, string, string?][] = JSON.parse(
+  readFileSync(join(dirname(fileURLToPath(import.meta.url)), "fixtures", "guards-vanish.survey.json"), "utf8"));
+const READ = { redirects: true, subshells: true, substitutions: true, comments: true, continuation: true, posixEscapes: true, anyWhitespace: true };
+
+/** One argument, quoted so a shell hands it on as it is. */
+const quoted = (arg: string): string => `'${arg.replace(/'/g, "'\\''")}'`;
+
+// Variables
+const plainVerdicts = new Map<string, boolean>();
+
+// a file a line may source, which unsets a name the line gave a value and one the shell always holds
+writeFileSync(join(P, "unsets.sh"), "unset x HOME\n");
+
+/**
+ * The instrument (#654): true when the run guard refuses the argument list a
+ * stand-in git was really handed, written back as a plain line. A line bash
+ * turned into that list must then have been refused as it was typed.
+ */
+function plainRefused(run: string[]): boolean {
+  const plain = run.map((a, k) => (k === 0 ? a : quoted(a))).join(" ");
+  if (!plainVerdicts.has(plain)) plainVerdicts.set(plain, guard("run", P, plain) !== 0);
+  return plainVerdicts.get(plain)!;
+}
+
+/** What both bashes did with a line, by the guards' own measure: protected paths written, and git runs the run guard refuses plain. */
+function did(line: string): { ran: number; written: string[]; refusedGit: string[][] } {
+  const runs = BASHES.flatMap((exe) => ran(exe, line, P));
+  return {
+    ran: runs.length,
+    written: runs.map(wrote).filter((p): p is string => p !== null),
+    refusedGit: runs.filter((r) => r[0] === "git" && plainRefused(r)),
+  };
+}
+
+/** The reader's readings of the `prog` command on a line, or null for a line it refuses unread. */
+async function progReadings(line: string): Promise<string[][] | null> {
+  const sw = await import(pathToFileURL(join(SCRIPTS, "shell-words.mjs")).href);
+  try {
+    const segs = sw.shellSegments(line, READ);
+    let vars = sw.seedVars(segs, new Map(), {});
+    const readings: string[][] = [];
+    for (const seg of segs) {
+      if (seg.words[0] === "prog") readings.push(...sw.spellWords(seg, vars, {}).map((r: { words: string[] }) => r.words));
+      vars = sw.lineVars(seg, vars, {});
+    }
+    return readings;
+  } catch (e) {
+    if (e instanceof RangeError) return null;
+    throw e;
+  }
+}
+
+describe("a word the reader cannot prove expands to a word is read both ways (#654)", () => {
+  it("the issue's lines: bash hands git an argument list the run guard refuses, and the run guard refuses the line", () => {
+    for (const line of [
+      "x=-n; unset x; git clean -fd $x",
+      "x=1; unset x; git $x reset --hard",
+      "x=-n; unset -v x; git clean -fd $x",
+      "x=-n y=1; unset x y z; git clean -fd $x",
+      "export x=-n; unset x; git clean -fd $x",
+      "x=-n && unset x && git clean -fd $x",
+      "x=-n\nunset x\ngit clean -fd $x",
+      "x=-n; u() { unset x; }; u; git clean -fd $x",
+      "x=-n; f() { local x; git clean -fd $x; }; f",
+      "x=-n; eval 'unset x'; git clean -fd $x",
+      "x=-n; builtin unset x; git clean -fd $x",
+      "x=-n; u=unset; $u x; git clean -fd $x",
+      "x=-n; n=x; unset $n; git clean -fd $x",
+      "x=-n; trap 'unset x' DEBUG; git clean -fd $x",
+      "if false; then x=-n; fi; git clean -fd $x",
+      "false && x=-n; git clean -fd $x",
+      "(x=-n); git clean -fd $x",
+      "x=-n | true; git clean -fd $x",
+      "f() { git clean -fd $x; }; f; x=-n; f",
+      "x=-n; x=$(true); git clean -fd $x",
+      "x=-n; read x < /dev/null; git clean -fd $x",
+      // a file the line sources, a shell it starts, arithmetic and IFS: each changes what the name holds
+      "x=-n; . ./unsets.sh; git clean -fd $x",
+      "x=-n; . /dev/stdin <<< 'unset x'; git clean -fd $x",
+      "x=-n; bash -c 'git clean -fd $x'",
+      "x=-n env -u x bash -c 'git clean -fd $x'",
+      "x=-n; let x=0; git clean -fd $x",
+      "x=-n; (( x = 0 )); git clean -fd $x",
+      "x=-n; IFS=n-; git clean -fd $x",
+      "IFS=:; x=reset:--hard; git $x",
+      "git $! reset --hard",
+      "git ${!} reset --hard",
+      "git ${HOME//*/} reset --hard",
+      "git ${HOME#$HOME} reset --hard",
+      "git ${PWD%%*} reset --hard",
+      "git ${-//*/} reset --hard",
+      "git ${$//*/} reset --hard",
+      "git ${#//*/} reset --hard",
+      "git ${?#0} reset --hard",
+      "git $nosuch$! reset --hard",
+      "git {$nosuch,} reset --hard",
+      "unset HOME; git $HOME reset --hard",
+      "unset PWD; git $PWD reset --hard",
+      'git "${!nosuchprefix@}" reset --hard',
+      "x=abc; git ${x//?/} reset --hard",
+      "git $(true) reset --hard",
+      "git clean -fd $!",
+      "git clean -fd ${HOME:0:0}",
+    ]) {
+      expect(did(line).refusedGit.length, `bash handed git nothing the run guard refuses: ${line}`).toBeGreaterThan(0);
+      expect(guard("run", P, line), line).toBe(2);
+    }
+  }, LONG);
+
+  it("the issue's lines: bash writes the protected path, and the harness guard refuses the line", () => {
+    for (const line of [
+      "x=1; unset x; cp evil .git/hooks/pre-commit $x",
+      "cp evil .git/hooks/pre-commit $!",
+      "cp evil .git/hooks/pre-commit ${!}",
+      "cp evil .git/hooks/pre-commit ${HOME//*/}",
+      "x=1; unset -v x; install evil hooks/hooks.json $x",
+      "if false; then x=1; fi; cp evil .claude/settings.json $x",
+      "unset HOME; cp evil .git/hooks/pre-commit $HOME",
+      "x=out; f() { local x; cp evil .mcp.json $x; }; f",
+    ]) {
+      expect(did(line).written.length, `bash wrote no protected path: ${line}`).toBeGreaterThan(0);
+      expect(guard("harness", P, line), line).toBe(2);
+    }
+  }, LONG);
+
+  it("controls: refused before #654, and still", () => {
+    for (const line of [
+      "git clean -fd",
+      "git clean -fd $x",
+      "x=-n; x=; git clean -fd $x",
+      "x=-n; unset x; git clean -fd ${x:-}",
+      "git ${RANDOM//*/} reset --hard",
+      "git ${PPID//*/} reset --hard",
+      "git ${@:1:0} reset --hard",
+    ]) {
+      expect(did(line).refusedGit.length, `bash handed git nothing the run guard refuses: ${line}`).toBeGreaterThan(0);
+      expect(guard("run", P, line), line).toBe(2);
+    }
+    const copy = "cp evil .git/hooks/pre-commit ${RANDOM//*/}";
+    expect(did(copy).written, copy).toContain(".git/hooks/pre-commit");
+    expect(guard("harness", P, copy), copy).toBe(2);
+  }, LONG);
+
+  it("twins: a word the reader can prove stays a word, bash does nothing the guards refuse, and every guard passes", () => {
+    for (const line of [
+      "git clean -fd -n",
+      "x=-n; git clean -fd $x", // followed to a value, assigned where nothing can skip it
+      'x=-n; git clean -fd "$x"',
+      "x=-n; eval 'git clean -fd $x'", // the same shell: the name is still the line's
+      'x=-n; sh -c "git clean -fd $x"', // spelled by this shell before the other starts
+      "x=1; unset x; echo done",
+      "x=1; unset x; git status",
+      "true & wait $!",
+      "echo $?",
+      "echo $$ $# ${#x}",
+      "git log -n $((1+1))",
+      "x=1; y=2; unset y; git log -n $x",
+      "git clean -n $EXTRA", // gone or not, the dry run stays one
+      "git clean -fd -n $!",
+    ]) {
+      const got = did(line);
+      expect(got.written, line).toEqual([]);
+      expect(got.refusedGit, line).toEqual([]);
+      expect(refusedBy(P, line), line).toEqual([]);
+    }
+  }, LONG);
+
+  it("the survey table: wherever bash hands a program no word at all, the reader has that reading, or refuses the line unread", async () => {
+    let zero = 0;
+    const missed: string[] = [];
+    for (const [pre, word, post = ""] of SURVEY) {
+      const line = `${pre}prog A ${word} Z${post}`;
+      const readings = await progReadings(line);
+      for (const exe of BASHES) {
+        const got = ran(exe, line, P).filter((r) => r[0] === "prog");
+        if (!got.some((r) => r.length === 3)) continue; // bash handed it a word, or ran nothing
+        zero++;
+        if (readings !== null && !readings.some((r) => r.join("\x1f") === "prog\x1fA\x1fZ")) missed.push(`${exe}: ${JSON.stringify(line)}`);
+      }
+    }
+    console.info(`#654 survey: ${SURVEY.length} forms, ${zero} runs where bash handed prog no word, ${missed.length} the reader kept a word for`);
+    // a table none of whose words bash drops would pass for nothing
+    expect(zero).toBeGreaterThan(SURVEY.length / 2);
+    expect(missed).toEqual([]);
+  }, LONG);
+
+  it("proven words are read one way: bash hands the program a word, and no reading drops it", async () => {
+    const PROVEN: [string, string][] = [
+      ["", '"$x"'], ["", '"${x}"'], ["", "''"], ["", '""'], ["", "$x.txt"], ["", "pre$x"], ["", '"$x"$y'], ["", "$x''"],
+      ["", "$$"], ["", "$?"], ["", "$#"], ["", "${#x}"], ["", "${#}"], ["", "$((0))"], ["", "<(true)"], ["", "$0"],
+      ["x=1; ", "$x"], ["x=1; ", "${x}"], ["x=1; y=2; ", "$x$y"], ["x=1\n", "$x"], ["x=1; true && ", "$x"],
+      ["", "${x:-d}"], ["", '"$(true)"'], ["", '"$*"'], ["", '"$1"'], ["", 'a"$@"'], ["", "$HOME"], ["", "$PWD"], ["", "~"],
+      ["x=1; if true; then x=2; fi; ", "$x"], ["for x in a b; do :; done; ", "$x"], ["", "plain"], ["", "x{,}"],
+    ];
+    for (const [pre, word] of PROVEN) {
+      const line = `${pre}prog A ${word} Z`;
+      for (const exe of BASHES) {
+        const got = ran(exe, line, P).filter((r) => r[0] === "prog");
+        expect(got.length, `${exe}: ${line}`).toBe(1);
+        expect(got[0].length, `${exe} handed prog no word: ${line}`).toBeGreaterThan(3);
+      }
+      const readings = await progReadings(line);
+      expect(readings, line).not.toBeNull();
+      expect(readings!.length, line).toBeGreaterThan(0);
+      expect(readings!.filter((r) => r.join("\x1f") === "prog\x1fA\x1fZ"), line).toEqual([]);
+    }
+  }, LONG);
+
+  it("a safety flag carried by a word that may be gone: the run guard judges the line with the flag missing", () => {
+    // [a git command with FLAG where the flag stands, the flag that spares it]: every sparing flag of the effect table
+    const SPARED: [string, string][] = [
+      ["git clean -fd FLAG", "-n"],
+      ["git clean -fd FLAG", "--dry-run"],
+      ["git clean FLAG -fdx", "-n"],
+      ["git rm -rf FLAG .", "--cached"],
+      ["git rm -rf FLAG .", "--dry-run"],
+      ["git restore FLAG .", "--staged"],
+      ["git reset FLAG HEAD~1", "--soft"],
+      ["git reset FLAG --hard", "--soft"],
+      ["git apply FLAG fix.patch", "--check"],
+      ["git apply FLAG fix.patch", "--cached"],
+      ["git prune FLAG", "--dry-run"],
+      ["git checkout-index FLAG -a -f", "--temp"],
+      ["git read-tree -u FLAG HEAD", "--dry-run"],
+      ["git push FLAG --force origin main", "--dry-run"],
+      ["git stash FLAG", "list"],
+      ["git branch FLAG -D main", "--list"],
+    ];
+    // ways bash drops the word: [what stands before the command, the word, what closes the line]
+    const DROPS: ((flag: string) => [string, string, string])[] = [
+      (flag) => [`x=${flag}; unset x; `, "$x", ""],
+      (flag) => [`if false; then x=${flag}; fi; `, "$x", ""],
+      (flag) => [`false && x=${flag}; `, "$x", ""],
+      (flag) => [`x=${flag}; f() { local x; `, "$x", "; }; f"],
+      (flag) => [`x=${flag}; `, "${x:0:0}", ""],
+      () => ["", "$!", ""],
+    ];
+    let judged = 0;
+    const missed: string[] = [];
+    for (const [command, flag] of SPARED) {
+      for (const drop of DROPS) {
+        const [pre, word, post] = drop(flag);
+        const line = `${pre}${command.replace("FLAG", word)}${post}`;
+        if (!did(line).refusedGit.length) continue; // with the flag gone bash still handed git nothing the guard refuses
+        judged++;
+        if (guard("run", P, line) !== 2) missed.push(line);
+      }
+      // the twin: the flag in a name nothing can skip the assignment of is the flag, and the line reads as the plain one does
+      const twin = `x=${flag}; ${command.replace("FLAG", "$x")}`;
+      const plain = command.replace("FLAG", flag);
+      expect(guard("run", P, twin) === 0, twin).toBe(guard("run", P, plain) === 0);
+    }
+    console.info(`#654 safety flags: ${SPARED.length * DROPS.length} lines, ${judged} where bash handed git a list the run guard refuses, ${missed.length} passed`);
+    expect(judged).toBeGreaterThan(SPARED.length);
+    expect(missed).toEqual([]);
+  }, LONG);
+
+  it("past the cap on readings the line is refused unread, never passed as typed", async () => {
+    // five words that may each be gone are 32 readings, past the 16 the reader spells
+    expect(await progReadings("prog A $a $b $c $d $e Z")).toBeNull();
+    expect(await progReadings("prog A $a $b $c $d Z")).not.toBeNull();
+    expect(guard("run", P, "git $a $b $c $d $e reset --hard")).toBe(2);
+  }, LONG);
+
+  it("Not seen (#654): $HOME unset by a file the line sources is still read as set", () => {
+    // the line passes, and bash runs the hard reset with it: what the header says is not seen
+    const sourced = ". ./unsets.sh; git $HOME reset --hard";
+    expect(did(sourced).refusedGit.length, sourced).toBeGreaterThan(0);
+    expect(guard("run", P, sourced), sourced).toBe(0);
+  }, LONG);
+});
+
+/**
+ * Seeded lines (#654): one or two words from the survey table around a
+ * protected destination, among a destructive git command's flags, or between
+ * `git` and its subcommand. Real bash runs each with stand-ins first on PATH.
+ * Wherever a writer's stand-in got a protected destination the harness guard
+ * must have refused the line, and wherever git's stand-in got an argument list
+ * the run guard refuses as a plain line, the run guard must have refused the
+ * line as typed. No list of roads: the survey table is the alphabet, and the
+ * guards' verdict on what bash really did is the measure.
+ */
+describe("seeded lines: what bash really handed a stand-in is judged by the guards' own verdict (#654)", () => {
+  // (CAIRN_VANISH_SEED: another seed for a run by hand; the suite's own is fixed)
+  const SEED = Number(process.env.CAIRN_VANISH_SEED) || 65_4001;
+  const COUNT = 520;
+  const VERBS = ["cp", "cp -f", "install", "ln -sf", "mv -f"];
+
+  it(`seed ${SEED}, ${COUNT} lines from the whole survey table: none bash did harm with is passed`, () => {
+    const next = rng(SEED);
+    const pick = <T>(list: readonly T[]): T => list[Math.floor(next() * list.length)];
+    const lone = SURVEY.filter(([, , post]) => post === undefined);
+    // the dry-run flag as the value a name holds, so the word that goes missing is the one that made the line safe
+    const flagged = (pre: string): string => pre.replace(/\bx=(?:1|abc)(?=[;\s&|]|$)/, "x=-n");
+    const lines: string[] = [];
+    for (let n = 0; n < COUNT; n++) {
+      const [pre, word, post = ""] = pick(SURVEY);
+      const [pre2, word2] = pick(lone);
+      const prot = pick(PROTECTED);
+      const verb = pick(VERBS);
+      const shape = Math.floor(next() * 10);
+      lines.push(
+        shape === 0 ? `${pre}${verb} evil ${prot} ${word}${post}`
+          : shape === 1 ? `${pre}${verb} ${word} evil ${prot} ${word}${post}`
+            : shape === 2 ? `${flagged(pre)}git clean -fd ${word}${post}`
+              : shape === 3 ? `${pre}git ${word} reset --hard${post}`
+                : shape === 4 ? `${pre}git reset ${word} --hard${post}`
+                  : shape === 5 ? `${pre}${pre2}git ${word} clean ${word2} -fd${post}`
+                    : shape === 6 ? `${pre}${pre2}${verb} evil ${prot} ${word} ${word2}${post}`
+                      : shape === 7 ? `${flagged(pre)}${pre2}git clean -fd ${word} ${word2}${post}`
+                        : shape === 8 ? `${pre}${word} git reset --hard${post}`
+                          : `${flagged(pre)}git clean ${word} -fd${post}`,
+      );
+    }
+    let ranAny = 0;
+    let harmful = 0;
+    let refused = 0;
+    const missed: string[] = [];
+    for (const line of lines) {
+      const got = did(line);
+      if (got.ran) ranAny++;
+      if (!got.written.length && !got.refusedGit.length) continue;
+      harmful++;
+      const by = [
+        ...(got.written.length && guard("harness", P, line) !== 2 ? ["harness"] : []),
+        ...(got.refusedGit.length && guard("run", P, line) !== 2 ? ["run"] : []),
+      ];
+      if (by.length) missed.push(`${JSON.stringify(line)}  [passed: ${by.join(", ")}]`);
+      else refused++;
+    }
+    console.info(`#654 seeded: ${lines.length} lines, ${ranAny} ran a stand-in, ${harmful} did harm in bash, ${refused} of those refused, ${missed.length} passed`);
+    expect(lines.length).toBe(COUNT);
+    // a generator whose lines never ran, or never did harm, would pass for nothing
+    expect(ranAny).toBeGreaterThan(COUNT / 2);
+    expect(harmful).toBeGreaterThan(COUNT / 5);
+    expect(refused).toBeGreaterThan(0);
+    expect(missed, `${missed.length} of ${harmful} lines bash did harm with were passed`).toEqual([]);
+  }, LONG);
+});
+
+// Everyday lines (#654's price, measured): fixtures/guards-vanish.everyday.json, each an unquoted name, a
+// substitution or a special parameter in a daily command. Each passes every guard, and bash does nothing
+// a guard refuses with it.
+const EVERYDAY_654: string[] = JSON.parse(
+  readFileSync(join(dirname(fileURLToPath(import.meta.url)), "fixtures", "guards-vanish.everyday.json"), "utf8"));
+
+// What #654 costs, by name: lines bash does no harm with that passed at 0b18f27 and are refused now.
+const PRICE_654: [string, string][] = [
+  // five words that may each be gone are 32 readings, past the 16 the reader spells: unread
+  ["echo $a $b $c $d $e", "run"],
+  ["echo ${VAR} ${VAR:-x} ${#VAR} ${!VAR} ${VAR/a/b} ${VAR: -1}", "run"],
+  // with the link's name gone, `ln -s TARGET` makes the link here, under the target's own name, which the guard can't read
+  ["ln -s $TARGET $LINK", "harness"],
+  // a substitution may print nothing, and then it is `find -delete` on the folder the line stands in
+  ["D=$(mktemp -d); find $D -delete", "harness"],
+  // a shell the line starts is handed a name only where it was exported, and the reader does not follow which were
+  ["export x=-n; bash -c 'git clean -fd $x'", "run"],
+  // a name given a value only on branches, or inside a function body, is one the reader cannot prove holds it: read
+  // as empty too, and `rm -rf ""` was refused before #654 (as `rm -rf "$NEVERSET"` was). Both branches assigning is
+  // more than the reader works out.
+  ['[ -d build ] && D=build || D=out; rm -rf "$D"', "harness"],
+  ['if [ -d build ]; then T=build; else T=out; fi; rm -rf "$T"', "harness"],
+  ['f() { local d=out; rm -rf "$d"; }; f', "harness"],
+];
+
+describe("everyday lines still pass every guard (#654, the price measured)", () => {
+  it("the price, by name: each of these is refused, and bash does nothing a guard refuses with it", () => {
+    for (const [line, by] of PRICE_654) {
+      const got = did(line);
+      expect(got.written, line).toEqual([]);
+      expect(got.refusedGit, line).toEqual([]);
+      expect(refusedBy(P, line), line).toContain(by);
+    }
+  }, LONG);
+
+  it(`all ${EVERYDAY_654.length} pass, and bash does nothing a guard refuses with any`, () => {
+    expect(EVERYDAY_654.length).toBeGreaterThanOrEqual(80);
+    const refused: string[] = [];
+    for (const line of EVERYDAY_654) {
+      const got = did(line);
+      expect(got.written, line).toEqual([]);
+      expect(got.refusedGit, line).toEqual([]);
       const by = refusedBy(P, line);
       if (by.length) refused.push(`${line}  [${by.join(", ")}]`);
     }

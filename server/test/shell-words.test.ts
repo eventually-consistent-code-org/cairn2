@@ -3168,7 +3168,8 @@ describe("a word the line itself makes: how it came to be, and the aliases it st
     // an operator on a name only a default gave a value is the line's own
     expect([...lastRead(": ${D:=git}; ${D:-x} reset --hard", KEPT)[0].made]).toEqual(["${D:-x}"]);
     // without `kept` nothing changes: a name the line never assigned, read as typed and as nothing
-    expect(lastRead(": ${D:=git}; $D reset --hard").map((r) => r.words)).toEqual([["$D", "reset", "--hard"], ["reset", "--hard"]]);
+    // (#654: as nothing twice, once as a word of its own that may be gone and once with every such name gone)
+    expect(lastRead(": ${D:=git}; $D reset --hard").map((r) => r.words)).toEqual([["$D", "reset", "--hard"], ["reset", "--hard"], ["reset", "--hard"]]);
   });
 
   it("`args` marks a positional, and nothing else", () => {
@@ -3182,11 +3183,11 @@ describe("a word the line itself makes: how it came to be, and the aliases it st
 
   it("under `kept`, a name set from a substitution is read with each value the line spelled for it as well", () => {
     const line = "C='git reset --hard'; false && C=$(true); $C";
-    // as before for every other caller: the word as typed, wild
-    expect(lastRead(line).map((r) => r.words)).toEqual([["$C"]]);
-    expect(lastRead(line, { kept: true }).map((r) => r.words)).toEqual([["$C"], ["git", "reset", "--hard"]]);
+    // as before for every other caller: the word as typed, wild (#654: and gone, since a substitution may print nothing)
+    expect(lastRead(line).map((r) => r.words)).toEqual([["$C"], []]);
+    expect(lastRead(line, { kept: true }).map((r) => r.words)).toEqual([["$C"], ["git", "reset", "--hard"], []]);
     // a name only ever set from a substitution has nothing kept
-    expect(lastRead("C=$(which git); $C reset --hard", { kept: true }).map((r) => r.words)).toEqual([["$C", "reset", "--hard"]]);
+    expect(lastRead("C=$(which git); $C reset --hard", { kept: true }).map((r) => r.words)).toEqual([["$C", "reset", "--hard"], ["reset", "--hard"]]);
     // quoted, a kept value stays one word
     expect(lastRead('D=a\\ b; D=$(pwd); cat "$D"', { kept: true }).map((r) => r.words)).toEqual([["cat", "$D"], ["cat", "a b"]]);
   });

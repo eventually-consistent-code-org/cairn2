@@ -125,7 +125,10 @@
  *   A target is spelled through the reader before it is judged (#512): what
  *   the line assigned, every value of it; $HOME, ~ and $PWD anywhere in the
  *   word, $PWD once per folder the shell may stand in; a brace; a name the
- *   line never assigned both typed and gone. Slashes then collapse, so
+ *   line never assigned both typed and gone (#654: a name the line unset,
+ *   with what it held and gone; `$!`, `$-` and any operator on $HOME, $PWD
+ *   or a special parameter, typed and gone -- asserted against bash 3.2 and
+ *   5.3 by writeguard.test.ts "(#654)"). Slashes then collapse, so
  *   `/$PWD/src/a.ts` is the project file it is. What stays unspelled, or a
  *   glob, with a root at or below the literal folder before it (headReaches)
  *   is unreadable and refused: `/$X/a`, `/$(pwd)/a`, `/U*\/proj/a`, `../$X/a`.

@@ -470,7 +470,24 @@
  *   --hard; git reset $1`); past a `shift`, a `set` whose words the reader
  *   can't spell or an operator it won't work out, it stays as typed, wild.
  *   Asserted, against bash 3.2 and 5.3 with a stand-in git:
- *   guards-vanish.test.ts "run guard". In a word a row of the effect table reads, a wild word could
+ *   guards-vanish.test.ts "run guard". Since #654 the reader names no such
+ *   road: a word it cannot prove leaves at least one word is read both ways,
+ *   there and gone, and a line is refused when either reading is. That is how
+ *   a safety flag that goes missing is judged. The effect table spares a row
+ *   for a flag it reads in a reading's words (`--dry-run` and `-n`, `--cached`,
+ *   `--staged`, `--soft`, `--mixed`, `--check`, `--temp`); the reading with
+ *   the word gone has no such flag, so `x=-n; unset x; git clean -fd $x`, `if c; then x=-n;
+ *   fi; git clean -fd $x` and `git clean -fd ${x:0:0}` are the real clean,
+ *   refused, and `x=-n; git clean -fd $x` is the dry run. Asserted by
+ *   guards-vanish.test.ts "(#654)" "a safety flag carried by a word that may
+ *   be gone", every sparing flag by every way bash drops the word, the verdict
+ *   the guard's own on the argument list a stand-in git was handed. A script
+ *   handed to a shell the line starts (`bash -c`, a heredoc fed to `sh`) is
+ *   read with the line's names as ones that may hold nothing there, since
+ *   only an exported name reaches it (shell-words.mjs inheritedVars): `x=-n;
+ *   bash -c 'git clean -fd $x'` is the real clean, refused. Not seen, dated
+ *   2026-11-25 (#654, pinned there under "Not seen"): $HOME or $PWD unset by
+ *   a file the line sources. In a word a row of the effect table reads, a wild word could
  *   be the one that fires it, so it refuses and names the word, under that
  *   row's effect; a value a flag swallows is not read, and a subcommand with
  *   no such row is untouched (`git commit -m "$MSG"`, `git add "$f"`, `git
@@ -608,6 +625,8 @@ import {
 } from "./shell-words.mjs";
 // #641 -- the shells this machine's own /etc/shells names are shells by name too
 import { machineShells } from "./shell-words.mjs";
+// #654 -- a shell the line starts holds the line's names only where they were exported
+import { inheritedVars } from "./shell-words.mjs";
 
 try {
   machineShells(readFileSync("/etc/shells", "utf8"));
@@ -1032,8 +1051,11 @@ function readLine(line, known = null) {
           const at = script ? words.indexOf(script, 1) : -1;
           const given = script ? at < 0 || at + 1 < words.length
             : SHELLS.has(cmd) ? words.slice(1).some((w) => !/^[-+]/.test(w)) : words.length > 2; // `source FILE ARG`
-          if (script) walk(script, depth + 1, { ...env, args: given });
-          else if (docs.length) for (const doc of docs) walk(doc, depth + 1, { ...env, fed: false, args: given });
+          // #654 -- a shell of its own (never `source`, which runs in this one) is handed the
+          // line's names only where they were exported: each may hold nothing in its script
+          const held = SHELLS.has(cmd) ? { ...env, vars: inheritedVars(env.vars) } : env;
+          if (script) walk(script, depth + 1, { ...held, args: given });
+          else if (docs.length) for (const doc of docs) walk(doc, depth + 1, { ...held, fed: false, args: given });
           else out.steps.push(true); // a script file, or stdin the guard can't see: anything at all
           continue;
         }
@@ -1046,7 +1068,7 @@ function readLine(line, known = null) {
           const docs = scriptLines(from, form, piped ? fedBy(piped, vars, inherit) : pipedBefore || inherit.fed || out.moved ? null : [],
             (body) => substitutionText(body, vars, inherit));
           if (docs.length && depth >= MAX_NEST) { out.deep = true; return; }
-          for (const doc of docs) walk(doc, depth + 1, { ...env, fed: false });
+          for (const doc of docs) walk(doc, depth + 1, { ...env, vars: inheritedVars(env.vars), fed: false });
         }
         // #283 -- eval joins its words with one space and runs the result as
         // a line: read that line, the way the harness guard reads it (the

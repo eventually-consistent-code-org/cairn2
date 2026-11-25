@@ -8093,7 +8093,9 @@ describe("a write path built with an operator, array or read on a same-line vari
     "F=$(mktemp); echo x > $F", "D=$(mktemp -d); echo x > $D", `C='rm ${rel}src/x.json'; $C`, `R=rm; $R ${rel}src/x.json`,
     `F='-f ${rel}src/x.json'; rm $F`, `D=${rel}src; false && D=/tmp; echo x > $D/x.json`, `rm $'${rel}src/x.json'`,
     `f() { echo x > $D/x.json; }; D=${rel}src; f`,
-    "D=$(mktemp -d); find $D -delete", `D=${rel}src; find $D | xargs rm`, "rsync /tmp/x host:hooks/hooks.json",
+    // (#654: `D=$(mktemp -d); find $D -delete` stood here. A substitution may print nothing, and then it is
+    // `find -delete` on the folder it stands in: refused now, priced by name in guards-vanish.test.ts)
+    'D=$(mktemp -d); find "$D" -delete', `D=${rel}src; find $D | xargs rm`, "rsync /tmp/x host:hooks/hooks.json",
   ];
 
   it("each is refused as a write the guard can't place, naming no path it invented; a spelled one is refused by file", () => {
@@ -9266,7 +9268,9 @@ describe("harness guard: braces that hold commands are judged like a `$(...)` (#
     const p = lateCloseProject();
     for (const line of [
       "echo ${ ls; }", "echo ${| echo x > note.txt; }", "echo '${ rm -rf hooks; }'", "echo \\${ rm -rf hooks\\; }",
-      "echo ${VAR} ${VAR:-x} ${#VAR} ${!VAR} ${VAR/a/b} ${VAR: -1}", "echo ${VAR:1:2} ${VAR: 1 : 2} ${VAR%.*} ${VAR##*/} ${ARR[@]} ${#ARR[@]}",
+      // (#654: three to a line. Bare, each may leave no word, and six of them are more readings than the reader spells: guards-vanish.test.ts prices that line)
+      "echo ${VAR} ${VAR:-x} ${#VAR}", "echo ${!VAR} ${VAR/a/b} ${VAR: -1}", "echo ${VAR:1:2} ${VAR: 1 : 2} ${VAR%.*}", "echo ${VAR##*/} ${ARR[@]} ${#ARR[@]}",
+      'echo "${VAR} ${VAR:-x} ${#VAR} ${!VAR} ${VAR/a/b} ${VAR: -1}"',
       'echo "${VAR:- rm -rf hooks }"', 'echo "see ${ISSUE: -3}"', "echo ${ echo a; }}; ls",
     ]) {
       for (const cwd of [p, join(p, "pkg", "lib")]) {

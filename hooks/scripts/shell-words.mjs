@@ -33,6 +33,17 @@
 
 // Constants
 
+// #654 -- what the reader knows of a segment besides its fields, kept beside it so a
+// segment stays the plain object every guard copies and compares. NESTED: read
+// inside parentheses, or in the body of a substitution. SURE: a command nothing
+// on the line can skip, and HEAD a loop header in such a place (markSure). A
+// segment in none of them, a copy among them, is one the reader is not sure runs.
+const NESTED = new WeakSet();
+const SUMS = new WeakSet(); // read inside parentheses a shell may take as arithmetic
+const SURE = new WeakSet();
+const HEAD = new WeakSet();
+const BODY = new WeakMap(); // a segment inside a loop's body, to the names of the loops around it
+
 // Shells whose -c string is a command line of its own (look names up by commandName).
 // #641 -- a list with no fixed membership, so it is the belt and never the rule: the
 // five names it had, the two more macOS ships (tcsh, csh), the other shells people
@@ -1138,6 +1149,10 @@ export function shellSegments(command, read = {}, depth = 0) {
     if (pushed) {
       segs.push({ words: words.slice(at), quotes: quotes.slice(at), reserved: words.slice(0, at), redirects, heredocs,
         herestrings, inputs, op, ...(read.arith ? { arith: true } : {}), ...(feeds.length ? { feeds } : {}) });
+      // #654 -- a command inside parentheses runs in a shell of its own, or is no command at all
+      if (groups.length || op === ")" || op === "(") NESTED.add(segs.at(-1));
+      // and one inside parentheses a shell may read as arithmetic (`((x=0))`) may assign what the reader won't work out
+      if (groups.includes(true) || (op === ")" && popped === true)) SUMS.add(segs.at(-1));
       if (budget && !read.guess) budget.segments++;
     }
     // #630 -- what this command keeps as text is judged once the whole line is read: who
@@ -1191,6 +1206,7 @@ export function shellSegments(command, read = {}, depth = 0) {
   // `groups` holds one entry for each `(` still open, true when it is such a one;
   // `cond` says a `[[` is open, `brackets` how many `$[` are.
   const groups = [];
+  let popped = null;
   let cond = false;
   let brackets = 0;
   // #616 -- the list assignments still open (`a=( ...`), each by how many `(` were open before its own
@@ -1588,8 +1604,10 @@ export function shellSegments(command, read = {}, depth = 0) {
       // a `(` glued to a word that ends in `=` opens a list: `a=(`, `a+=(`, `a[0]=(`
       if (cur !== null && cur.endsWith("=")) lists.push(groups.length);
       groups.push(patternParen());
+      popped = null;
     } else if (c === ")") {
-      groups.pop();
+      popped = groups.pop() ?? null; // #654 -- what this `)` closes, for the segment it ends
+
       if (lists.length && groups.length <= lists.at(-1)) lists.pop();
     }
 
@@ -1716,7 +1734,10 @@ export function shellSegments(command, read = {}, depth = 0) {
     // #630 -- `flows`: what this body prints comes back to the shell, unless it lands in a program's own arguments
     const inner = { ...plain, ...(ariths.has(k) ? { arith: true } : {}), ...(guessed.has(k) ? { guess: true } : {}),
       flows: Boolean(read.flows) || !free.has(k) };
-    for (const seg of shellSegments(body, inner, depth + 1)) segs.push(seg);
+    for (const seg of shellSegments(body, inner, depth + 1)) {
+      NESTED.add(seg); // #654 -- a substitution's body runs in a shell of its own
+      segs.push(seg);
+    }
   }
   // #593 -- what the line opened and what its groups are fed reach every command
   // on it, the bodies of its substitutions too: a `<&3` reads what `exec 3<<<`
@@ -2159,6 +2180,61 @@ const ZERO = "0";
 const NULLGLOB = "\0nullglob";
 const ARG_LISTS = 4;
 
+// What a scope keeps about a name besides its values (#654), under keys no line can
+// assign. MAYBE + name: true while the values the line gave it may not hold, because
+// the assignment sits where the line can skip it (a branch, a loop or function body,
+// a subshell, a pipe, after `&&`) or has not run yet where a body reads it; false once
+// an assignment nothing can skip gave it plain text. GONE + name: the line may have
+// unset it (`unset`, a `local` or `declare` with no value), so it holds nothing as
+// well. GONE_ALL: an `unset` whose names the reader could not read, or a nameref,
+// through which any name is another's. ALIASED: the line defines an alias, so a
+// command word may be `unset` under another name.
+// BOUNDARY: this scope is a shell the line starts (`bash -c`), which holds the line's
+// names only where they were exported, and loses them to `env -u` or a startup file:
+// a name it did not assign itself is one that may hold nothing.
+const MAYBE = "\0maybe:";
+const GONE = "\0gone:";
+const GONE_ALL = "\0gone*";
+const ALIASED = "\0aliased";
+const BOUNDARY = "\0shell";
+
+/**
+ * True for a name whose values may not hold where it is read (#654): the
+ * nearest scope that says so decides, and a name only a shell's caller gave a
+ * value says so by being read across the BOUNDARY.
+ */
+function maybeName(vars, name) {
+  for (let s = vars; s; s = s.parent) {
+    if (!(s instanceof Scope)) return Boolean(s.get?.(MAYBE + name));
+    if (s.own.has(MAYBE + name)) return Boolean(s.own.get(MAYBE + name));
+    if (s.own.get(BOUNDARY)) return true;
+  }
+  return false;
+}
+
+/** Every name a scope holds a value for, its callers' too. */
+function knownNames(vars) {
+  const names = new Set();
+  for (let s = vars; s; s = s.parent) {
+    const keys = s instanceof Scope ? s.own.keys() : typeof s.keys === "function" ? s.keys() : [];
+    for (const k of keys) if (typeof k === "string" && /^[A-Za-z_]\w*$/.test(k)) names.add(k);
+    if (!(s instanceof Scope)) break;
+  }
+  return names;
+}
+
+/**
+ * The variables a shell the line starts runs its script under (#654): the
+ * line's own, each one that may hold nothing there, since only an exported name
+ * is handed on and the reader does not say which were. For a guard that walks a
+ * `bash -c` script itself; assignVars' `shell` makes the same scope.
+ */
+export function inheritedVars(vars) {
+  const out = new Scope(vars);
+  out.set(BOUNDARY, true);
+  return out;
+}
+
 // The most words one brace under nullglob is spelled out to, each a glob that may
 // match nothing on its own; and what the reader throws past it, or past its cap on
 // readings, for a word that may leave none. A RangeError is the line's doing and
@@ -2345,33 +2421,49 @@ function closeBrace(word, i, dq = false, quoted = 0, plain = false) {
   return word.length;
 }
 
+// A default that proves its word (#654): `:-` or `:=`, which also stand in for an empty
+// value, and then plain text, which no expansion, quote, glob or brace can empty.
+const PLAIN_DEFAULT = /^:[-=][\w./:@%+,-]+$/;
+
 /**
  * What one `${...}` body asks for, as the ref expansions lists: a plain
  * name, a positional, or an operator (`op`) on a name -- anything with more
  * in the braces than the name, indirection (${!N}), a length (${#N}) and an
  * array element (${N[0]}) among them. A `def` is the word a default-taking
  * operator (`:-`, `-`, `:=`, `=`, `:+`, `+`) gives the shell when the name is
- * not set. Null for what no value can come from (`${#}`, `${?}`).
+ * not set. Null for the few that always leave text and never an empty word, which
+ * stay as typed (#654): a count or a length of a positional (`${#}`, `${#1}`,
+ * `${#@}`), `${?}` and `${$}`. `sure` marks an operator of the same kind on a
+ * name: its length (`${#N}`, `${#N[@]}`), and a default that is plain text and
+ * also stands in for an empty value (`${N:-word}`, `${N:=word}`). Every other
+ * body with no name in it is `special`, a value only the shell holds and that
+ * may be empty: `${!}`, `${-}`, and any operator on one (`${$//x/}`, `${?#0}`).
  */
 function braceRef(body) {
   // #539 -- zsh's `${=N}`, `${~N}`, `${^N}` and `${(z)N}` split, glob or spread N's value: operators too
   const m = /^((?:\([^)]*\))?[!#=~^]*)([A-Za-z_]\w*|[0-9]+|[@*])?([^]*)$/.exec(body);
-  if (m[2] === undefined) return null;
-  if (!/^[A-Za-z_]/.test(m[2])) return m[1] === "#" ? null : { kind: "positional" };
+  if (m[2] === undefined) return /^[?#$]$/.test(body) ? null : { kind: "special" };
+  if (!/^[A-Za-z_]/.test(m[2])) return m[1] === "#" ? (m[3] ? { kind: "special" } : null) : { kind: "positional" };
   if (!m[1] && !m[3]) return { kind: "name", name: m[2] };
   const def = m[1] ? null : /^:?[-=+]([^]*)$/.exec(m[3]);
+  const sure = (m[1] === "#" && /^(?:\[[^\]]*\])?$/.test(m[3])) || (!m[1] && PLAIN_DEFAULT.test(m[3]));
   // #539 -- `${N:=word}` and `${N=word}` give N the word when it has no value: `sets`
-  return { kind: "op", name: m[2], def: def ? def[1].replace(/["']/g, "") : undefined, ...(def && /^:?=/.test(m[3]) ? { sets: true } : {}) };
+  return { kind: "op", name: m[2], def: def ? def[1].replace(/["']/g, "") : undefined, ...(def && /^:?=/.test(m[3]) ? { sets: true } : {}),
+    ...(sure ? { sure: true } : {}) };
 }
 
 /**
  * Every expansion in a word, in order, as { start, end, kind, dq, name, def }:
  * `kind` is `sub` for a $(...) or backtick, `name` for $NAME and ${NAME},
- * `op` for an operator on a name (braceRef), `positional` for $1, $@, $*.
+ * `op` for an operator on a name (braceRef), `positional` for $1, $@, $*,
+ * `special` for a value only the shell holds that may be empty (#654): `$!`,
+ * `$-`, `${!}`, `${-}`, and any operator on a special parameter (braceRef).
  * `spans` is the word's quoting from shellSegments: nothing in a literal
  * stretch expands, and `dq` marks one a value fills without splitting.
  * Arithmetic and process substitution are skipped -- a number and a /dev/fd
  * path are no flag, and the reader queues their bodies as commands anyway.
+ * So are `$?`, `$#` and `$$`, which bash never leaves empty (measured on
+ * 3.2.57 and 5.3.20, 2026-11-25: guards-vanish.test.ts "proven words").
  */
 function expansions(word, spans) {
   const out = [];
@@ -2422,6 +2514,11 @@ function expansions(word, spans) {
     } else if (n !== undefined && /[0-9@*]/.test(n)) {
       out.push({ start: i, end: i + 2, kind: "positional", dq });
       i++;
+    } else if (n === "!" || n === "-") {
+      // #654 -- the last background job's id, with none started, and the shell's option
+      // letters, with none set: each may be nothing at all. `$?`, `$#` and `$$` never are
+      out.push({ start: i, end: i + 2, kind: "special", dq });
+      i++;
     } else {
       // #539 -- zsh's `$=NAME`, `$~NAME` and `$^NAME`: an operator on the name, as `${=NAME}` is
       const z = /^[=~^]+([A-Za-z_]\w*)/.exec(word.slice(i + 1, nameEnd(i)));
@@ -2444,8 +2541,65 @@ function expansions(word, spans) {
  * name, UNREADABLE for any operator on a name it did, else the `vars` entry.
  */
 function refValue(ref, vars) {
-  if (ref.kind === "op") return vars?.has(ref.name) ? UNREADABLE : undefined;
-  return vars?.get(ref.name);
+  if (ref.kind === "special") return undefined;
+  if (ref.kind === "op") return vars?.get(ref.name) !== undefined ? UNREADABLE : undefined;
+  const held = vars?.get(ref.name);
+  // #654 -- a name the line may have unset holds nothing as well as what it was given
+  if (held === undefined || !goneName(vars, ref.name)) return held;
+  if (!Array.isArray(held)) return UNREADABLE;
+  return held.includes("") ? held : [...held, ""];
+}
+
+/** True for a name the line may have unset (#654): by name, or by an `unset` the reader could not read the names of. */
+const goneName = (vars, name) => Boolean(vars?.get(GONE + name) || vars?.get(GONE_ALL));
+
+/** True for a bare `$HOME` or `$PWD` the line did not unset: the shell always holds one, so it is never read as nothing. */
+const alwaysSet = (ref, vars) => ref.kind === "name" && ALWAYS_SET.has(ref.name) && !goneName(vars, ref.name);
+
+// The word a default or an alternative writes, when it is plain text or nothing: no `$@` can hide in it.
+const PLAIN_OR_EMPTY = /^[\w./:@%+,-]*$/;
+
+/** True for a positional that is one word inside quotes: `$1`, `${1}`, `$*`, and those with a plain default or alternative. Never `$@`. */
+function oneArg(typed, ref) {
+  if (ref.kind !== "positional") return false;
+  const p = argRef(typed);
+  return p !== null && p.all !== "@" && p.from === undefined && PLAIN_OR_EMPTY.test(p.def ?? p.alt ?? "");
+}
+
+/**
+ * True when the reader can prove a word with expansions in it leaves at least
+ * one word, whatever they hold (#654). Two things prove it. Text of the line's
+ * own glued to the expansion outside every quote (`$x.txt`, `pre$x`), unless
+ * the word holds a brace list, whose choices each stand alone (`{$x,}`). And a
+ * quoted stretch, which is one word even when empty (`"$x"`, `''`, `$x""`),
+ * unless all it holds is an expansion that can be no word at all inside quotes:
+ * `"$@"`, `"${a[@]}"`, and any operator, which may hold one of those
+ * (`"${!prefix@}"`, `"${x:-$@}"`). `refs` are the word's expansions.
+ */
+function anchored(word, spans, refs) {
+  const held = new Uint8Array(word.length);
+  for (const r of refs) held.fill(1, r.start, r.end);
+  // one pass over both, each in the order it stands in the word: a long word of quotes and names costs its length (#522)
+  let k = 0;
+  for (const [a, b, kind] of [...(spans ?? [])].sort((x, y) => x[0] - y[0])) {
+    while (k < refs.length && refs[k].end <= a) k++;
+    // quotes inside an expansion are the expansion's own (`${x:+"-n"}`), and prove nothing of the word
+    const around = refs[k];
+    if (around && around.start <= a && around.end >= b && around.end - around.start > b - a) continue;
+    if (kind !== '"') return true;
+    let covered = 0;
+    let one = true;
+    for (let j = k; j < refs.length && refs[j].start < b; j++) {
+      const r = refs[j];
+      covered += Math.min(r.end, b) - r.start;
+      // (an expansion that runs past the quotes is none the reader can call one word)
+      one &&= r.end <= b && (r.kind === "name" || r.kind === "sub" || r.kind === "special" || Boolean(r.sure)
+        || (r.kind === "op" && r.def !== undefined && PLAIN_OR_EMPTY.test(r.def)) || oneArg(word.slice(r.start, r.end), r));
+    }
+    if (covered < b - a || covered === 0 || one) return true;
+    held.fill(1, a, b);
+  }
+  return !holdsBraceList(word) && held.includes(0);
 }
 
 /**
@@ -2498,9 +2652,11 @@ function spellRaw(raw, vars, cap, vanish, nest) {
     if (spelled) vals = [...new Set(given.map((g) => g.vals.join(" ")))];
     const def = bare ? arg.def : ref.def;
     // a substitution stays as typed, never read as nothing: it has its own rules
-    const unset = bare || (ref.kind !== "sub" && ref.kind !== "positional" && vals === undefined && !ALWAYS_SET.has(ref.name));
+    // (#654: a value only the shell holds, and any operator on $HOME or $PWD, may leave
+    // nothing; a length and a plain default always leave text, `sure`, and are never read as gone)
+    const unset = bare || (ref.kind !== "sub" && ref.kind !== "positional" && vals === undefined && !alwaysSet(ref, vars));
     open ||= unset;
-    const asTyped = unset && vanish ? "" : typed;
+    const asTyped = unset && !ref.sure && vanish ? "" : typed;
     if (vals === undefined && def !== undefined && nest >= MAX_NEST) { // defaults in defaults, past the depth (#522)
       lost = true;
       raws = raws.map((r) => r + text + typed);
@@ -2533,7 +2689,8 @@ function spellRaw(raw, vars, cap, vanish, nest) {
 function valueOf(v, vars, { known = (x) => x, cap = SPELL_CAP } = {}) {
   if (/\$\(|`/.test(v)) return null;
   const refs = expansions(v);
-  const held = refs.map((r) => (r.kind === "positional" ? UNREADABLE : refValue(r, vars)));
+  // (#654: a value only the shell holds is one the reader won't work out either)
+  const held = refs.map((r) => (r.kind === "positional" || r.kind === "special" ? UNREADABLE : refValue(r, vars)));
   if (held.includes(null)) return null;
   if (held.includes(UNREADABLE)) return UNREADABLE;
   const { raws, lost } = expandAssigned(v, vars, cap);
@@ -2545,10 +2702,19 @@ function valueOf(v, vars, { known = (x) => x, cap = SPELL_CAP } = {}) {
  * assignment may sit in a branch that never runs (`F=--hard; false && F=x`),
  * so every value it was ever given counts. Wild wins; past `cap` values it is
  * as good as unreadable.
+ *
+ * `how` says what the reader knows of this assignment (#654). "sure": plain text,
+ * given where nothing on the line can skip it, so the name holds text from here
+ * on. "plain": plain text given where the line may skip it, which proves nothing
+ * of a name with no value yet and takes nothing from one that has. Anything
+ * else, the default: a value with an expansion left in it as typed, or one the
+ * reader can't read, after which the name may hold nothing (MAYBE).
  */
-function remember(vars, name, vals, cap = SPELL_CAP) {
+function remember(vars, name, vals, cap = SPELL_CAP, how = "typed") {
   if (Array.isArray(vals) && vars.kept) vars.kept.set(name, [...new Set([...(vars.kept.get(name) ?? []), ...vals])].slice(0, cap));
   const had = vars.get(name);
+  if (how === "sure") vars.set(MAYBE + name, false);
+  else if (how !== "plain" || had === undefined) vars.set(MAYBE + name, true);
   if (had === undefined) vars.set(name, vals);
   else if (had === UNREADABLE || vals === UNREADABLE) vars.set(name, UNREADABLE);
   else if (had === null || vals === null) vars.set(name, null);
@@ -2569,24 +2735,33 @@ export function assignVars(assigns, vars, opts = {}) {
   // shell's own, which may turn nullglob on. Its arguments are those, never its caller's.
   if (opts.shell) {
     const scope = shellScope(vars, opts.shell.rest, globsVanish([...assigns, ...opts.shell.words]));
-    assignInto(scope, assigns, opts);
+    // (#654: the shell's own prefix too is no proof of a word: an `env -u` between them takes it away)
+    scope.set(BOUNDARY, true);
+    assignInto(scope, assigns, opts, false);
     return scope;
   }
   // no assignment, nothing to scope: only a prefix on a command needs a scope of its own (#522)
   if (!assigns.length) return vars ?? new Scope(null);
   const out = new Scope(vars);
-  assignInto(out, assigns, opts);
+  // (#654: a prefix on a command is that command's for certain, in a scope only it reads)
+  assignInto(out, assigns, opts, true);
   return out;
 }
 
-/** Each NAME=value of `assigns` written into `out`, in order, each read through the ones before it. */
-function assignInto(out, assigns, opts) {
+/**
+ * Each NAME=value of `assigns` written into `out`, in order, each read through
+ * the ones before it. `sure` says nothing on the line can skip them (#654); a
+ * value the reader left an expansion in as typed is still no proof of a word.
+ */
+function assignInto(out, assigns, opts, sure = false) {
   for (const a of assigns) {
     const eq = a.indexOf("=");
     if (eq <= 0) continue;
     const m = /^([A-Za-z_]\w*)(\[[^\]]*\])?(\+)?$/.exec(a.slice(0, eq));
     if (!m) continue;
-    remember(out, m[1], m[2] || m[3] ? UNREADABLE : valueOf(a.slice(eq + 1), out, opts), opts.cap);
+    const vals = m[2] || m[3] ? UNREADABLE : valueOf(a.slice(eq + 1), out, opts);
+    const plain = Array.isArray(vals) && !vals.some((v) => /[$`]/.test(v));
+    remember(out, m[1], vals, opts.cap, !plain ? "typed" : sure ? "sure" : "plain");
   }
 }
 
@@ -2704,19 +2879,54 @@ export function lineVars(seg, vars, opts = {}) {
       if (Array.isArray(vals)) out.kept.set(ref.name, [...new Set([...(out.kept.get(ref.name) ?? []), ...vals])].slice(0, opts.cap ?? SPELL_CAP));
     }
   });
+  // #654 -- an assignment nothing on the line can skip (markSure), unless the line is
+  // only being read ahead for a loop or a function body that may run before it
+  const sure = SURE.has(seg) && !opts.seeding;
+  // The opposite of an assignment: a name an `unset` names holds nothing afterwards,
+  // with -v, -f or -n as well, since which one the shell takes is its own to say. A
+  // name the reader can't read off the word (`unset $n`, `unset "$y"`) is any name. A
+  // command word the reader can't spell, or any at all once the line defines an alias,
+  // may be `unset` itself, so the names after it count too.
+  const blind = w.length > 0 && (/[$`]/.test(w[0]) || Boolean(out.get(ALIASED)));
+  if (w[0] === "unset" || blind) {
+    for (const a of w.slice(1)) {
+      const m = /^([A-Za-z_]\w*)(?:\[[^]*\])?$/.exec(a);
+      if (m) out.set(GONE + m[1], true);
+      else if (w[0] === "unset" && !/^-[A-Za-z]*$/.test(a)) out.set(GONE_ALL, true);
+    }
+  }
+  if (w[0] === "alias") out.set(ALIASED, true);
+  // A file or text the line sources runs in this shell and may unset or empty any name
+  // the line has given a value: none of them is proof of a word after it
+  if (w[0] === "." || w[0] === "source") for (const n of knownNames(out)) out.set(MAYBE + n, true);
+  // Arithmetic assigns too, and the reader does not work it out: `x=-n; let x=0`, `((x=0))`
+  // and `: $((x=0))` leave x a number. Every name inside one is unreadable from here on
+  const sums = seg.arith || SUMS.has(seg) || w[0] === "let" ? seg.words : seg.words.filter((a) => a.includes("$((") || a.includes("$["))
+    .map((a) => a.slice(Math.min(...["$((", "$["].map((open) => a.indexOf(open)).filter((k) => k >= 0))));
+  for (const sum of sums) unreadable(sum.match(/[A-Za-z_]\w*/g) ?? []);
   // `a=(x y)`: the reader ends the word at the `(`, so the value is never in it
   const array = (word) => seg.op === "(" && word === seg.words.at(-1) && /^[A-Za-z_]\w*\+?=$/.test(word);
   if (!w.length) {
-    assignInto(out, assigns.filter((a) => !array(a)), opts);
+    assignInto(out, assigns.filter((a) => !array(a)), opts, sure);
     unreadable(assigns.filter(array).map((a) => a.replace(/\+?=$/, "")));
   } else if (/^(export|declare|typeset|readonly|local)$/.test(w[0])) {
     const given = w.slice(1).filter((a) => ASSIGNMENT.test(a));
     const transforms = w.slice(1).some((a) => /^-[a-zA-Z]*[aAinluc]/.test(a));
     const plain = new Set(transforms ? [] : given.filter((a) => !array(a)));
-    assignInto(out, plain, opts);
+    assignInto(out, plain, opts, sure);
     unreadable(given.filter((a) => !plain.has(a)).map((a) => a.slice(0, a.indexOf("=")).replace(/(\[.*\])?\+?$/, "")));
+    // #654 -- a `local`, `declare` or `typeset` of a bare name makes a new one with no
+    // value inside a function; and through a nameref any name is another's
+    if (w[0] !== "export" && w[0] !== "readonly") {
+      for (const a of w.slice(1)) if (/^[A-Za-z_]\w*$/.test(a)) out.set(GONE + a, true);
+      if (w.slice(1).some((a) => /^-[a-zA-Z]*n/.test(a) || /^[^=]*[$`]/.test(a))) out.set(GONE_ALL, true);
+    }
   } else if (w[0] === "eval") {
     for (const inner of shellSegments(evalCommandString(w.slice(1)) ?? "", opts.read ?? {})) lineVars(inner, out, opts);
+  } else if (w[0] === "trap") {
+    // #654 -- a trap's command runs in this shell, between the line's own: read for what it assigns and unsets
+    const body = w.slice(1).find((a) => !/^-/.test(a));
+    for (const inner of shellSegments(body ?? "", opts.read ?? {})) lineVars(inner, out, opts);
   } else {
     unreadable(readNames(w));
   }
@@ -2724,12 +2934,69 @@ export function lineVars(seg, vars, opts = {}) {
   const at = r.findIndex((x) => x === "for" || x === "select");
   if (at >= 0 && r[at + 1] !== undefined) {
     if (r[at + 2] === "in") {
-      const vals = r.slice(at + 3).filter((x) => x !== "do").map((x) => valueOf(x, out, opts));
-      remember(out, r[at + 1], vals.includes(UNREADABLE) ? UNREADABLE : vals.includes(null) ? null : vals.flat(), opts.cap);
+      const list = r.slice(at + 3).filter((x) => x !== "do");
+      const vals = list.map((x) => valueOf(x, out, opts));
+      // (#654: a loop over plain words, in a place nothing skips, leaves its name one of them, in the body and after it)
+      const plain = plainList(list);
+      const held = vals.includes(UNREADABLE) ? UNREADABLE : vals.includes(null) ? null : vals.flat();
+      remember(out, r[at + 1], held, opts.cap, !plain ? "typed" : at === 0 && r[0] === "for" && HEAD.has(seg) && !opts.seeding ? "sure" : "plain");
     } else unreadable([r[at + 1]]);
   }
   return out;
 }
+
+// Reserved words that open a compound command, and the ones that close one; and the
+// ones that do neither. Any other the reader does not know how to count (#654).
+const OPENERS = new Set(["if", "case", "while", "until", "for", "select", "{"]);
+const CLOSERS = new Set(["fi", "esac", "done", "}"]);
+const NEUTRAL = new Set(["then", "else", "elif", "do", "in", "!", "time", "function"]);
+
+/**
+ * Marks the commands of a line that nothing on it can skip (#654), in SURE, and
+ * the loop headers that stand in such a place, in HEAD. A command is sure when
+ * the reader can prove the shell reaches it and runs it in the line's own
+ * shell: every command before it is joined by `;` or a newline, so no `&&`,
+ * `||`, pipe or `&` decides whether it runs or where; no `if`, `case`, loop,
+ * group or function body is open around it; it is not inside parentheses or a
+ * substitution; and it carries no reserved word of its own. Past a reserved
+ * word the reader does not count, nothing more is sure. Kept what is known
+ * safe: any segment not marked is one whose assignments may not have run.
+ */
+function markSure(segs) {
+  const seq = (op) => op === ";" || op === "\n";
+  let depth = 0;
+  let prev = ";";
+  // the loops open around a segment, each by its name and how deep the line was before it:
+  // inside its own body a loop's name holds one of its words, wherever the loop stands (BODY)
+  const loops = [];
+  for (const seg of segs) {
+    const r = seg.reserved ?? [];
+    if (loops.length) BODY.set(seg, new Set(loops.map((l) => l.name)));
+    if (r[0] === "for" && r[2] === "in" && Number.isFinite(depth) && plainList(r.slice(3).filter((x) => x !== "do"))) loops.push({ name: r[1], depth });
+    const here = depth === 0 && seq(prev) && !NESTED.has(seg) && !seg.arith;
+    if (here && !r.length && (seq(seg.op) || seg.op === null || seg.op === undefined)) SURE.add(seg);
+    if (here && r[0] === "for") HEAD.add(seg);
+    // a `for`, `select` or `case` header holds the line's own words after its first: one compound opened
+    const counted = r.length && (r[0] === "for" || r[0] === "select" || r[0] === "case") ? [r[0]] : r;
+    for (const word of counted) {
+      if (OPENERS.has(word)) depth++;
+      else if (CLOSERS.has(word)) depth--;
+      else if (!NEUTRAL.has(word) && counted === r && r[0] !== "function") depth = Infinity;
+    }
+    if (depth < 0) depth = Infinity;
+    if (!Number.isFinite(depth)) loops.length = 0;
+    while (loops.length && depth <= loops.at(-1).depth) loops.pop();
+    prev = seg.op ?? null;
+  }
+}
+
+/**
+ * True for a loop's word list that is plain text, and not empty: no expansion,
+ * quote or brace the reader would have to work out. A glob counts as plain:
+ * with nothing to match it stays as typed and the loop runs once, and under
+ * nullglob a word made of its value is read as gone anyway (spellWord's `globby`).
+ */
+const plainList = (list) => list.length > 0 && list.every((x) => /^[\w./:@%+,=*?[\]~-]+$/.test(x));
 
 // Reserved words whose body runs again, later or alongside: order on the line can't be trusted.
 const LOOPS = new Set(["while", "until", "for", "select", "repeat", "function", "coproc"]);
@@ -2745,7 +3012,9 @@ export function seedVars(segs, vars, opts = {}) {
   const out = opts.shared && vars instanceof Scope ? vars : new Scope(vars);
   const repeats = segs.some((s) => (s.reserved ?? []).some((w) => LOOPS.has(w))
     || (s.op === "(" && s.words.length === 1 && /^[A-Za-z_][\w.:-]*$/.test(s.words[0])));
-  if (repeats) for (const s of segs) lineVars(s, out, opts);
+  // #654 -- which of the line's commands nothing can skip, for lineVars; read ahead, none is
+  markSure(segs);
+  if (repeats) for (const s of segs) lineVars(s, out, { ...opts, seeding: true });
   return out;
 }
 
@@ -2760,9 +3029,14 @@ export function seedVars(segs, vars, opts = {}) {
  * braces spelled (`{--hard,}`), as the shell does first, unless `braces` is
  * off: a guard that spells them itself keeps its own marker for "anything".
  */
-function spellWord(word, spans, vars, { cap, braces, vanish = false, nest = 0, kept = false, argv = null, lostArgs = false, globs = false, tail = false }) {
+function spellWord(word, spans, vars, { cap, braces, vanish = false, nest = 0, kept = false, argv = null, lostArgs = false, globs = false, tail = false, body = null }) {
   const refs = expansions(word, spans);
   const assign = ASSIGNMENT.test(word);
+  // #654 -- once the line gives IFS a value, where a value splits and what `$*` is joined
+  // with are the line's to say: `IFS=:; x=reset:--hard; git $x` is the hard reset, and
+  // `x=-n; IFS=n-; git clean -fd $x` hands git no `-n` (bash 3.2.57 and 5.3.20, measured
+  // 2026-11-25). A value that would split, and every `$*` and `$@`, stays as typed, wild
+  const ifs = vars?.get("IFS") !== undefined;
   if (!refs.length) {
     const bare = !spans && !assign; // braces are spelled in a word with no quote
     // #642 -- a glob that may come to nothing: any under nullglob, and one before a `(`
@@ -2770,6 +3044,8 @@ function spellWord(word, spans, vars, { cap, braces, vanish = false, nest = 0, k
     // under nullglob what stands after it is no command of its own: unread
     if (globs && tail && /[?*+@!]$/.test(word)) throw new RangeError(VANISH_UNREAD);
     const may = !assign && ((globs || tail) && bareGlob(word, spans));
+    // #654 -- a bare `~` is $HOME, and bash 3.2 hands on no word for one the line emptied (measured 2026-11-25)
+    if (!may && word === "~" && !spans && (vars?.get("HOME") !== undefined || goneName(vars, "HOME"))) return { alts: [[word], []], wild: false, open: false, may: true };
     if (!may) return { alts: [bare && braces ? braceWords(word) : [word]], wild: false, open: false };
     if (!holdsBraceList(word) || tail) return { alts: [[word], []], wild: false, open: false, may };
     // each word its braces make may come to nothing on its own: bash globs them one by one
@@ -2813,6 +3089,14 @@ function spellWord(word, spans, vars, { cap, braces, vanish = false, nest = 0, k
   let several = false;
   const atGone = [];
   const hasGlob = (vals) => vals.some((v) => /[*?[]/.test(v));
+  // #654 -- `unsure`: the word holds an expansion the reader has not followed to text it
+  // knows. Unless the word is proven one anyway (anchored), it is read as gone as well:
+  // `vanishing` adds that reading to the ones the word has
+  let unsure = false;
+  const vanishing = (alts) => {
+    if (!unsure || assign || anchored(word, spans, refs)) return { alts, may: false };
+    return { alts: alts.some((list) => !list.length) ? alts : [...alts, []], may: true };
+  };
   for (const ref of refs) {
     const text = word.slice(at, ref.start);
     const typed = word.slice(ref.start, ref.end);
@@ -2823,6 +3107,7 @@ function spellWord(word, spans, vars, { cap, braces, vanish = false, nest = 0, k
       const p = argRef(typed);
       const zero = p?.n === 0 ? vars?.get(ZERO) : undefined;
       let got = typeof zero === "string" ? { vals: [zero] } : argv === null ? null : argValue(p, argv);
+      if (ifs && got && (!ref.dq || p?.all)) got = null; // split or joined by an IFS the line set (#654)
       if (got?.word !== undefined && nest >= MAX_NEST) got = null; // defaults in defaults, past the depth (#522)
       let filled = null;
       if (got?.word !== undefined) {
@@ -2845,6 +3130,8 @@ function spellWord(word, spans, vars, { cap, braces, vanish = false, nest = 0, k
         wild = true;
         args = true;
         raws = raws.map((r) => r + text + typed);
+        // (#654: left as typed it may hold nothing, but for `$0` and a plain default)
+        if (p?.n !== 0 && !(p?.colon && p.def !== undefined && /^[\w./:@%+,-]+$/.test(p.def))) unsure = true;
         // one the line set that the reader can't follow (a `shift`, an operator it won't
         // work out) may be several words, unless quotes hold it to one: `several`
         if (filled === null && p?.n !== 0 && (argv !== null || lostArgs) && (!ref.dq || !p || p.all === "@")) several = true;
@@ -2852,14 +3139,26 @@ function spellWord(word, spans, vars, { cap, braces, vanish = false, nest = 0, k
         if (globs && !ref.dq && hasGlob(filled)) globby = true;
         raws = raws.flatMap((r) => filled.map((v) => r + text + v));
       }
-      if (raws.length > cap || raws.some((r) => r.length > MAX_VALUE)) return { alts: [[word]], wild: true, open, made: true, args, usesArgs };
+      if (raws.length > cap || raws.some((r) => r.length > MAX_VALUE)) {
+        unsure = true;
+        return { ...vanishing([[word]]), wild: true, open, made: true, args, usesArgs };
+      }
       continue;
     }
-    const vals = ref.kind === "sub" ? null : refValue(ref, vars);
+    const held = ref.kind === "sub" ? null : refValue(ref, vars);
+    // (#654: a value the reader knows, split by an IFS the line set, is one it can't spell)
+    // (and one whose values may not hold is read as holding nothing as well: gone where it
+    // stands alone, an empty word inside quotes, `git clean -fd "$x"` with no `-n` in it)
+    const known = Array.isArray(held) && !held.includes("") && maybeName(vars, ref.name) && !body?.has(ref.name) ? [...held, ""] : held;
+    const vals = ifs && !ref.dq && !assign && Array.isArray(known) && ref.name !== "IFS" ? UNREADABLE : known;
     if (globs && !ref.dq && Array.isArray(vals) && hasGlob(vals)) globby = true;
     if (vanish && ref.dq && vals === undefined && /\[@\]\}$/.test(typed)) atGone.push(ref);
-    const unset = vals === undefined && !ALWAYS_SET.has(ref.name);
+    const unset = vals === undefined && !alwaysSet(ref, vars);
     open ||= unset;
+    // #654 -- not followed to text the reader knows: never assigned, assigned from what it
+    // can't read, an operator, or a value only the shell holds
+    if (!ref.sure && (unset || isWild(vals))) unsure = true;
+    if (ref.kind === "special") wild = true;
     // #539 -- under `kept`, the values the line spelled for a name it has no readable
     // value for now: one set from a substitution afterwards (`C='git reset --hard'; false
     // && C=$(true); $C`), or given by a default that assigns (`: ${D:=git}; $D reset --hard`)
@@ -2867,7 +3166,8 @@ function spellWord(word, spans, vars, { cap, braces, vanish = false, nest = 0, k
     if (ref.kind !== "sub" && isWild(vals) && madeBy(ref)) made = true;
     // an operator on a name that only a default gave a value is the line's as well
     else if (ref.kind === "op" && vals === undefined && had.length) { made = true; wild = true; }
-    const asTyped = unset && vanish ? "" : typed;
+    // (#654: a length and a plain default always leave text, and are never read as gone)
+    const asTyped = unset && !ref.sure && vanish ? "" : typed;
     if (vals === undefined && ref.name === "IFS" && ref.kind === "name") {
       raws = raws.map((r) => r + text + (ref.dq ? " " : BREAK));
     } else if (vals === undefined && ref.def !== undefined && nest >= MAX_NEST) { // defaults in defaults, past the depth (#522)
@@ -2892,14 +3192,17 @@ function spellWord(word, spans, vars, { cap, braces, vanish = false, nest = 0, k
       raws = raws.flatMap((r) => vals.flatMap((v) => fills(v, ref.dq).map((filled) => r + text + filled)));
     }
     // past the cap the values are still the line's own
-    if (raws.length > cap || raws.some((r) => r.length > MAX_VALUE)) return { alts: [[word]], wild: true, open, made: true, args, usesArgs };
+    if (raws.length > cap || raws.some((r) => r.length > MAX_VALUE)) {
+      unsure = true;
+      return { ...vanishing([[word]]), wild: true, open, made: true, args, usesArgs };
+    }
   }
   if (globs && bareGlob(word, spans, at)) globby = true;
   raws = raws.map((r) => r + word.slice(at));
   if (assign) return { alts: [raws.length === 1 ? [raws[0].split(BREAK).join(" ")] : [word]], wild, open, made, args, usesArgs };
   // #642 -- handed on twice, as typed: a program that writes its last word is then judged
   // with this one there, where the guard calls it lost (`set -- $(...); cp "$@"`)
-  if (several) return { alts: [[word, word]], wild: true, open, made, args, usesArgs };
+  if (several) return { ...vanishing([[word, word]]), wild: true, open, made, args, usesArgs };
   // quoting can leave an empty word (`""`); a bare value that was empty leaves none,
   // and neither do quotes that hold nothing but a `"$@"` with no arguments (#642)
   const atOnly = atGone.length > 0 && (spans ?? []).every(([a, b]) => atGone.some((ref) => ref.start === a && ref.end === b));
@@ -2913,7 +3216,9 @@ function spellWord(word, spans, vars, { cap, braces, vanish = false, nest = 0, k
     if (holdsBraceList(word)) throw new RangeError(VANISH_UNREAD);
     if (!alts.some((list) => !list.length)) alts.push([]);
   }
-  return { alts, wild, open, made, args, usesArgs, may: globby };
+  // #654 -- and so may any word the reader cannot prove expands to one
+  const read = vanishing(alts);
+  return { alts: read.alts, wild, open, made, args, usesArgs, may: globby || read.may };
 }
 
 /**
@@ -2930,9 +3235,11 @@ function spellWord(word, spans, vars, { cap, braces, vanish = false, nest = 0, k
  * nothing, which the reader does know: `git $X reset --hard` with X unset is
  * `git reset --hard`, so a second set of readings has the name gone, a bare
  * word dropped and a quoted one left empty, as bash does (asserted against
- * bash by runguard-guards.test.ts #494). $HOME and $PWD are always set and
- * never vanish. `opts.wild` carries the wild words of a line a runner re-reads,
- * its words requoted (#311). Past SPELL_CAP readings a word stays as typed, wild.
+ * bash by runguard-guards.test.ts #494). A bare $HOME and $PWD are set in every
+ * shell and are not read as gone, unless the line unset them or put an operator
+ * on them (#654, below). `opts.wild` carries the wild words of a line a runner
+ * re-reads, its words requoted (#311). Past SPELL_CAP readings a word the reader
+ * has proven stays as typed, wild; one it has not is a line refused unread (#654).
  *
  * Each reading also says how a word it could not spell came to be (#539), for a
  * guard that must tell a command word the line itself makes from one that
@@ -2988,6 +3295,59 @@ function spellWord(word, spans, vars, { cap, braces, vanish = false, nest = 0, k
  * seen"): nullglob turned on by a file the line sources or by the session
  * before the line; and a glob a variable the line never assigned brings, by
  * the decision of #291.
+ *
+ * Those three roads were named, and round 7 walked around them (#654): a name
+ * assigned and then unset, `$!` with no background job, an operator that empties
+ * $HOME. So the question is turned around, and no road is named. For every word
+ * the reader asks whether it can PROVE the word leaves at least one, and a word
+ * it cannot prove is read both ways, as it stands and gone, each such word on
+ * its own, so two of them are four readings. Proven:
+ *   a word with no expansion in it (but a bare `~` once the line assigned HOME);
+ *   a word with a quoted stretch, which is one word even when empty (`"$x"`,
+ *   `''`, `$x""`), unless all the quotes hold is `"$@"`, `"${a[@]}"` or an
+ *   operator, which may hold one (anchored);
+ *   an expansion glued to text of the line's own (`$x.txt`, `pre$x`), outside a
+ *   brace list;
+ *   a name followed to text: every value the line gave it is spelled, an empty
+ *   one leaving no word as before, and the first of them was given where
+ *   nothing on the line can skip it (markSure: joined by `;` or a newline to
+ *   all before it, outside every `if`, `case`, loop, group, function body,
+ *   subshell, pipe and substitution), as plain text (remember);
+ *   `$?`, `$#`, `$$`, `$0`, a length (`${#x}`), arithmetic and a process
+ *   substitution, which the reader leaves as typed, and a default of plain
+ *   text that also covers an empty value (`${x:-word}`).
+ * Not proven, and so read both ways: a name the line never assigned (as
+ * before), one it assigned only where the line may skip it or from something
+ * the reader can't read, one it unset (`unset`, with any flag; a `local`,
+ * `declare` or `typeset` of the bare name; an `unset` inside an `eval`, a
+ * `trap` or a function; behind a command word the reader can't spell or, once
+ * the line defines an alias, behind any), a substitution, `$!`, `$-`, `$_`,
+ * any other operator on any name ($HOME and $PWD among them) or on a special
+ * parameter (`${$//x/}`), a positional left as typed, and an unquoted `${a[@]}`.
+ * So is a name whose value something after the assignment may have taken: every
+ * name the line holds once it sources a file or text (`.`, `source`); a name
+ * read inside a shell the line starts, which is handed only what was exported
+ * (inheritedVars, and assignVars' `shell`); a name inside arithmetic, which
+ * assigns (`let x=0`, `((x=0))`, `$((x=0))`: unreadable from there); and any
+ * value that would split, with every `$*` and `$@`, once the line gives IFS a
+ * value, since where it splits is then the line's to say (`x=-n; IFS=n-; git
+ * clean -fd $x` hands git no `-n`; `IFS=:; x=reset:--hard; git $x` is the
+ * hard reset): as typed, wild.
+ * A name whose values may not hold (assigned where the line may skip it, read
+ * across a shell the line starts, or before a sourced file) is spelled with
+ * nothing as one more value in a command's words: gone where it stands alone,
+ * an empty word inside quotes (`git clean -fd "$x"` with no `-n` in it).
+ * A name the line unset also holds nothing wherever it is spelled, in a path as
+ * in a word (refValue). Past SPELL_CAP readings the reader throws the
+ * RangeError above and the line is refused unread: five unproven words in one
+ * command are thirty-two readings. Held to bash 3.2.57 and 5.3.20 by
+ * guards-vanish.test.ts "(#654)": the survey table (wherever bash hands a
+ * program no word, the reader has that reading), "proven words are read one
+ * way", and seeded lines judged by the guards' own verdict on the argument
+ * list bash really made.
+ * Not seen, dated 2026-11-25 (#654; pinned by guards-vanish.test.ts "Not seen
+ * (#654)"): $HOME or $PWD unset by a file the line sources, which the reader
+ * does not open, by the decision of #291; they are still read as set.
  */
 export function spellWords(seg, vars, opts = {}) {
   const cap = opts.cap ?? SPELL_CAP;
@@ -3001,7 +3361,7 @@ export function spellWords(seg, vars, opts = {}) {
       // #642 -- a word cut at a `(` that is no command word: a glob with a qualifier, or an extended glob
       const tail = k > 0 && seg.op === "(" && k === seg.words.length - 1;
       let { alts, wild, open, made, args, usesArgs: uses, may } = spellWord(word, seg.quotes?.[k] ?? null, vars,
-        { cap, braces, vanish, kept: Boolean(opts.kept), argv, lostArgs: Boolean(held.lost), globs, tail });
+        { cap, braces, vanish, kept: Boolean(opts.kept), argv, lostArgs: Boolean(held.lost), globs, tail, body: BODY.get(seg) ?? null });
       usesArgs ||= Boolean(uses);
       if (readings.length * alts.length > cap) {
         // #642 -- as typed is the one reading that cannot be kept of a word that may leave none
