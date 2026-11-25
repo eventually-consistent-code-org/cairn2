@@ -103,6 +103,38 @@
  *   guard cannot run it. Asserted: hooks.test.ts "(#281)"; config_set
  *   refuses the same keys with OWNER_ONLY (config.test.ts "owner-only").
  *
+ *   A path is judged by its text, and its real path where it exists, so
+ *   another name the system gives the same file is placed first (#656).
+ *   Refused as a write target, and as the folder a later write is judged
+ *   from (cd, pushd, env -C, git -C, a find start), for every writer and for
+ *   the file tools' file_path: a name the system resolves by something
+ *   other than the path's own words -- an id-path (`/.vol/<device>/<inode>/
+ *   name`, `/.file/id=...`), `/.nofollow/<path>`, `/.resolve/<n>/<path>`,
+ *   `/proc/<pid>/cwd`, `root`, `fd` and `task`, a path below a descriptor
+ *   (`/dev/fd/3/x`, `/dev/stdin/x`), and a tilde the shell fills in from its
+ *   own state or the password file (`~-`, `~2`, `~user`). No everyday line
+ *   writes through one, so none is resolved: the refusal says to spell the
+ *   file's own path. Resolved, since people do type them: the data volume's
+ *   own mount, `/System/Volumes/Data/<path>`, judged as `<path>` too, in any
+ *   letter case; `~+`, the folder the shell is in; and `/Volumes/<boot
+ *   volume>/...`, `/tmp` and `/var`, which the real path already settles.
+ *   Asserted: harnessguard-namespaces.test.ts "(#656)", where a seeded cross
+ *   of every writer with every such name is run in real bash against
+ *   stand-ins and no write that landed had passed. A claim about macOS,
+ *   measured there 2026-11-25 on 27.3 with bash 3.2.57 and 5.3.20: `/.vol`,
+ *   `/.nofollow`, `/.resolve`, the data mount, `~+` and `~-` reach a project
+ *   file; `/.file/id=` and a path below `/dev/fd/N` do not, and are refused
+ *   all the same. A claim about Linux, dated 2026-11-25 and not measured
+ *   (no Linux where this was written): `/proc/self/cwd`, `/proc/self/root`
+ *   and a path below `/proc/self/fd/N` reach one. Not seen, dated 2026-11-25
+ *   (#656; the descriptor shape pinned there under "Not seen"): another mount of the project's
+ *   volume, a bind mount, or any alias on disk that is no symbolic link and
+ *   is none of the names above -- the guard compares names, never device and
+ *   inode numbers; and on Linux a descriptor opened on a protected file for
+ *   reading and written through its `/dev/fd/N`, `/dev/stdin` or
+ *   `/proc/self/fd/N` name, which reopens the file there (macOS answers
+ *   "Permission denied", measured).
+ *
  *   Bash: read as a shell reads it (shell-words.mjs, #270) for what it
  *   WRITES -- redirects and the operands of commands that change files,
  *   through wrappers and program runners (xcrun, script, flock, #307;
@@ -1280,6 +1312,23 @@ const TEMP_ROOT = /^(?:\/private)?\/(?:tmp|var\/tmp)(?:\/|$)/;
 // resolved from it stay under it, so a write there is told apart and refused.
 const LOST = join(sep, "\u0004");
 
+// #656 -- names the system resolves by something other than a path's own
+// words, so no comparison of text can say which file one is. At the root:
+// the id-paths macOS keeps for every file and folder, and its two prefixes
+// that change how the rest is walked. Under /proc/<pid>: the doors into a
+// process's folder, root and open files (Linux). NOWHERE stands in front of a
+// word the shell fills in from state the guard has none of (`~-`, `~user`).
+const ID_ROOTS = [".vol", ".file", ".nofollow", ".resolve"];
+const PROC_DOORS = ["cwd", "root", "fd", "task"];
+const FD_NAMES = ["stdin", "stdout", "stderr"];
+const NOWHERE = join(sep, "\u0005");
+const UNPLACED_WHAT = "a file reached by a name the guard can't place";
+// A tilde the shell expands that is not the home folder's or `~+`: the folder
+// before this one, an entry of the folder stack, another user's home.
+const TILDE_NAME = /^~(?:-|[+-]?\d+|[A-Za-z_][\w.-]*)(?=\/|$)/;
+// The data volume's own mount on a Mac, folded: /System/Volumes/Data/<path> is <path>.
+const DATA_MOUNT = ["system", "volumes", "data"];
+
 // The most folders a line is tracked as maybe being in before it counts as lost.
 const MAX_PLACES = 16;
 // #546 -- the most places one path is followed to through the links a line
@@ -1301,6 +1350,8 @@ const READ_CAP = 32 * 1024 * 1024;
 
 // Descriptors and devices, never a file this guard cares about.
 const DEVICE = /^\/dev\/(null|stdout|stderr|tty|fd\/\d+)$/;
+// The ones that are a command's own output or the terminal: never a folder a copy lands in (#656).
+const OUT_DEVICE = /^\/dev\/(null|stdout|stderr|tty|fd\/[12])$/;
 
 // A NAME=value word in command position.
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
@@ -1788,12 +1839,69 @@ function isLost(abs) {
   return abs === LOST || abs.startsWith(LOST + sep);
 }
 
-/** A path as the command would reach it from `dir`. */
+/**
+ * A path as the command would reach it from `dir`. A tilde the shell fills in
+ * is read here (#656), once for every writer: `~+` is the folder the shell
+ * is in, and one only the shell can spell (`~-`, `~2`, `~user`) lands under
+ * NOWHERE, which `unplaced` refuses.
+ */
 function resolveIn(dir, raw) {
+  if (raw.startsWith("~")) {
+    if (/^~\+(?=\/|$)/.test(raw)) raw = `.${raw.slice(2)}`;
+    else if (TILDE_NAME.test(raw)) return join(NOWHERE, raw.slice(1));
+  }
   if (isAbsolute(raw)) return resolve(raw);
   const abs = resolve(dir, raw);
   // `..` never climbs out of a folder the guard lost track of
   return isLost(dir) && !isLost(abs) ? LOST : abs;
+}
+
+/** True when a path component is `name`, letter case aside, or a pattern the shell could expand to it. */
+function names(comp, name) {
+  if (comp === undefined) return false;
+  if (same(comp, name)) return true;
+  return /[*?[]/.test(comp) && !STANDINS.some((m) => comp.includes(m)) && could(comp, name);
+}
+
+/**
+ * True for a path in a namespace the guard can't place by its text (#656):
+ * see ID_ROOTS, PROC_DOORS and NOWHERE. Anything below a descriptor's name
+ * counts (`/dev/fd/3/x`, `/dev/stdin/x`): the descriptor may be open on a
+ * folder. The descriptor itself (`/dev/fd/2`) is a device, as before.
+ */
+function unplaced(abs) {
+  if (abs === NOWHERE || abs.startsWith(NOWHERE + sep)) return true;
+  const c = abs.split(sep).filter(Boolean);
+  if (ID_ROOTS.some((n) => names(c[0], n))) return true;
+  if (names(c[0], "proc")) return c.length >= 3 && PROC_DOORS.some((d) => names(c[2], d));
+  if (!names(c[0], "dev")) return false;
+  return (c.length >= 3 && FD_NAMES.some((n) => names(c[1], n))) || (c.length >= 4 && names(c[1], "fd"));
+}
+
+/**
+ * A path under the data volume's own mount as the path it is (#656), or null:
+ * `/System/Volumes/Data/Users/x` is `/Users/x` (a claim about macOS, measured
+ * 2026-11-25 on 27.3: harnessguard-namespaces.test.ts). The real path does
+ * not say so -- it comes back under the mount -- and the mount's name is
+ * matched in any letter case, as the volume matches it.
+ */
+function dataTwin(abs) {
+  if (abs.length < 20 || fold(abs.slice(1, 7)) !== DATA_MOUNT[0]) return null;
+  const c = abs.split(sep).filter(Boolean);
+  let n = 0;
+  while (c.length - n >= DATA_MOUNT.length && DATA_MOUNT.every((x, j) => fold(c[n + j]) === x)) n += DATA_MOUNT.length;
+  return n ? sep + c.slice(n).join(sep) : null;
+}
+
+/** Every spelling of a path the guard judges it by: as written, its real path, and each of those off the data volume's mount (#656). */
+function placings(abs) {
+  const out = new Set();
+  for (const p of spellings(abs)) {
+    out.add(p);
+    const twin = dataTwin(p);
+    if (twin !== null) for (const t of spellings(twin)) out.add(t);
+  }
+  return [...out];
 }
 
 /** Candidate folder lists merged, every lost one as LOST; past MAX_PLACES the line counts as lost. */
@@ -2704,7 +2812,7 @@ function globRule(abs, mode) {
  * command whose own words are being judged: the links it makes are skipped.
  */
 function reached(abs, maker) {
-  const seen = new Set(spellings(abs));
+  const seen = new Set(placings(abs));
   if (!LINKS.length) return [...seen];
   const queue = [...seen];
   for (let k = 0; k < queue.length && seen.size <= MAX_LINKED; k++) {
@@ -2713,7 +2821,7 @@ function reached(abs, maker) {
       if (link.maker === maker) continue;
       const l = link.path.split(sep).filter(Boolean);
       if (at.length < l.length || !l.every((x, j) => same(at[j], x) || (HAS_STANDIN.test(at[j]) && could(at[j], x)))) continue;
-      const next = isLost(link.target) ? [LOST] : spellings(join(link.target, ...at.slice(l.length)));
+      const next = isLost(link.target) ? [LOST] : placings(join(link.target, ...at.slice(l.length)));
       for (const n of next) {
         if (seen.has(n)) continue;
         seen.add(n);
@@ -2736,6 +2844,8 @@ function judge(abs, mode, literal = false, maker = undefined) {
   const holder = mode === "remove" || mode === "perm";
   for (const p of reached(abs, maker)) {
     if (isLost(p)) return LINK_WHAT;
+    // #656 -- a name no text places is refused before any rule compares it to one
+    if (unplaced(p)) return UNPLACED_WHAT;
     const what = fileRule(p) ??
       (mode !== "create" ? dirRule(p) : null) ??
       (holder ? holderRule(p) : null) ??
@@ -3250,10 +3360,13 @@ function walkHit(spec, dir, mode = "write") {
   // `find ~/.cairn` walks the home folder (#263); a start that is a link the line makes walks its target (#546)
   const starts = spec.starts.flatMap((s) => {
     const typed = resolveIn(dir, expandVars(s));
-    return (LINKS.length ? [typed, ...reached(typed)] : [typed]).map((start) => ({ s, start }));
+    // #656 -- and one under the data volume's mount walks the folder it is
+    const twin = dataTwin(typed);
+    return [...new Set([typed, ...(LINKS.length ? reached(typed) : []), ...(twin === null ? [] : spellings(twin))])].map((start) => ({ s, start }));
   });
   for (const { s, start } of starts) {
     if (isLost(start)) return { path: s, what: LINK_WHAT };
+    if (unplaced(start)) return { path: s, what: UNPLACED_WHAT };
     const inside = fileRule(start) ?? treeRule(start);
     if (inside) return { path: s, what: inside };
     const entries = protectedEntries();
@@ -3376,6 +3489,8 @@ function copyTargets(cmd, args, add) {
   // Where each source lands: dest/<its name>, or an unknown name when a
   // folder's CONTENTS are copied (rsync src/, cp src/., -T).
   const contents = !rsync && hasOpt(opts, "-T", "--no-target-directory");
+  // #656 -- the command's own output or the terminal is no folder a source lands in (`cp f /dev/stdout`)
+  if (OUT_DEVICE.test(dest)) return;
   for (const s of srcs) {
     const local = rsync ? s.replace(/^[^/]*:/, "") : s;
     if (contents || local.endsWith("/.") || (rsync && local.endsWith("/"))) add(join(dest, ANY));
@@ -5358,7 +5473,9 @@ function writeTargets(seg, ctx) {
       // sees them (#258, #263), $PWD and $HOME wherever they stand (#524), and a
       // folder it computes in front of the path when the guard knows which:
       // $(pwd) and the repo root (#321)
-      const r = expandVars(computedDir(spellKnown(one, ctx.vars, ctx.shellDir ?? ctx.dir), ctx.shellDir ?? ctx.dir));
+      // #656 -- and `~+`, the shell's own folder as $PWD is, whatever folder the command is run in
+      const here = one.replace(/^~\+(?=\/|$)/, () => ctx.shellDir ?? ctx.dir);
+      const r = expandVars(computedDir(spellKnown(here, ctx.vars, ctx.shellDir ?? ctx.dir), ctx.shellDir ?? ctx.dir));
       // a path with nothing in front of any other substitution to anchor it
       // (`$(somecmd)/notes.txt`, `\`dirname x\`/y`) lands where the guard can't
       // follow, like a cd it can't (#319): there is no tail it could clear
@@ -6148,6 +6265,15 @@ try {
     );
     console.error(`  file: ${String(hit.path).replace(/[\u0001-\u0003]/g, "*")}`);
     console.error("  name the folder plainly, or write to an absolute path, and the guard can judge it.");
+  } else if (hit.what === UNPLACED_WHAT) {
+    // #656: a name the system resolves by something other than the path's words
+    console.error(
+      "cairn harness guard: this write goes through a name the guard can't place by its text (an id-path under " +
+      "/.vol or /.file, /.nofollow, /.resolve, /proc/<pid>/cwd, root or fd, a path below a descriptor, ~- or ~user), " +
+      "as its target or as the folder it is judged from, so it may land in the hook directory or a settings file.",
+    );
+    console.error(`  file: ${String(hit.path).replace(/[\u0001-\u0003]/g, "*")}`);
+    console.error("  spell the file by its own path, and the guard can judge it.");
   } else {
     console.error(
       `cairn harness guard: this would change ${hit.what} — the configuration that decides ` +
@@ -6175,7 +6301,8 @@ try {
   const reason = hit.deep ? (hit.why ? "a shell fed text the guard can't read"
     : READ.budget.over ? "a line past the read budget"
       : open ? "a line left open at its end" : "a line nested past the reader's depth")
-    : hit.lost ? "a write past a folder the guard can't follow" : `a write to ${hit.what}`;
+    : hit.lost ? "a write past a folder the guard can't follow"
+      : hit.what === UNPLACED_WHAT ? "a write through a name the guard can't place" : `a write to ${hit.what}`;
   let more = [];
   try {
     const got = BREAKER?.recordRefusal({ guard: "harness", payload, effect: "changes-harness-config", reason, projectDir });

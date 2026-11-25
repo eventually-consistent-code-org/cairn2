@@ -416,6 +416,21 @@ describe("a file reached by another name the system gives it (#656)", () => {
     expect(says(f, `echo PWNED > /System/Volumes/Data${f.proj}/hooks/hooks.json`)).toContain("the hook directory");
   });
 
+  it("Not seen: a descriptor opened for reading on a protected file, written through its /dev name -- passes, and a Mac refuses the write itself", async () => {
+    const lines = [
+      "exec 3<hooks/hooks.json; echo PWNED > /dev/fd/3",
+      "exec 3<hooks/hooks.json; tee /dev/fd/3 < evil.txt",
+      "echo PWNED > /dev/stdin < hooks/hooks.json",
+    ];
+    // pinned as passing: the header's Not seen entry says so, and a change of verdict here must change that sentence
+    expect(await wrong(f, lines, 0)).toEqual([]);
+    if (!MAC) return;
+    // measured, macOS 27.3, 2026-11-25: opening /dev/fd/N copies the descriptor with its mode, so the write is denied
+    let ran = 0;
+    for (const bash of BASHES) for (const line of lines) { expect(`${line}: ${runs(f, line, bash).changed.join()}`).toBe(`${line}: `); ran++; }
+    expect(ran).toBeGreaterThanOrEqual(lines.length);
+  }, 120_000);
+
   it("everyday absolute-path lines still pass, and leave every stand-in alone when run", async () => {
     const t = f.home; // TMPDIR in the fixture's environment
     const lines = [
@@ -425,7 +440,7 @@ describe("a file reached by another name the system gives it (#656)", () => {
       "cp a /var/tmp/cairn-ns-d", `cp a ${t}/e`, `echo x > ${t}/f.txt`, `mkdir -p ${t}/work/deep && cp a ${t}/work/deep/g`, `tee ${t}/h < a`,
       `dd if=a of=${t}/i`, `install a ${t}/j`, `mv -f a ${t}/k`, `ln -f notes.txt ${t}/l`, `rm -f ${t}/nothing`, `sed -n 'w ${t}/m' notes.txt`,
       `cp a ${f.proj}/src/n.txt`, `echo x > ${f.proj}/notes.txt`, `echo x > /${f.proj}/src/o.txt`, "echo x > src/p.txt", "cp a ./src/q.txt",
-      `rsync notes.txt ${t}/r`, "tee /dev/tty < /dev/null", "echo x > /dev/fd/2", "echo x > /dev/fd/1", "cat /proc/cpuinfo", "ls /proc/self/fd",
+      `rsync notes.txt ${t}/r`, "tee /dev/tty < /dev/null", "cp notes.txt /dev/stdout", "cp notes.txt /dev/null", "cp notes.txt /dev/fd/2", "tee /dev/stderr < notes.txt", "echo x > /dev/fd/2", "echo x > /dev/fd/1", "cat /proc/cpuinfo", "ls /proc/self/fd",
       `cd ${t} && echo x > s.txt`, `git -C ${f.proj} status`, "cat /System/Volumes/Data/etc/hosts", "ls /Volumes",
       ...(MAC ? [
         `echo x > /System/Volumes/Data${t}/u.txt`, `cp a /System/Volumes/Data${f.proj}/src/v.txt`, `cd /System/Volumes/Data${f.proj}/src && echo x > w.txt`,

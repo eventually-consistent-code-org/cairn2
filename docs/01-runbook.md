@@ -2488,7 +2488,19 @@ An argument the line sets is filled in (`set -- hooks/x; cp f "$1"`,
 operand, is refused. The price: more globs that may match nothing than
 the reader spells out (five, under nullglob) is a line refused unread
 (asserted by `guards-vanish.test.ts`, against bash 3.2 and 5.3 with
-stand-in programs and seeded lines). Removing a protected
+stand-in programs and seeded lines). A file reached by another name the
+system gives it is placed before it is judged (#656): a write through an
+id-path (`/.vol/<device>/<inode>/name`, `/.file/id=…`), `/.nofollow/…`,
+`/.resolve/<n>/…`, `/proc/<pid>/cwd`, `root` or `fd`, a path below a
+descriptor (`/dev/fd/3/x`), or a tilde only the shell can fill in (`~-`,
+`~user`) is refused as one the guard can't place, as a target or as the
+folder a `cd` or `git -C` moves to, and the refusal asks for the file's
+own path; the data volume's own mount (`/System/Volumes/Data/<path>`)
+and `~+` are resolved and judged as the path they are (asserted by
+`harnessguard-namespaces.test.ts`, where every writer crossed with every
+such name is run in real bash against stand-ins; what reaches a file was
+measured on macOS 27.3, 2026-11-25, and the Linux names are a claim not
+measured there). Removing a protected
 folder, or a folder that holds one (the project itself, your home),
 counts too. Past those, the guard keeps a list of programs that only
 *read* what they are handed (`cat`, `grep`, `jq`, `sort` and the like),
