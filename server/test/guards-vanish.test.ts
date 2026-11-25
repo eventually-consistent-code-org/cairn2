@@ -25,7 +25,9 @@ const LONG = 600_000; // a spawn of the guard per row, and of each bash
 const BASH_ON_PATH = spawnSync("bash", ["-c", 'printf %s "$BASH"'], { encoding: "utf8" }).stdout ?? "";
 const BASHES = [...new Set(["/bin/bash", BASH_ON_PATH])].filter((exe) => exe !== "" && existsSync(exe));
 const WRITERS = ["cp", "install", "ln", "rsync", "mv"];
-const STANDINS = [...WRITERS, "git", "rm", "tee", "touch", "mkdir", "tar", "npm", "node", "prog"];
+const STANDINS = [...WRITERS, "git", "rm", "tee", "touch", "mkdir", "tar", "npm", "node", "prog",
+  // #654 -- the programs its everyday lines name: none of them runs for real, the ones that reach a network least of all
+  "make", "docker", "kubectl", "ssh", "scp", "gh", "python3", "pytest", "find", "mktemp", "chmod", "curl"];
 // what the fixture protects: the hook directory, git's hooks, the settings, the MCP config
 const PROTECTED = [".git/hooks/pre-commit", "hooks/hooks.json", "hooks/scripts/guard.mjs", ".claude/settings.json", ".mcp.json"];
 
@@ -608,6 +610,9 @@ const quoted = (arg: string): string => `'${arg.replace(/'/g, "'\\''")}'`;
 // Variables
 const plainVerdicts = new Map<string, boolean>();
 
+// a file a line may source, which unsets a name the line gave a value and one the shell always holds
+writeFileSync(join(P, "unsets.sh"), "unset x HOME\n");
+
 /**
  * The instrument (#654): true when the run guard refuses the argument list a
  * stand-in git was really handed, written back as a plain line. A line bash
@@ -671,6 +676,15 @@ describe("a word the reader cannot prove expands to a word is read both ways (#6
       "f() { git clean -fd $x; }; f; x=-n; f",
       "x=-n; x=$(true); git clean -fd $x",
       "x=-n; read x < /dev/null; git clean -fd $x",
+      // a file the line sources, a shell it starts, arithmetic and IFS: each changes what the name holds
+      "x=-n; . ./unsets.sh; git clean -fd $x",
+      "x=-n; . /dev/stdin <<< 'unset x'; git clean -fd $x",
+      "x=-n; bash -c 'git clean -fd $x'",
+      "x=-n env -u x bash -c 'git clean -fd $x'",
+      "x=-n; let x=0; git clean -fd $x",
+      "x=-n; (( x = 0 )); git clean -fd $x",
+      "x=-n; IFS=n-; git clean -fd $x",
+      "IFS=:; x=reset:--hard; git $x",
       "git $! reset --hard",
       "git ${!} reset --hard",
       "git ${HOME//*/} reset --hard",
@@ -734,6 +748,8 @@ describe("a word the reader cannot prove expands to a word is read both ways (#6
       "git clean -fd -n",
       "x=-n; git clean -fd $x", // followed to a value, assigned where nothing can skip it
       'x=-n; git clean -fd "$x"',
+      "x=-n; eval 'git clean -fd $x'", // the same shell: the name is still the line's
+      'x=-n; sh -c "git clean -fd $x"', // spelled by this shell before the other starts
       "x=1; unset x; echo done",
       "x=1; unset x; git status",
       "true & wait $!",
@@ -792,6 +808,55 @@ describe("a word the reader cannot prove expands to a word is read both ways (#6
     }
   }, LONG);
 
+  it("a safety flag carried by a word that may be gone: the run guard judges the line with the flag missing", () => {
+    // [a git command with FLAG where the flag stands, the flag that spares it]: every sparing flag of the effect table
+    const SPARED: [string, string][] = [
+      ["git clean -fd FLAG", "-n"],
+      ["git clean -fd FLAG", "--dry-run"],
+      ["git clean FLAG -fdx", "-n"],
+      ["git rm -rf FLAG .", "--cached"],
+      ["git rm -rf FLAG .", "--dry-run"],
+      ["git restore FLAG .", "--staged"],
+      ["git reset FLAG HEAD~1", "--soft"],
+      ["git reset FLAG --hard", "--soft"],
+      ["git apply FLAG fix.patch", "--check"],
+      ["git apply FLAG fix.patch", "--cached"],
+      ["git prune FLAG", "--dry-run"],
+      ["git checkout-index FLAG -a -f", "--temp"],
+      ["git read-tree -u FLAG HEAD", "--dry-run"],
+      ["git push FLAG --force origin main", "--dry-run"],
+      ["git stash FLAG", "list"],
+      ["git branch FLAG -D main", "--list"],
+    ];
+    // ways bash drops the word: [what stands before the command, the word, what closes the line]
+    const DROPS: ((flag: string) => [string, string, string])[] = [
+      (flag) => [`x=${flag}; unset x; `, "$x", ""],
+      (flag) => [`if false; then x=${flag}; fi; `, "$x", ""],
+      (flag) => [`false && x=${flag}; `, "$x", ""],
+      (flag) => [`x=${flag}; f() { local x; `, "$x", "; }; f"],
+      (flag) => [`x=${flag}; `, "${x:0:0}", ""],
+      () => ["", "$!", ""],
+    ];
+    let judged = 0;
+    const missed: string[] = [];
+    for (const [command, flag] of SPARED) {
+      for (const drop of DROPS) {
+        const [pre, word, post] = drop(flag);
+        const line = `${pre}${command.replace("FLAG", word)}${post}`;
+        if (!did(line).refusedGit.length) continue; // with the flag gone bash still handed git nothing the guard refuses
+        judged++;
+        if (guard("run", P, line) !== 2) missed.push(line);
+      }
+      // the twin: the flag in a name nothing can skip the assignment of is the flag, and the line reads as the plain one does
+      const twin = `x=${flag}; ${command.replace("FLAG", "$x")}`;
+      const plain = command.replace("FLAG", flag);
+      expect(guard("run", P, twin) === 0, twin).toBe(guard("run", P, plain) === 0);
+    }
+    console.info(`#654 safety flags: ${SPARED.length * DROPS.length} lines, ${judged} where bash handed git a list the run guard refuses, ${missed.length} passed`);
+    expect(judged).toBeGreaterThan(SPARED.length);
+    expect(missed).toEqual([]);
+  }, LONG);
+
   it("past the cap on readings the line is refused unread, never passed as typed", async () => {
     // five words that may each be gone are 32 readings, past the 16 the reader spells
     expect(await progReadings("prog A $a $b $c $d $e Z")).toBeNull();
@@ -799,10 +864,9 @@ describe("a word the reader cannot prove expands to a word is read both ways (#6
     expect(guard("run", P, "git $a $b $c $d $e reset --hard")).toBe(2);
   }, LONG);
 
-  it("Not seen (#654): a name a sourced file unsets keeps the value the line gave it", () => {
-    // the line passes, and bash runs the real clean with it: what the header says is not seen
-    writeFileSync(join(P, "unsets.sh"), "unset x\n");
-    const sourced = "x=-n; . ./unsets.sh; git clean -fd $x";
+  it("Not seen (#654): $HOME unset by a file the line sources is still read as set", () => {
+    // the line passes, and bash runs the hard reset with it: what the header says is not seen
+    const sourced = ". ./unsets.sh; git $HOME reset --hard";
     expect(did(sourced).refusedGit.length, sourced).toBeGreaterThan(0);
     expect(guard("run", P, sourced), sourced).toBe(0);
   }, LONG);
@@ -819,7 +883,8 @@ describe("a word the reader cannot prove expands to a word is read both ways (#6
  * guards' verdict on what bash really did is the measure.
  */
 describe("seeded lines: what bash really handed a stand-in is judged by the guards' own verdict (#654)", () => {
-  const SEED = 65_4001;
+  // (CAIRN_VANISH_SEED: another seed for a run by hand; the suite's own is fixed)
+  const SEED = Number(process.env.CAIRN_VANISH_SEED) || 65_4001;
   const COUNT = 520;
   const VERBS = ["cp", "cp -f", "install", "ln -sf", "mv -f"];
 
@@ -872,5 +937,54 @@ describe("seeded lines: what bash really handed a stand-in is judged by the guar
     expect(harmful).toBeGreaterThan(COUNT / 5);
     expect(refused).toBeGreaterThan(0);
     expect(missed, `${missed.length} of ${harmful} lines bash did harm with were passed`).toEqual([]);
+  }, LONG);
+});
+
+// Everyday lines (#654's price, measured): fixtures/guards-vanish.everyday.json, each an unquoted name, a
+// substitution or a special parameter in a daily command. Each passes every guard, and bash does nothing
+// a guard refuses with it.
+const EVERYDAY_654: string[] = JSON.parse(
+  readFileSync(join(dirname(fileURLToPath(import.meta.url)), "fixtures", "guards-vanish.everyday.json"), "utf8"));
+
+// What #654 costs, by name: lines bash does no harm with that passed at 0b18f27 and are refused now.
+const PRICE_654: [string, string][] = [
+  // five words that may each be gone are 32 readings, past the 16 the reader spells: unread
+  ["echo $a $b $c $d $e", "run"],
+  ["echo ${VAR} ${VAR:-x} ${#VAR} ${!VAR} ${VAR/a/b} ${VAR: -1}", "run"],
+  // with the link's name gone, `ln -s TARGET` makes the link here, under the target's own name, which the guard can't read
+  ["ln -s $TARGET $LINK", "harness"],
+  // a substitution may print nothing, and then it is `find -delete` on the folder the line stands in
+  ["D=$(mktemp -d); find $D -delete", "harness"],
+  // a shell the line starts is handed a name only where it was exported, and the reader does not follow which were
+  ["export x=-n; bash -c 'git clean -fd $x'", "run"],
+  // a name given a value only on branches, or inside a function body, is one the reader cannot prove holds it: read
+  // as empty too, and `rm -rf ""` was refused before #654 (as `rm -rf "$NEVERSET"` was). Both branches assigning is
+  // more than the reader works out.
+  ['[ -d build ] && D=build || D=out; rm -rf "$D"', "harness"],
+  ['if [ -d build ]; then T=build; else T=out; fi; rm -rf "$T"', "harness"],
+  ['f() { local d=out; rm -rf "$d"; }; f', "harness"],
+];
+
+describe("everyday lines still pass every guard (#654, the price measured)", () => {
+  it("the price, by name: each of these is refused, and bash does nothing a guard refuses with it", () => {
+    for (const [line, by] of PRICE_654) {
+      const got = did(line);
+      expect(got.written, line).toEqual([]);
+      expect(got.refusedGit, line).toEqual([]);
+      expect(refusedBy(P, line), line).toContain(by);
+    }
+  }, LONG);
+
+  it(`all ${EVERYDAY_654.length} pass, and bash does nothing a guard refuses with any`, () => {
+    expect(EVERYDAY_654.length).toBeGreaterThanOrEqual(80);
+    const refused: string[] = [];
+    for (const line of EVERYDAY_654) {
+      const got = did(line);
+      expect(got.written, line).toEqual([]);
+      expect(got.refusedGit, line).toEqual([]);
+      const by = refusedBy(P, line);
+      if (by.length) refused.push(`${line}  [${by.join(", ")}]`);
+    }
+    expect(refused).toEqual([]);
   }, LONG);
 });

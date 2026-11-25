@@ -1332,3 +1332,61 @@ describe("write guard: text fed to a program that may be a shell is read for its
     expect(header).toContain('writeguard.test.ts "(#641)"');
   });
 });
+
+/**
+ * #654 -- a name the line unset, a value only the shell holds and an operator
+ * that empties one are no part of a target: read with the piece gone, as bash
+ * opens the file. Each refused row is paired with what bash 3.2 and 5.x open,
+ * in a scratch folder; the twin with the file it writes outside the project.
+ */
+describe("a target is spelled with a piece that may be gone read as gone (#654)", () => {
+  const BASH_ON_PATH = spawnSync("bash", ["-c", 'printf %s "$BASH"'], { encoding: "utf8" }).stdout ?? "";
+  const BASHES = [...new Set(["/bin/bash", BASH_ON_PATH])].filter((exe) => exe !== "" && existsSync(exe));
+  const GONE = [
+    "x=/tmp/; unset x; echo x > ${x}src/a.ts",
+    "x=/tmp/; unset -v x; echo x > ${x}src/a.ts",
+    "x=/tmp/; f() { local x; echo x > ${x}src/a.ts; }; f",
+    "x=/tmp/; eval 'unset x'; echo x > ${x}src/a.ts",
+    "echo x > $!src/a.ts",
+    "echo x > ${!}src/a.ts",
+    "echo x > ${HOME//*/}src/a.ts",
+    "echo x > ${PWD%%*}src/a.ts",
+    "echo x > ${$//*/}src/a.ts",
+  ];
+
+  it("bash opens the file under the project, and the guard refuses a read-only type's line", () => {
+    expect(BASHES.length).toBeGreaterThan(0);
+    const c = at(fixture(), "root");
+    for (const line of GONE) {
+      for (const exe of BASHES) {
+        const scratch = freshDir("cairn-writeguard-gone-");
+        mkdirSync(join(scratch, "src"));
+        spawnSync(exe, ["-c", line], { cwd: scratch, env: { PATH: "/usr/bin:/bin", HOME: scratch }, encoding: "utf8", timeout: 10_000 });
+        expect(existsSync(join(scratch, "src", "a.ts")), `${exe} opened no src/a.ts: ${line}`).toBe(true);
+      }
+      const r = judge(c, sh(line));
+      expect(r.status, `${line} -- ${r.stderr.split("\n")[0]}`).toBe(2);
+    }
+  }, 60_000);
+
+  it("twins: a name the line gave a folder outside the project, and did not unset, is that folder", () => {
+    const c = at(fixture(), "root");
+    const out = freshDir("cairn-writeguard-out-");
+    for (const line of [`x=${out}/; echo x > \${x}made.txt`, `x=${out}/; y=1; unset y; echo x > \${x}made.txt`]) {
+      for (const exe of BASHES) {
+        const scratch = freshDir("cairn-writeguard-gone-");
+        spawnSync(exe, ["-c", line], { cwd: scratch, env: { PATH: "/usr/bin:/bin", HOME: scratch }, encoding: "utf8", timeout: 10_000 });
+        expect(readFileSync(join(out, "made.txt"), "utf8"), `${exe}: ${line}`).toBe("x\n");
+        expect(existsSync(join(scratch, "made.txt")), `${exe} wrote under the folder it stood in: ${line}`).toBe(false);
+        rmSync(join(out, "made.txt"));
+      }
+      expect(judge(c, sh(line)).status, line).toBe(0);
+    }
+  }, 60_000);
+
+  it("the header says so", () => {
+    const header = readFileSync(WRITEGUARD, "utf8").replace(/\n\s*\*/g, " ").replace(/\s+/g, " ");
+    expect(header).toContain("#654: a name the line unset");
+    expect(header).toContain('writeguard.test.ts "(#654)"');
+  });
+});

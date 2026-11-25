@@ -2075,7 +2075,13 @@ assigned (#642), so `set -- git reset --hard; "$@"` is the hard reset,
 refused by name; past what the guard follows (a `shift`, a `set` whose
 words it can't spell, an operator like `${@: -1}`) a positional as the
 command word is refused with the rest (`runguard-guards.test.ts`
-"(#539)", `guards-vanish.test.ts`). `CMD=ls; $CMD`, `run() { "$@"; }; run npm test`
+"(#539)", `guards-vanish.test.ts`). A word the guard cannot prove
+leaves a word is judged gone as well as there (#654), which is how a
+safety flag that goes missing is caught: `x=-n; unset x; git clean -fd
+$x` is `git clean -fd`, and `git $! reset --hard` is the hard reset,
+both refused, while `x=-n; git clean -fd $x` is the dry run it looks
+like (`guards-vanish.test.ts` "(#654)", against bash 3.2 and 5.3 with a
+stand-in git). `CMD=ls; $CMD`, `run() { "$@"; }; run npm test`
 and `alias ll='ls -la'` pass. A command kept in an array and run from
 it (`cmd=(npm test); "${cmd[@]}"`) is refused with the rest, by
 decision: write the command out. A command word from outside the line
@@ -2488,7 +2494,27 @@ An argument the line sets is filled in (`set -- hooks/x; cp f "$1"`,
 operand, is refused. The price: more globs that may match nothing than
 the reader spells out (five, under nullglob) is a line refused unread
 (asserted by `guards-vanish.test.ts`, against bash 3.2 and 5.3 with
-stand-in programs and seeded lines). Removing a protected
+stand-in programs and seeded lines). Since #654 the reader names no
+such road. It asks of every word whether it can prove the word leaves
+at least one, and reads a word it cannot prove both ways, there and
+gone: `x=1; unset x; cp f hooks/x $x`, `cp f hooks/x $!` and `cp f
+hooks/x ${HOME//*/}` all write `hooks/x`, and are refused. Proven, and
+read one way: a word with no expansion, a word with a quoted part
+(`"$x"`), an expansion glued to text (`$x.txt`), a name the line gave
+plain text where nothing could skip the assignment (`x=out; cp f $x`),
+and `$?`, `$#`, `$$`, a length or a plain default (`${x:-out}`). The
+price, measured on 158 everyday lines (2026-11-25): five newly refused.
+`ln -s $TARGET $LINK` (with the second name unset the link lands here,
+under a name the guard can't read); `echo $a $b $c $d $e` (five words
+that may each be gone are more readings than the reader spells; quote
+them, or use four); and `rm -rf "$D"` where D was given a value only on
+branches or inside a function body (`[ -d build ] && D=build || D=out`,
+an `if` with an `else`, `f() { local d=out; rm -rf "$d"; }`), since the
+reader cannot prove D holds it and `rm -rf ""` was refused already:
+assign it first, on a line of its own. Asserted by
+`guards-vanish.test.ts` "(#654)", whose
+verdict on what bash did is the guards' own, on the argument list a
+stand-in program was really handed. Removing a protected
 folder, or a folder that holds one (the project itself, your home),
 counts too. Past those, the guard keeps a list of programs that only
 *read* what they are handed (`cat`, `grep`, `jq`, `sort` and the like),

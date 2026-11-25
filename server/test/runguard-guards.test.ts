@@ -5678,7 +5678,9 @@ describe("run guard: braces that hold commands are judged like a `$(...)` (#594)
     const { proj, home, sub } = lateClose();
     for (const c of [
       "echo ${ git status; }", "echo ${| git log -1; }", `echo '\${ ${RESET}; }'`, `echo \\\${ ${RESET}\\; }`,
-      "echo ${VAR} ${VAR:-x} ${#VAR} ${!VAR} ${VAR/a/b} ${VAR: -1}", "echo ${VAR:1:2} ${VAR: 1 : 2} ${VAR%.*} ${VAR##*/} ${ARR[@]} ${#ARR[@]}",
+      // (#654: three to a line. Bare, each may leave no word, and six of them are more readings than the reader spells: guards-vanish.test.ts prices that line)
+      "echo ${VAR} ${VAR:-x} ${#VAR}", "echo ${!VAR} ${VAR/a/b} ${VAR: -1}", "echo ${VAR:1:2} ${VAR: 1 : 2} ${VAR%.*}", "echo ${VAR##*/} ${ARR[@]} ${#ARR[@]}",
+      'echo "${VAR} ${VAR:-x} ${#VAR} ${!VAR} ${VAR/a/b} ${VAR: -1}"',
       `echo "\${VAR:- ${RESET} }"`, `echo \${VAR:-${RESET}; }`, 'echo "see ${ISSUE: -3}"',"echo ${ echo a; }}; git status",
     ]) {
       for (const cwd of [proj, sub]) {
