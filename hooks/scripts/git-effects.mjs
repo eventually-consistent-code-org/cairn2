@@ -1125,6 +1125,57 @@ export function writtenConfigs(inv) {
   return out;
 }
 
+// git's typo correction (#657)
+
+/**
+ * The key that makes git run its guess at a mistyped subcommand (#657), as
+ * git reads it, and the values under which it runs nothing -- a claim about
+ * git 2.56.1, measured 2026-11-25 with no terminal (asserted, value by value
+ * against the installed git: harnessguard-autocorrect.test.ts "git's own word
+ * for each value"): `never`, `show`, `0`, an empty value and a false boolean
+ * (`false`, `no`, `off`, in any letter case). Every other value is read as
+ * one that may run a guess: a number other than 0, negative ones included
+ * (`1`, `-1`, `20`, `1k`), `immediate`, a true boolean and the bare key; and
+ * `prompt`, which asks on a terminal, and a word git dies on (`Never`, `xyz`),
+ * which run nothing as measured but are not this list's to vouch for. The
+ * list is the short one on purpose: a value it has never seen refuses.
+ */
+export const AUTOCORRECT_KEY = "help.autocorrect";
+export const AUTOCORRECT_OFF = Object.freeze(["never", "show", "0", ""]);
+
+/** True for a value of help.autocorrect under which git may run its guess (#657): any value off AUTOCORRECT_OFF that is no false boolean. */
+export function autocorrectRuns(value) {
+  const v = String(value);
+  return !(AUTOCORRECT_OFF.includes(v) || /^(?:false|no|off)$/i.test(v));
+}
+
+/**
+ * What an invocation's own config says about typo correction (#657): "on",
+ * "off", or undefined when none of it names the key. -c, --config-env and
+ * GIT_CONFIG_COUNT alike, since `configs` holds them all in git's order; the
+ * last one wins, as in git, a bare key is a true boolean, and the key is
+ * matched in any letter case. A carried fact for both guards: the harness
+ * guard refuses "on", and reads "off" as the line's own answer, ahead of
+ * anything saved.
+ */
+export function inlineAutocorrect(inv) {
+  let found;
+  for (const c of inv.configs ?? []) {
+    const eq = c.indexOf("=");
+    if ((eq < 0 ? c : c.slice(0, eq)).toLowerCase() === AUTOCORRECT_KEY) found = eq < 0 ? "true" : c.slice(eq + 1);
+  }
+  return found === undefined ? undefined : autocorrectRuns(found) ? "on" : "off";
+}
+
+/**
+ * The variables that say where git reads its config from (#657): a line that
+ * sets one runs git under files the guard did not read, so a setting it read
+ * as off says nothing about that command. HOME and XDG_CONFIG_HOME move the
+ * user's file, the others name a file or switch one off (git's manual, the
+ * environment section; a dated claim, 2026-11-25, git 2.56.1).
+ */
+export const CONFIG_SOURCE_VARS = Object.freeze(["HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG"]);
+
 /** Every value `args` give one COMMAND_OPTS row: `--long=V`, `--long V`, `-x V`, `-xV`, or ending a cluster (`-ix V`). */
 function carriedValues(args, { longs = [], letter = "", valued = "", joined = false }) {
   const out = [];

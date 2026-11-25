@@ -2469,7 +2469,16 @@ that transport on (#632, #633, asserted by
 (`git lfs install`, any `git-<tool>` on PATH), which is yours to run
 where the project has git hooks to protect, save a short reviewed list
 of verbs, whether the subcommand is typed or an alias expands to it
-(#634, #643, asserted by `harnessguard-gittools.test.ts`); a config key whose value
+(#634, #643, asserted by `harnessguard-gittools.test.ts`); git's typo
+correction (#657) — switching `help.autocorrect` on, by any road a
+config key arrives by and for any value but the few measured to run
+nothing (`never`, `show`, `0`, a false boolean), and, wherever the
+setting is on or can't be read as off, a git subcommand that is no
+command, no program and no alias, since git would run its closest guess
+(`git cnfig core.hooksPath x` is `git config …`); with the setting off
+a plain typo passes and git refuses it (asserted by
+`harnessguard-autocorrect.test.ts`, against real git, 2.56.1 when
+measured); a config key whose value
 names a file git writes (a `trace2` target, `gc.repackFilterTo`), judged
 as that write; the file
 sed's own script writes (`w file`, the `w` flag of `s`), read by sed's
@@ -2514,7 +2523,32 @@ reader cannot prove D holds it and `rm -rf ""` was refused already:
 assign it first, on a line of its own. Asserted by
 `guards-vanish.test.ts` "(#654)", whose
 verdict on what bash did is the guards' own, on the argument list a
-stand-in program was really handed. Removing a protected
+stand-in program was really handed. A file reached by another name the
+system gives it is placed before it is judged (#656): a write through an
+id-path (`/.vol/<device>/<inode>/name`, `/.file/id=…`), `/.nofollow/…`,
+`/.resolve/<n>/…`, `/proc/<pid>/cwd`, `root` or `fd`, a path below a
+descriptor (`/dev/fd/3/x`), or a tilde only the shell can fill in (`~-`,
+`~user`) is refused as one the guard can't place, as a target or as the
+folder a `cd` or `git -C` moves to, and the refusal asks for the file's
+own path; the data volume's own mount (`/System/Volumes/Data/<path>`)
+and `~+` are resolved and judged as the path they are (asserted by
+`harnessguard-namespaces.test.ts`, where every writer crossed with every
+such name is run in real bash against stand-ins; what reaches a file was
+measured on macOS 27.3, 2026-11-25, and the Linux names are a claim not
+measured there). A piece the guard can't spell, glued onto a protected
+name, is compared by what the name could become (#655):
+`.claude/settings.json$(true)` and `.mcp$(true).json` are the settings
+file and the MCP config once bash has run the substitution, so a
+substitution, a backtick, a name the line set from one, or an operator
+on a name counts as any text and as none, in a file's name or a
+folder's, and the write is refused when the readable parts could then
+form a protected name; a name that is computed whole is refused inside
+`.claude/`, `.claude-plugin/` and `.cursor/`, and passes right under the
+project or the home folder, where computed file names are everyday work
+(asserted by `harnessguard-gluednames.test.ts`, whose seeded lines run
+in bash 3.2 and 5.3 against stand-ins). The price: `echo x > $(date
++%s).json` at the project root is refused, since it could be
+`.mcp.json`. Removing a protected
 folder, or a folder that holds one (the project itself, your home),
 counts too. Past those, the guard keeps a list of programs that only
 *read* what they are handed (`cat`, `grep`, `jq`, `sort` and the like),
