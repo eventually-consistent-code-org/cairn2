@@ -513,7 +513,10 @@
  *   is refused as before (#506). Asserted: harnessguard-gittools.test.ts
  *   "(#643)", each refused line run through real git with a stand-in tool.
  *   With no git to ask, no name is git's own. A name no program answers
- *   to passes -- git refuses the word itself and runs nothing -- unless the
+ *   to passes this rule -- with typo correction off git refuses the word
+ *   itself and runs nothing (a claim about git 2.56.1, measured 2026-11-25
+ *   by harnessguard-autocorrect.test.ts "the saved route"; with it on, see
+ *   #657 below) -- unless the
  *   call spells git-<tool>, when an earlier step may be what installs it,
  *   or sets a PATH the guard can't read. In a project that is no
  *   repository the lines pass: there is no hooks folder for the tool to
@@ -531,6 +534,42 @@
  *   COMMAND_KEYS key's is: a write or a reset it spells is refused, and
  *   `true`, a URL or a number passes. The rule is the section's, whatever
  *   the key is called. Asserted: harnessguard-configkeys.test.ts "(#635)".
+ *
+ *   git's typo correction (#657): with `help.autocorrect` on, git runs the
+ *   command closest to a mistyped name, so a word that is no command, no
+ *   program and no alias is not nothing: `git cnfig core.hooksPath x` is
+ *   `git config core.hooksPath x`. Two rules. Switching the setting on is
+ *   refused on every road a key arrives by -- -c (a bare key too),
+ *   --config-env, GIT_CONFIG_COUNT, a value the guard can't read, `git
+ *   config` in any scope or file (--add, --replace-all, set, a section
+ *   renamed onto `help`), and a clone's -c -- for every value off the short
+ *   list measured to run nothing (git-effects.mjs AUTOCORRECT_OFF: never,
+ *   show, 0, empty, a false boolean), whatever the subcommand, since git
+ *   hands an inline setting on to every git it starts. And a subcommand
+ *   that is not git's own, not a program on PATH and not an alias is
+ *   refused wherever the setting may be on, in any project, hooks or none:
+ *   on in the config git reads for the folder and repository the line
+ *   names (asked of git, `config --get`, once a folder and only for such a
+ *   word, so `git status` asks nothing), or not readable as off -- a
+ *   variable on the line that moves where git reads config (HOME,
+ *   XDG_CONFIG_HOME, GIT_CONFIG_GLOBAL, GIT_CONFIG_SYSTEM,
+ *   GIT_CONFIG_NOSYSTEM), an include or a setting given inline that the
+ *   guard can't read, a repository it can't read, git not answering, or a
+ *   call that spells the setting anywhere else. An inline off (`-c
+ *   help.autocorrect=never`) is the line's own answer and passes. Read as
+ *   off, the unknown word passes, on the dated claim above. The guard does
+ *   not guess what git would guess: an ambiguous word (git runs none,
+ *   measured), a typo of a tool's or an alias's name (git runs it,
+ *   measured) and one corrected into a reader are refused alike. Asserted:
+ *   harnessguard-autocorrect.test.ts "(#657)", where typos cut from git's
+ *   own command list crossed with the roads the setting arrives by are run
+ *   against real git, and no guess git ran had passed. Not seen, dated
+ *   2026-11-25 (#657, by the decision of #289; pinned there under "Not
+ *   seen"): the setting put into a config file as content the call does
+ *   not spell and used by a typo on the same line (`cp evil.cfg
+ *   .git/config; git rset --hard` -- a later call reads the setting and
+ *   refuses the typo), and a config git reads by a road the guard does not
+ *   (#651, #599).
  *
  *   Not seen, dated 2026-11-18 (#634, #635, by the decision of #289; pinned
  *   by harnessguard-gittools.test.ts "the header says"): a tool run by its
@@ -1116,6 +1155,8 @@ import { fedStdin, movesStdin, scriptLines } from "./shell-words.mjs";
 import { SHELL_ALIAS, aliasWords, carriedCommands, envConfig, extArgv, EXT_SERVICES, helperRuns, addressHelper, longNames, parseInvocation, readAsCommand, remoteAddresses, resolveAlias, urlBase } from "./git-effects.mjs";
 // #618 -- the config keys whose value names a file git writes
 import { writtenConfigs, writtenKey } from "./git-effects.mjs";
+// #657 -- git's typo correction: the key, the values that run nothing, and what a line's own config says of it
+import { AUTOCORRECT_KEY, CONFIG_SOURCE_VARS, autocorrectRuns, inlineAutocorrect } from "./git-effects.mjs";
 import { projectRoots } from "./lib.mjs";
 import { OWNER_ONLY_KEYS, OWNER_ONLY_SAFE } from "./owner-keys.mjs";
 
@@ -1291,6 +1332,12 @@ const REVIEWED_TOOLS = new Map([
 ]);
 // The words that only ask a tool what it is.
 const TOOL_ASKS = new Set(["--version", "--help", "-h"]);
+// #657 -- git's typo correction: what a refusal calls switching it on, and
+// what it calls a word that is no command while the setting may be on.
+const AUTOCORRECT_WHAT = "whether git runs its own guess at a mistyped command (help.autocorrect)";
+const TYPO_WHAT = "git's hooks, config or your work, at the hands of whatever command git guesses a mistyped one to be (help.autocorrect is on, or can't be read as off)";
+// The words of a call that spell the setting anywhere (a line written into a config file, say).
+const AUTOCORRECT_WORD = "autocorrect";
 // #634 -- git's own subcommand that installs a scheduled job: `maintenance
 // start` registers an hourly `git maintenance run` with the system's
 // scheduler (launchctl, systemd, cron, schtasks), under the owner's name and
@@ -1818,6 +1865,8 @@ const GIT_ANSWERS = new Map();
 const GIT_WORKTREES = new Map();
 // The top of the working tree git answered for a folder, under the git folder a line named (#585).
 const GIT_TOPS = new Map();
+// What git answered for help.autocorrect at a folder, under the git folder a line named (#657), as { status, out }.
+const GIT_AUTOCORRECT = new Map();
 // The symbolic links this call's lines make (#546), each { path, target,
 // maker }: the name, where it points (LOST when the guard can't read it), and
 // the mark of the command that makes it.
@@ -2595,6 +2644,26 @@ function askGit(args, cwd = ROOTS[0], env = {}) {
     return r.status === 0 ? String(r.stdout).trim() : "";
   } catch {
     return "";
+  }
+}
+
+/**
+ * askGit with the exit status beside the answer (#657), as { status, out }: a
+ * question whose empty answer means something (`config --get` exits 1 for a
+ * key that is not set) is a measurement only with the status. `status` is
+ * null when git is missing, hung, or the call is past its budget.
+ */
+function askGitStatus(args, cwd = ROOTS[0], env = {}) {
+  READ.budget.asks++;
+  if (overBudget(READ.budget)) return { status: null, out: "" };
+  try {
+    const r = spawnSync("git", args, {
+      cwd, encoding: "utf8", timeout: GIT_WAIT_MS, stdio: ["ignore", "pipe", "ignore"],
+      env: { ...process.env, ...env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" },
+    });
+    return { status: r.error ? null : r.status, out: String(r.stdout ?? "").trim() };
+  } catch {
+    return { status: null, out: "" };
   }
 }
 
@@ -4177,6 +4246,16 @@ function gitConfigTargets(rest, seg, ctx, add, out) {
     out.push({ raw: `${streamed} (a git config key)`, what: HOOKS_PATH_WHAT });
     return;
   }
+  // #657 -- saved, the switch that makes git run its guess at a mistyped command: any value off the
+  // short list measured to run nothing, in any scope or file. Read ahead of the legacy rule below,
+  // since git takes the word after a key as its value even when it starts with a dash (`git config
+  // help.autocorrect -1` saves -1: measured, git 2.56.1), which the option reading above took for a flag.
+  const taking = flagged(GIT_CONFIG_UNSETS) || GIT_CONFIG_UNSETS.has(sub) || section;
+  if (!taking && keyed[0] !== undefined && could(keyed[0], AUTOCORRECT_KEY)) {
+    const after = words[words.lastIndexOf(keyed[0]) + 1];
+    const value = keyed[1] ?? (after !== undefined && after.startsWith("-") ? after : undefined);
+    if (value !== undefined && autocorrectRuns(value)) out.push({ raw: `${keyed[0]} (a git config key)`, what: AUTOCORRECT_WHAT });
+  }
   // the legacy form writes only with a value after the key; alone, the key is read
   if (!writes && keyed.length < 2) return;
   const key = keyed[0];
@@ -4215,6 +4294,8 @@ function gitConfigTargets(rest, seg, ctx, add, out) {
   if ((!section && !unsets && rewrite(key)) || (onto !== null && rewrite(onto))) {
     out.push({ raw: `${onto ?? key} (a url rewrite onto a transport that runs a program)`, what: EXT_WHAT });
   }
+  // #657 -- and a section renamed onto `help` carries the switch under its new name
+  if (onto !== null && could(onto, "help")) out.push({ raw: `${key} (a git config key)`, what: AUTOCORRECT_WHAT });
   // #617 -- any key of the hook section, set, unset, removed or renamed: a
   // hook git runs from its config is defined there, so it is the hooks'
   // configuration whatever the value. Reading it passed above.
@@ -4366,7 +4447,10 @@ function onPath(program, ctx) {
  * named git-<name> from PATH. Null for one of git's own, for a reviewed
  * subcommand-and-verb pair (REVIEWED_TOOLS, the verb the first word), for a
  * tool only asked what it is, and for a name no program answers to (onPath):
- * git refuses that word itself and runs nothing (measured, git 2.56.1).
+ * with typo correction off, git refuses that word itself and runs nothing (a
+ * claim about git 2.56.1, measured 2026-11-25: harnessguard-autocorrect.test.ts
+ * "the saved route"). With it on git runs its closest guess, which is typoHit's
+ * to refuse (#657), in any project.
  *
  * #643 -- an alias is walked the way git walks it: under each name it looks
  * for a command of its own, then for a program on PATH, and only then reads
@@ -4386,6 +4470,82 @@ function gitTool(inv, ctx) {
     return reviewed && (reviewed.has(args[0]) || args.every((a) => TOOL_ASKS.has(a))) ? null : { name, args };
   }
   return null;
+}
+
+/**
+ * Typo correction switched on for one git command (#657), as hits: a
+ * help.autocorrect on any channel the invocation read (-c, a bare key too,
+ * --config-env, GIT_CONFIG_COUNT) whose value is off the list measured to run
+ * nothing, and one whose value the guard can't read. Refused whatever the
+ * subcommand: git hands an inline setting on to every git it starts, so `git
+ * -c help.autocorrect=immediate -c alias.x='!git cnfig ...' x` would run the
+ * guess inside a line this guard reads without it.
+ */
+function autocorrectHits(inv) {
+  const out = [];
+  for (const c of inv.configs) {
+    const eq = c.indexOf("=");
+    if (fold(eq < 0 ? c : c.slice(0, eq)) !== AUTOCORRECT_KEY) continue;
+    if (autocorrectRuns(eq < 0 ? "true" : c.slice(eq + 1))) out.push({ raw: `${c} (a git config value)`, what: AUTOCORRECT_WHAT });
+  }
+  const unread = inv.unread.find((u) => fold(u.key) === AUTOCORRECT_KEY);
+  if (unread) out.push({ raw: `${unread.from} (a setting the guard can't read)`, what: AUTOCORRECT_WHAT });
+  return out;
+}
+
+/**
+ * Why git's typo correction may be on for one command (#657), or null when
+ * the guard reads it as off. In git's order of precedence: the line's own
+ * config first -- on is on, a setting or an include the guard can't read may
+ * be, and an off given inline is the line's own answer ahead of anything
+ * saved. Then what the line does to where git reads its config: a call that
+ * spells the setting anywhere else (a line written into a config file), a
+ * variable that moves the files (CONFIG_SOURCE_VARS), a repository the guard
+ * can't read. Then git itself, asked for the folder the command runs in under
+ * the git folder the line names, the way a saved alias is asked for: exit 1
+ * with no answer is a key that is not set, exit 0 the value, and anything
+ * else -- git missing, hung, a config it can't parse -- is not an off.
+ */
+function autocorrectMayRun(inv, dir, ctx) {
+  const inline = inlineAutocorrect(inv);
+  if (inline === "on") return "switched on for this command";
+  const key = (c) => fold(c.includes("=") ? c.slice(0, c.indexOf("=")) : c);
+  if (inv.unread.some((u) => u.key === "*" || fold(u.key) === AUTOCORRECT_KEY || POINTER_KEY.test(fold(u.key)))) return "a setting on the line the guard can't read";
+  if (inv.configs.some((c) => POINTER_KEY.test(key(c)))) return "a config file the line includes";
+  if (inline === "off") return null;
+  if (CALL_TEXT.includes(AUTOCORRECT_WORD)) return "this call spells the setting";
+  const moved = CONFIG_SOURCE_VARS.find((name) => (ctx.assigns ?? []).some((a) => a.startsWith(`${name}=`)) || ctx.vars?.has(name) ||
+    (ctx.handed ?? []).some((a) => a.startsWith(`${name}=`)));
+  if (moved) return `${moved} is set on the line, which moves where git reads its config`;
+  if (isLost(dir) || inv.repoEnv === null || inv.repoEnv === undefined) return "the repository the line names can't be read";
+  const at = `${dir}\0${JSON.stringify(inv.repoEnv)}`;
+  if (!GIT_AUTOCORRECT.has(at)) GIT_AUTOCORRECT.set(at, askGitStatus(["config", "--get", AUTOCORRECT_KEY], dir, inv.repoEnv));
+  const { status, out } = GIT_AUTOCORRECT.get(at);
+  if (status === 1 && out === "") return null;
+  if (status === 0) return autocorrectRuns(out) ? `it is on in the config git reads here (${out.slice(0, 20)})` : null;
+  return "git's config could not be read";
+}
+
+/**
+ * The hit for a git subcommand that is no command at all while typo
+ * correction may be on (#657), or null. A word that is not git's own
+ * (ownCommand), not a program on PATH (onPath) and, the alias walk being
+ * done, not an alias, is what git would guess at; with the setting read as
+ * off it passes, since git then refuses the word (gitTool's dated claim). The
+ * guard does not guess what git would guess: an ambiguous word, a typo of a
+ * tool's or an alias's name and one a correction turns into a reader are
+ * refused alike. Asked of git only for such a word, so `git status` costs
+ * nothing (asserted: harnessguard-autocorrect.test.ts "costs `git status`
+ * nothing"). In any project: no hooks folder is needed for a corrected
+ * `reset --hard` to do harm.
+ */
+function typoHit(inv, dir, ctx) {
+  const name = inv.sub;
+  if (!name || name === SHELL_ALIAS || name.startsWith("-")) return null;
+  if (STANDINS.some((m) => name.includes(m)) || unspelled(name, ctx)) return null; // refused below, as a subcommand the guard can't read
+  if (ownCommand(name) || onPath(`git-${name}`, ctx)) return null;
+  const why = autocorrectMayRun(inv, dir, ctx);
+  return why === null ? null : { raw: `git ${name} (no command of git's, no program and no alias: ${why})`, what: TYPO_WHAT };
 }
 
 /** The hit for an exec path the guard can't vouch for (#596), named as the line spelled it. */
@@ -4523,6 +4683,8 @@ function gitInvocation(words, ctx) {
   const dark = Object.values(repo).some((v) => v === UNREADABLE || /[$`]/.test(v));
   const saved = (name) => (dark ? undefined : askGit(["config", "--get", `alias.${name}`], at, repo) || undefined);
   resolveAlias(inv, saved, (sub) => GIT_BUILTINS.has(sub));
+  // #657 -- the same answer to "whose config", kept for the one other saved setting the guard asks git for
+  inv.repoEnv = dark ? null : repo;
   return { inv, dir: place(inv.dirs) };
 }
 
@@ -4538,6 +4700,8 @@ function cloneSetting(value) {
   if (could(key.split(".")[0], HOOK_SECTION)) return HOOK_CONFIG_WHAT;
   // #632 -- the switch for the ext transport, saved into the new repository
   if (EXT_ALLOW_KEYS.has(fold(key)) && armsExt(value.includes("=") ? value.slice(value.indexOf("=") + 1) : "true")) return EXT_ALLOW_WHAT;
+  // #657 -- typo correction switched on in the new repository
+  if (could(key, AUTOCORRECT_KEY) && autocorrectRuns(value.includes("=") ? value.slice(value.indexOf("=") + 1) : "true")) return AUTOCORRECT_WHAT;
   const open = /[$`]/.test(key) || STANDINS.some((m) => key.includes(m));
   return open || could(key, HOOKS_PATH_KEY) || POINTER_KEY.test(fold(key)) ? HOOKS_PATH_WHAT : null;
 }
@@ -4620,6 +4784,10 @@ function gitTargets(args, seg, ctx, add, out) {
   // protect, it is the owner's to run. Its words are still judged below.
   const tool = hooksGuarded() ? gitTool(inv, ctx) : null;
   if (tool) out.push({ raw: `git ${tool.name} (git-${tool.name}, a program found on PATH)`, what: TOOL_WHAT });
+  // #657 -- git's typo correction: switching it on, and a word that is no command while it may be on
+  out.push(...autocorrectHits(inv));
+  const typo = typoHit(inv, dir, ctx);
+  if (typo) out.push(typo);
   if (sub === "maintenance" && rest.find((a) => !a.startsWith("-")) === "start") {
     out.push({ raw: "git maintenance start (a job the system's scheduler runs every hour)", what: SCHEDULE_WHAT });
   }

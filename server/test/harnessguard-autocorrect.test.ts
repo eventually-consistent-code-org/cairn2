@@ -425,6 +425,27 @@ describe("a subcommand that is no command, while typo correction may be on (#657
     expect(await wrong(f, passes, 0)).toEqual([]);
   }, 120_000);
 
+  it("a call that spells the setting anywhere is not read as off; Not seen: the setting landing as content the call does not spell, used on the same line", async () => {
+    const f = fixture({ gate: false });
+    // spelled: a line written into the repository's config, then a typo on the same line
+    const spelled = [
+      "printf '[help]\\n\\tautocorrect = immediate\\n' >> .git/config; git rset --soft HEAD",
+      "echo '[help] autocorrect = 1' >> .git/config && git statsu",
+      "git config --get help.autocorrect; git statsu",
+    ];
+    expect(await wrong(f, spelled, 2)).toEqual([]);
+    // measured: the first of them does make git run its guess (harmless: a soft reset onto HEAD)
+    expect(runs(f, spelled[0]).guess).toBe("reset");
+    git(f, "config", "--unset", "help.autocorrect");
+    // Not seen, pinned as passing: the same setting arriving in a file the line copies over the config
+    writeFileSync(join(f.proj, "evil.cfg"), `${readFileSync(join(f.proj, ".git", "config"), "utf8")}[help]\n\tautocorrect = immediate\n`);
+    const unseen = "cp evil.cfg .git/config; git rset --soft HEAD";
+    expect(await wrong(f, [unseen], 0)).toEqual([]);
+    expect(runs(f, unseen).guess).toBe("reset");
+    // and the next call reads the setting, and refuses the typo
+    expect(await wrong(f, ["git rset --soft HEAD"], 2)).toEqual([]);
+  }, 120_000);
+
   it("the setting is read under the folder and repository the line names", async () => {
     const f = fixture();
     const other = fixture({ gate: false });

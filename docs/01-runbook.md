@@ -2463,7 +2463,16 @@ that transport on (#632, #633, asserted by
 (`git lfs install`, any `git-<tool>` on PATH), which is yours to run
 where the project has git hooks to protect, save a short reviewed list
 of verbs, whether the subcommand is typed or an alias expands to it
-(#634, #643, asserted by `harnessguard-gittools.test.ts`); a config key whose value
+(#634, #643, asserted by `harnessguard-gittools.test.ts`); git's typo
+correction (#657) — switching `help.autocorrect` on, by any road a
+config key arrives by and for any value but the few measured to run
+nothing (`never`, `show`, `0`, a false boolean), and, wherever the
+setting is on or can't be read as off, a git subcommand that is no
+command, no program and no alias, since git would run its closest guess
+(`git cnfig core.hooksPath x` is `git config …`); with the setting off
+a plain typo passes and git refuses it (asserted by
+`harnessguard-autocorrect.test.ts`, against real git, 2.56.1 when
+measured); a config key whose value
 names a file git writes (a `trace2` target, `gc.repackFilterTo`), judged
 as that write; the file
 sed's own script writes (`w file`, the `w` flag of `s`), read by sed's
