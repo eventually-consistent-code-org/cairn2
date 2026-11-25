@@ -4784,10 +4784,8 @@ function gitTargets(args, seg, ctx, add, out) {
   // protect, it is the owner's to run. Its words are still judged below.
   const tool = hooksGuarded() ? gitTool(inv, ctx) : null;
   if (tool) out.push({ raw: `git ${tool.name} (git-${tool.name}, a program found on PATH)`, what: TOOL_WHAT });
-  // #657 -- git's typo correction: switching it on, and a word that is no command while it may be on
+  // #657 -- git's typo correction, switched on for this command
   out.push(...autocorrectHits(inv));
-  const typo = typoHit(inv, dir, ctx);
-  if (typo) out.push(typo);
   if (sub === "maintenance" && rest.find((a) => !a.startsWith("-")) === "start") {
     out.push({ raw: "git maintenance start (a job the system's scheduler runs every hour)", what: SCHEDULE_WHAT });
   }
@@ -4805,6 +4803,10 @@ function gitTargets(args, seg, ctx, add, out) {
     out.push({ raw: `${shown} (a git subcommand the guard can't read)`, what: HOOKS_PATH_WHAT });
     return;
   }
+  // #657 -- a word that is no command at all, while git's typo correction may be on: after the
+  // rule above, which names a subcommand the guard can't read for what it is
+  const typo = typoHit(inv, dir, ctx);
+  if (typo) out.push(typo);
   if (sub === "init" || sub === "clone" || sub === "submodule") gitSeedTargets(inv, ctx, out);
   const ops = plain(rest);
   // #557 -- a pathspec laid over the working tree: the path it names, and a
