@@ -2179,6 +2179,15 @@ const ARGS = "@";
 const ZERO = "0";
 const NULLGLOB = "\0nullglob";
 const ARG_LISTS = 4;
+// #664 -- bash's keyword mode (`set -k`, `set -o keyword`, `bash -k`), tracked across
+// the line like nullglob: while it is on, a NAME=value word ANYWHERE in a simple command
+// is an assignment the shell strips from the argument list. KW_SURE when nothing on the
+// line can skip the command that turned it on (gone one way); KW_MAYBE when the reader
+// cannot place it -- a set in a branch or subshell, a `set +k` it cannot follow, an `-o`
+// value it cannot spell -- so the word is read both ways (as it stands and gone, #654).
+const KEYWORD = "\0keyword";
+const KW_SURE = "sure";
+const KW_MAYBE = "maybe";
 
 // What a scope keeps about a name besides its values (#654), under keys no line can
 // assign. MAYBE + name: true while the values the line gave it may not hold, because
@@ -2268,14 +2277,56 @@ export function globsVanish(words) {
 }
 
 /**
+ * Whether a run of option words turns bash's keyword mode (`-k`) on or off
+ * (#664), scanning from `from` the way the shell does, left to right, the last
+ * of `-k`/`+k` and `-o keyword`/`+o keyword` winning: "on", "off", "maybe" (an
+ * `-o` whose option name the reader can't spell -- `set -o $X` -- which could be
+ * keyword), or null for none. For a `set` command `from` is 1 (past `set`); for
+ * a shell's own invocation it is 0, and `-c`/`-s` end the options (the script
+ * follows). Measured against bash 3.2.57 and 5.3.20 (2026-11-30, macOS 27.3):
+ * `set -k`, `set -o keyword`, `-ek`, `-ko`, `-ok` turn it on; `+k`/`+o keyword`
+ * off; `-euo pipefail` and `-o pipefail` leave it off (the `o` takes the next
+ * word); keyword is a `set` option, not a `shopt`.
+ */
+function keywordMode(words, from) {
+  let effect = null;
+  let maybe = false;
+  for (let k = from; k < words.length; k++) {
+    const a = words[k];
+    if (a === "--" || a === "-" || a === "-c" || a === "-s") break; // options end; the script or positionals follow
+    const sign = a[0] === "+" ? "off" : "on";
+    if (/^[-+][A-Za-z]*o$/.test(a)) { // a cluster ending in `o` takes the next word as the long option's name
+      if (a.includes("k")) effect = sign;
+      const name = words[++k];
+      if (name === "keyword") effect = sign;
+      else if (name === undefined || /[$`*?[{]/.test(name)) maybe = true;
+      continue;
+    }
+    if (/^[-+][A-Za-z]+$/.test(a)) { if (a.includes("k")) effect = sign; continue; } // a cluster of single-letter flags
+    break; // a plain word: the options are over
+  }
+  return effect ?? (maybe ? "maybe" : null);
+}
+
+/** True when a word is a NAME=value bash recognizes as an assignment (#664): its name and
+ * `=` are outside every quoted or escaped stretch of `spans` (the value may be quoted). */
+function kwAssign(word, spans) {
+  const m = ASSIGNMENT.exec(word);
+  if (!m) return false;
+  const end = m[0].length; // the name, optional [sub] and +, and the `=`
+  return !spans || !spans.some(([a, b]) => a < end && b > 0); // no quoted span overlaps [0, end)
+}
+
+/**
  * The scope a shell started by this line runs its script under (#642): the
  * caller's variables, with the arguments the line hands it. `rest` are the
  * words after its `-c` string -- `$0`, then `$1` on -- and with none the shell
  * has no arguments at all, which the reader then knows. A word of them the guard
  * could not spell leaves them unreadable. `nullglob` says its own words turn the
- * option on (globsVanish).
+ * option on (globsVanish); `keyword` says the shell was started in keyword mode
+ * (`bash -k`, `bash -o keyword`), which its script runs under (#664).
  */
-export function shellScope(vars, rest = [], nullglob = false) {
+export function shellScope(vars, rest = [], nullglob = false, keyword = null) {
   const out = new Scope(vars);
   // null: arguments the caller could not count (the bare words of a shell reading its script from stdin)
   const spelled = rest !== null && rest.every((w) => !/[$`]/.test(w));
@@ -2283,6 +2334,7 @@ export function shellScope(vars, rest = [], nullglob = false) {
   if (spelled && rest.length) out.set(ZERO, rest[0]);
   else out.delete(ZERO);
   if (nullglob) out.set(NULLGLOB, true);
+  if (keyword === "on" || keyword === "maybe") out.set(KEYWORD, keyword === "on" ? KW_SURE : KW_MAYBE);
   return out;
 }
 
@@ -2732,9 +2784,11 @@ function remember(vars, name, vals, cap = SPELL_CAP, how = "typed") {
 export function assignVars(assigns, vars, opts = {}) {
   // #642 -- `opts.shell`, for the line a shell the command starts will run: { rest, words },
   // the words after its `-c` string (null when the guard could not count them) and the
-  // shell's own, which may turn nullglob on. Its arguments are those, never its caller's.
+  // shell's own, which may turn nullglob or keyword mode on. Its arguments are those,
+  // never its caller's. (#664: `bash -k -c` runs its script in keyword mode)
   if (opts.shell) {
-    const scope = shellScope(vars, opts.shell.rest, globsVanish([...assigns, ...opts.shell.words]));
+    const scope = shellScope(vars, opts.shell.rest, globsVanish([...assigns, ...opts.shell.words]),
+      keywordMode(opts.shell.words, 0));
     // (#654: the shell's own prefix too is no proof of a word: an `env -u` between them takes it away)
     scope.set(BOUNDARY, true);
     assignInto(scope, assigns, opts, false);
@@ -2882,6 +2936,22 @@ export function lineVars(seg, vars, opts = {}) {
   // #654 -- an assignment nothing on the line can skip (markSure), unless the line is
   // only being read ahead for a loop or a function body that may run before it
   const sure = SURE.has(seg) && !opts.seeding;
+  // #664 -- keyword mode, tracked across the line like nullglob: a `set -k`/`set -o
+  // keyword` turns it on for the commands after it, a `set +k` off. On where nothing
+  // can skip the `set` it is KW_SURE (a NAME=value word later is gone one way); where
+  // the reader cannot place it -- in a branch or subshell, or a `set +k` it cannot be
+  // sure of -- it is KW_MAYBE, and the word is read both ways. On stays on until an
+  // off, and the dangerous reading (a word promoted past it) is the one that refuses.
+  const kw = w[0] === "set" ? keywordMode(w, 1) : null;
+  if (kw) {
+    const had = out.get(KEYWORD);
+    if (kw === "off") {
+      if (sure) out.delete(KEYWORD);
+      else if (had) out.set(KEYWORD, KW_MAYBE); // a `set +k` the reader cannot place leaves it maybe-on
+    } else {
+      out.set(KEYWORD, kw === "on" && sure ? KW_SURE : KW_MAYBE); // a sure `set -k` is definitely on, whatever came before
+    }
+  }
   // The opposite of an assignment: a name an `unset` names holds nothing afterwards,
   // with -v, -f or -n as well, since which one the shell takes is its own to say. A
   // name the reader can't read off the word (`unset $n`, `unset "$y"`) is any name. A
@@ -3348,11 +3418,31 @@ function spellWord(word, spans, vars, { cap, braces, vanish = false, nest = 0, k
  * Not seen, dated 2026-11-25 (#654; pinned by guards-vanish.test.ts "Not seen
  * (#654)"): $HOME or $PWD unset by a file the line sources, which the reader
  * does not open, by the decision of #291; they are still read as set.
+ *
+ * The other direction a word goes missing (#664): bash's keyword mode (`set
+ * -k`, `set -o keyword`, `bash -k`, tracked across the line like nullglob in
+ * the scope's KEYWORD flag) makes a `NAME=value` word ANYWHERE in a simple
+ * command an assignment it strips from the argument list, past the command
+ * word (kwAssign, the same name rule as a leading assignment, its name and `=`
+ * unquoted). While the mode is surely on the word is gone one way; where the
+ * reader cannot be sure it is on -- a `set` in a branch or subshell, a `set
+ * +k` it cannot place, an `-o` value it cannot spell -- it is read both ways,
+ * as it stands and gone, the dangerous reading (a writer's destination promoted
+ * past it) the one that refuses. Held to bash 3.2.57 and 5.3.20 by
+ * guards-keyword.test.ts (what turns the mode on, the timing, what counts as
+ * NAME=value) and the seeded lines in guards-vanish.test.ts. Keyword mode is
+ * rare; the price measured there is a short list of lines the reader cannot
+ * place the mode on, each named.
  */
 export function spellWords(seg, vars, opts = {}) {
   const cap = opts.cap ?? SPELL_CAP;
   const braces = opts.braces ?? true;
   const globs = Boolean(vars?.get(NULLGLOB));
+  // #664 -- keyword mode on for this command (KW_SURE/KW_MAYBE), and where its command
+  // word stands: the first word that is not itself a NAME=value (past the leading
+  // assignments unwrap peels). A NAME=value word after it is one bash strips.
+  const kwState = vars?.get(KEYWORD);
+  const kwCmd = kwState ? seg.words.findIndex((w, i) => !kwAssign(w, seg.quotes?.[i] ?? null)) : -1;
   const held = argsHeld(vars);
   let usesArgs = false;
   const read = (vanish, argv) => {
@@ -3363,6 +3453,14 @@ export function spellWords(seg, vars, opts = {}) {
       let { alts, wild, open, made, args, usesArgs: uses, may } = spellWord(word, seg.quotes?.[k] ?? null, vars,
         { cap, braces, vanish, kept: Boolean(opts.kept), argv, lostArgs: Boolean(held.lost), globs, tail, body: BODY.get(seg) ?? null });
       usesArgs ||= Boolean(uses);
+      // #664 -- under keyword mode a NAME=value word past the command word vanishes from
+      // the argument list: gone one way when the mode is surely on, both ways when the
+      // reader cannot be sure (the #654 both-ways rule), so a writer's real destination is
+      // the operand before it
+      if (kwState && kwCmd >= 0 && k > kwCmd && kwAssign(word, seg.quotes?.[k] ?? null)) {
+        if (kwState === KW_SURE) alts = [[]];
+        else { alts = alts.some((l) => !l.length) ? alts : [...alts, []]; may = true; }
+      }
       if (readings.length * alts.length > cap) {
         // #642 -- as typed is the one reading that cannot be kept of a word that may leave none
         if (may) throw new RangeError(VANISH_UNREAD);

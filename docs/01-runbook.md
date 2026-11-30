@@ -2498,6 +2498,15 @@ at all is no word to the guard either (#642), since `cp`, `install`,
 `ln`, `rsync` and `mv` write their last word: `cp f hooks/x {,}`, `cp f
 hooks/x "$@"` in a shell with no arguments, and `install f hooks/x
 *.none` after `shopt -s nullglob` all write `hooks/x`, and are refused.
+The other way round, bash's keyword mode (`set -k`, `set -o keyword`,
+`bash -k`) makes a `NAME=value` word anywhere in a command an assignment
+it strips from the argument list, so a trailing one no longer shields
+the path before it: `set -k; cp evil hooks/x A=1` writes `hooks/x` and
+is refused, while the same line without `set -k` keeps `A=1` as the
+destination and is not (#664, asserted by `guards-keyword.test.ts` and
+the seeded lines in `guards-vanish.test.ts`, both against bash 3.2.57
+and 5.3.20; where the reader cannot place the mode — a `set` in a
+branch, a `set +k` it cannot follow — it reads the word both ways).
 An argument the line sets is filled in (`set -- hooks/x; cp f "$1"`,
 `sh -c 'cp f "$1"' _ hooks/x`); one it can't follow, as a writer's
 operand, is refused. The price: more globs that may match nothing than

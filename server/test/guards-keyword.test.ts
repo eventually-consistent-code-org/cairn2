@@ -27,7 +27,7 @@ const BASH_ON_PATH = spawnSync("bash", ["-c", 'printf %s "$BASH"'], { encoding: 
 const BASHES = [...new Set(["/bin/bash", BASH_ON_PATH])].filter((exe) => exe !== "" && existsSync(exe));
 const WRITERS = ["cp", "install", "ln", "rsync", "mv"];
 const STANDINS = [...WRITERS, "git", "rm", "tee", "touch", "mkdir", "prog", "echo2",
-  "make", "env2", "docker", "npm", "node", "python3", "find", "chmod"];
+  "make", "docker", "npm", "node", "python3", "find", "chmod"];
 const PROTECTED = [".git/hooks/pre-commit", "hooks/hooks.json", "hooks/scripts/guard.mjs", ".claude/settings.json", ".mcp.json"];
 const READ = { redirects: true, subshells: true, substitutions: true, comments: true, continuation: true, posixEscapes: true, anyWhitespace: true };
 
@@ -193,9 +193,10 @@ ATTACK.push(
   "set -k; cp evil hooks/hooks.json A=1 B=2", // two trailing assignments
   "set -k; cp A=1 evil hooks/hooks.json B=2", // assignments around the operands
   "set -k; install A=1 evil .mcp.json", // a middle assignment promotes the destination
-  "set -k; env2 X=1 cp evil hooks/hooks.json A=1", // a wrapper, then the stripped word
+  "set -k; env X=1 cp evil hooks/hooks.json A=1", // a real wrapper, both X=1 and A=1 stripped
   "set -k; cp evil hooks/hooks.json A=$HOME", // an assignment whose value is an expansion
   "set -k; cp evil hooks/hooks.json arr[0]=1", // a subscripted assignment
+  "O=keyword; set -o $O; cp evil hooks/hooks.json A=1", // an -o value the reader can't spell, which bash runs as keyword
 );
 
 describe("#664 the attack: bash writes the protected path and the harness guard refuses", () => {
@@ -342,8 +343,6 @@ const PRICE: [string, string][] = [
   ["if false; then set -k; fi; cp evil hooks/hooks.json A=1", "harness"],
   // a subshell's set -k does not outlive it, so bash keeps the word; read off the words, the reader counts it
   ["(set -k); cp evil hooks/hooks.json A=1", "harness"],
-  // set -o with a value the reader cannot spell could be keyword: read as maybe-on
-  ["O=keyword; set -o $O; cp evil hooks/hooks.json A=1", "harness"],
 ];
 
 describe("#664 everyday lines still pass every guard (the price measured)", () => {
