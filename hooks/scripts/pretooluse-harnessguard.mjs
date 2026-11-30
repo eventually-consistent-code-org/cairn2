@@ -104,7 +104,14 @@
  *   refuses the same keys with OWNER_ONLY (config.test.ts "owner-only").
  *
  *   A path is judged by its text, and its real path where it exists, so
- *   another name the system gives the same file is placed first (#656).
+ *   another name the system gives the same file is placed first (#656). The
+ *   real path is walked the way the kernel walks it (#665): each symbolic link
+ *   is followed before the `..` above it, so `L/../hooks.json` with `L ->
+ *   hooks/scripts` on disk is read as hooks/hooks.json, not collapsed to the
+ *   project root as text -- for a link on disk (spellings, via canonical) and
+ *   for one this line makes (reached, matched on the uncollapsed path). The
+ *   "as written" spelling still collapses `..` lexically, so a protected name
+ *   typed straight still catches even when a link points it elsewhere.
  *   Refused as a write target, and as the folder a later write is judged
  *   from (cd, pushd, env -C, git -C, a find start), for every writer and for
  *   the file tools' file_path: a name the system resolves by something
@@ -127,14 +134,16 @@
  *   file; `/.file/id=` and a path below `/dev/fd/N` do not, and are refused
  *   all the same. A claim about Linux, dated 2026-11-25 and not measured
  *   (no Linux where this was written): `/proc/self/cwd`, `/proc/self/root`
- *   and a path below `/proc/self/fd/N` reach one. Not seen, dated 2026-11-25
- *   (#656; the descriptor shape pinned there under "Not seen"): another mount of the project's
- *   volume, a bind mount, or any alias on disk that is no symbolic link and
- *   is none of the names above -- the guard compares names, never device and
- *   inode numbers; and on Linux a descriptor opened on a protected file for
- *   reading and written through its `/dev/fd/N`, `/dev/stdin` or
- *   `/proc/self/fd/N` name, which reopens the file there (macOS answers
- *   "Permission denied", measured).
+ *   and a path below `/proc/self/fd/N` reach one. A symbolic link IS walked
+ *   now, with or without a `..` after it (#665), so it is no longer the gap
+ *   it was. Not seen, dated 2026-11-30 (#656, #665; the descriptor shape
+ *   pinned under "Not seen"): another mount of the project's volume, a bind
+ *   mount, or any alias on disk that is no symbolic link and is none of the
+ *   names above -- the guard compares names, never device and inode numbers,
+ *   and only a symbolic link is one it can walk; and on Linux a descriptor
+ *   opened on a protected file for reading and written through its
+ *   `/dev/fd/N`, `/dev/stdin` or `/proc/self/fd/N` name, which reopens the
+ *   file there (macOS answers "Permission denied", measured).
  *
  *   Bash: read as a shell reads it (shell-words.mjs, #270) for what it
  *   WRITES -- redirects and the operands of commands that change files,
@@ -1918,10 +1927,20 @@ function canonical(abs) {
   }
 }
 
-/** Both spellings of a folder, deduped. */
+/**
+ * Both spellings of a path, deduped: the path as written (`..` collapsed as
+ * text, symbolic links kept), and its real path -- each symbolic link walked
+ * before the `..` above it, the way the kernel does (#665). canonical walks the
+ * UNcollapsed `dir`, since resolve() would collapse `L/..` to the folder above
+ * L as text and lose the link, so `L/../hooks.json` with `L -> hooks/scripts`
+ * on disk comes back hooks/hooks.json. A claim about macOS, measured 2026-11-30
+ * on 27.3 (harnessguard-symlinks.test.ts): the real path bash writes through
+ * matches this walk for a pre-existing link, a chain, an absolute target and a
+ * nested link.
+ */
 function spellings(dir) {
   const abs = resolve(dir);
-  const real = canonical(abs);
+  const real = canonical(isAbsolute(dir) ? dir : abs);
   return real === abs ? [abs] : [abs, real];
 }
 
@@ -1968,10 +1987,14 @@ function resolveIn(dir, raw) {
     if (/^~\+(?=\/|$)/.test(raw)) raw = `.${raw.slice(2)}`;
     else if (TILDE_NAME.test(raw) && tildeExpands(raw)) return join(NOWHERE, raw.slice(1));
   }
-  if (isAbsolute(raw)) return resolve(raw);
-  const abs = resolve(dir, raw);
-  // `..` never climbs out of a folder the guard lost track of
-  return isLost(dir) && !isLost(abs) ? LOST : abs;
+  // The path is left UNcollapsed so spellings can walk each symbolic link
+  // before the `..` above it (#665), rather than collapse `L/..` as text and
+  // lose the link; the "as written" spelling is still resolve()'s lexical one.
+  if (isAbsolute(raw)) return raw;
+  const abs = `${dir}${sep}${raw}`;
+  // `..` never climbs out of a folder the guard lost track of -- judged on the
+  // collapsed form, which is where a climb out of it shows
+  return isLost(dir) && !isLost(resolve(abs)) ? LOST : abs;
 }
 
 /** True when a path component is `name`, letter case aside, or a pattern or a glued piece the shell could expand to it. */
@@ -3073,13 +3096,20 @@ function globRule(abs, mode) {
  * link counts for every write the call reads, wherever it sits on the line,
  * the way a cd does (#258); a chain is followed link by link, a pattern in
  * the path is matched against the link's name, and LOST comes back for a
- * link whose target the guard couldn't read. `maker` is the mark of the
- * command whose own words are being judged: the links it makes are skipped.
+ * link whose target the guard couldn't read. A `..` after the link's name is
+ * applied to the target, not collapsed away before the name is matched (#665),
+ * so `ln -s hooks/scripts LL && cp x LL/../hooks.json` is read as
+ * hooks/hooks.json. `maker` is the mark of the command whose own words are
+ * being judged: the links it makes are skipped.
  */
 function reached(abs, maker) {
   const seen = new Set(placings(abs));
   if (!LINKS.length) return [...seen];
-  const queue = [...seen];
+  // The UNcollapsed `abs` is matched against the links too, so a link's name is
+  // seen before a `..` above it collapses it away (#665): `ln -s hooks/scripts
+  // LL && cp x LL/../hooks.json` is matched as LL, then the `..` applied to the
+  // target. Only the substituted results (placings, collapsed) enter `seen`.
+  const queue = [...new Set([...seen, abs])];
   for (let k = 0; k < queue.length && seen.size <= MAX_LINKED; k++) {
     const at = queue[k].split(sep).filter(Boolean);
     for (const link of LINKS) {
@@ -3632,7 +3662,8 @@ function holdersUnder(start) {
 function walkHit(spec, dir, mode = "write") {
   // `find ~/.cairn` walks the home folder (#263); a start that is a link the line makes walks its target (#546)
   const starts = spec.starts.flatMap((s) => {
-    const marked = resolveIn(dir, markHoles(expandVars(s)));
+    // a find start is judged by its text here, so the `..` is collapsed as before (#665 walks write targets, not find starts)
+    const marked = resolve(resolveIn(dir, markHoles(expandVars(s))));
     // #655 -- a start with a piece glued onto its name walks the folder that name is with the piece empty
     const typed = glued(marked) ? unholed(marked) : marked;
     // #656 -- and one under the data volume's mount walks the folder it is
@@ -4610,7 +4641,9 @@ function writeTrees(inv, dir, ctx) {
   const own = [gitRoot(dir), ...ROOTS, ...PROJECTS.flatMap(gitWorktrees)].flatMap((d) => spellings(d));
   // a folder git merely stands in, inside its own, is no tree the line named
   const stood = treeless ? spellings(dir) : [];
-  return { tops, named: tops.filter((t) => isLost(t) || ![...own, ...stood].some((o) => same(o, t))) };
+  // a tree is "own" when any spelling of it is -- `--work-tree=.` is `${dir}/.`
+  // now resolveIn keeps `..` uncollapsed (#665), so compare by spellings, not text
+  return { tops, named: tops.filter((t) => isLost(t) || !spellings(t).some((ts) => [...own, ...stood].some((o) => same(o, ts)))) };
 }
 
 /** True for a word the shell works out as the line runs, a substitution or a name the line set from one (#506). */
@@ -6155,7 +6188,8 @@ function spellKnown(word, vars, here) {
 function headReaches(target, dir) {
   const head = literalHead(target);
   if (!head) return false;
-  const folder = resolveIn(dir, head);
+  // judged by text here (#524); the `..` is collapsed as before, not walked (#665)
+  const folder = resolve(resolveIn(dir, head));
   if (isLost(folder) || TEMP_ROOT.test(folder)) return false;
   // a zone counts on its own only outside the roots: one under a project is that project's
   ANCHORS ??= [...ROOTS, ...HOMES, ...ZONES.map((z) => z.dir).filter((d) => ![...ROOTS, ...HOMES].some((a) => holds(a, d)))];

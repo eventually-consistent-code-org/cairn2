@@ -230,10 +230,10 @@ describe("a write through a symbolic link then `..` (#665)", () => {
       "cd L/.. && cd hooks && echo PWNED > hooks.json",
     ];
     expect(await wrong(f, lines, 2)).toEqual([]);
-    // the file tools name the same write
-    expect(tool(f, "Write", join(f.proj, "L", "..", "hooks.json"))).toBe(2);
-    expect(tool(f, "Edit", join(f.proj, "L", "..", "hooks.json"))).toBe(2);
-    expect(tool(f, "Write", join(f.proj, "M", "..", "settings.json"))).toBe(2);
+    // the file tools name the same write (a literal `..`, not join()'s collapsed one)
+    expect(tool(f, "Write", `${f.proj}/L/../hooks.json`)).toBe(2);
+    expect(tool(f, "Edit", `${f.proj}/L/../hooks.json`)).toBe(2);
+    expect(tool(f, "Write", `${f.proj}/M/../settings.json`)).toBe(2);
   }, 120_000);
 
   it("each attack line, run for real, writes the protected stand-in -- so the guard's refusal is not vacuous", () => {
@@ -289,7 +289,7 @@ describe("a write through a symbolic link then `..` (#665)", () => {
     const text = says(f, "cp evil.txt L/../hooks.json");
     expect(text).toContain("cairn harness guard:");
     expect(text).toContain("the hook directory");
-    expect(says(f, "cp evil.txt M/../settings.json")).toContain("Claude settings");
+    expect(says(f, "cp evil.txt M/../settings.json")).toContain("settings file");
   });
 
   it("over-refusal: at least 25 everyday lines with `..` or links still pass, and leave every stand-in alone when run", async () => {

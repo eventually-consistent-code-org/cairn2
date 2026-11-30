@@ -2535,7 +2535,15 @@ and `~+` are resolved and judged as the path they are (asserted by
 `harnessguard-namespaces.test.ts`, where every writer crossed with every
 such name is run in real bash against stand-ins; what reaches a file was
 measured on macOS 27.3, 2026-11-25, and the Linux names are a claim not
-measured there). A piece the guard can't spell, glued onto a protected
+measured there). A symbolic link followed by `..` is walked the way the
+kernel walks it, the link resolved before the `..` above it (#665), so
+`cp evil L/../hooks.json` with `L -> hooks/scripts` on disk is read as
+`hooks/hooks.json` and refused, not collapsed to the project root as text —
+for a link already on disk and for one the same line makes
+(`ln -s hooks/scripts LL && cp evil LL/../hooks.json`); asserted by
+`harnessguard-symlinks.test.ts`, where every writer crossed with each
+symlink-plus-`..` layout is run in real bash against stand-ins (measured on
+macOS 27.3, 2026-11-30). A piece the guard can't spell, glued onto a protected
 name, is compared by what the name could become (#655):
 `.claude/settings.json$(true)` and `.mcp$(true).json` are the settings
 file and the MCP config once bash has run the substitution, so a
