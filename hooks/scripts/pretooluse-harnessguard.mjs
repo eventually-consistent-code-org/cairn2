@@ -1066,7 +1066,13 @@
  *   clean (`-n` is a pathspec, not a dry run) and a patch named `--check`,
  *   `--stat`, `--numstat` or `--summary` after the marker is judged by its
  *   content, not read as the check-only flag. Asserted:
- *   harnessguard-endofoptions.test.ts, where real git 2.56.1 is measured. The cost,
+ *   harnessguard-endofoptions.test.ts, where real git 2.56.1 is measured.
+ *   A flag and its `--no-` form are read last-wins, git's unique-prefix
+ *   abbreviation included (#667): `git apply --check --no-check` and `--check
+ *   --no-ch` apply the patch (the check is cancelled), and `checkout-index
+ *   --temp --no-temp` writes the real path, so each is judged, not waved
+ *   through on the earlier form. Asserted: harnessguard-negation.test.ts,
+ *   against real git 2.56.1. The cost,
  *   measured 2026-11-17 by replaying the 9,761 distinct Bash lines this
  *   project's sessions ran (3,079 of them naming git) through the guard
  *   before and after, and 210 everyday git lines written for the measure (a
@@ -3287,9 +3293,25 @@ function optValue(opts, ...names) {
   return v;
 }
 
-/** True when any of these option names was given. */
+/**
+ * True when one of these option names is in effect, honouring the LAST of a
+ * flag and its `--no-` form (#667), with git's unique-prefix abbreviation:
+ * `--check --no-check` and `--check --no-ch` are off, `--no-check --check` on.
+ * A long name matches a shorter spelling that is a prefix of it (`--che` is
+ * `--check`); `--no-<abbrev>` cancels the name whose body it prefixes. A short
+ * `-x` matches only itself. A later `--no-` that the guard recognizes wins,
+ * since a missed cancel would read a destructive line as safe.
+ */
 function hasOpt(opts, ...names) {
-  return opts.some((o) => names.includes(o.name));
+  let on = false;
+  for (const o of opts) {
+    const neg = o.name.startsWith("--no-");
+    const body = neg ? `--${o.name.slice(5)}` : o.name;
+    const hit = names.some((n) => n === o.name
+      || (n.startsWith("--") && body.startsWith("--") && body.length > 2 && n.startsWith(body)));
+    if (hit) on = !neg;
+  }
+  return on;
 }
 
 /** Plain operands: every word that isn't a flag, and everything after `--` or `--end-of-options` (#666). */

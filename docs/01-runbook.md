@@ -2499,7 +2499,12 @@ word after the marker is an operand: `git clean -fdx --end-of-options -n
 src` is a real forced clean (`-n` is a pathspec, not a dry run) and is
 refused, and a patch named `--check` after the marker is judged by its
 content, not read as the check-only flag (asserted by
-`harnessguard-endofoptions.test.ts`, against real git 2.56.1). A word bash expands to no word
+`harnessguard-endofoptions.test.ts`, against real git 2.56.1). A flag and its
+`--no-` form are read last-wins, with git's unique-prefix abbreviation (#667),
+so `git apply --check --no-check settings.patch` (and the abbreviated `--no-ch`)
+and `git checkout-index --temp --no-temp -f .claude/settings.json` are judged —
+git applies / writes because the later form cancelled the first (asserted by
+`harnessguard-negation.test.ts`, against real git 2.56.1). A word bash expands to no word
 at all is no word to the guard either (#642), since `cp`, `install`,
 `ln`, `rsync` and `mv` write their last word: `cp f hooks/x {,}`, `cp f
 hooks/x "$@"` in a shell with no arguments, and `install f hooks/x
