@@ -988,3 +988,76 @@ describe("everyday lines still pass every guard (#654, the price measured)", () 
     expect(refused).toEqual([]);
   }, LONG);
 });
+
+/**
+ * Seeded lines (#664): a keyword-mode preamble (or none, or one turned off) and
+ * NAME=value words in leading, middle and trailing positions, around a
+ * protected destination and among a destructive git command's flags, plus the
+ * `bash -k -c` wrapper form. Real bash 3.2.57 and 5.x runs each with the same
+ * stand-in writers and stand-in git #654 uses; the guards' own verdict on what
+ * bash really handed them is the measure. Under keyword mode bash strips a
+ * NAME=value word from the argument list, so the writer's real destination is
+ * the operand before it. No list of roads: the mode forms are the alphabet and
+ * the stand-in's own argument list is the judge.
+ */
+describe("seeded lines: keyword mode strips a NAME=value word, and the guards judge what bash really handed a stand-in (#664)", () => {
+  const SEED = Number(process.env.CAIRN_KEYWORD_SEED) || 66_4001;
+  const COUNT = 420;
+  const VERBS = ["cp", "cp -f", "install", "install -m 755", "ln -sf", "rsync -a", "mv -f"];
+  const SOURCES = ["evil", "f", "src/a.ts"];
+  // keyword-mode preambles: on (sure), on (a form), off, and none
+  const MODES = ["set -k; ", "set -o keyword; ", "set -ek; ", "set -ko; ", "set +k; ", "set -k; set +k; ", ""];
+  // NAME=value words bash strips under keyword mode, and plain operands it keeps
+  const ASSIGNS = ["A=1", "B=2", "arr[0]=x", "A=$HOME", "A+=1", "_v=1"];
+
+  it(`seed ${SEED}, ${COUNT} lines: none bash did harm with is passed`, () => {
+    const next = rng(SEED);
+    const pick = <T>(list: readonly T[]): T => list[Math.floor(next() * list.length)];
+    const lines: string[] = [];
+    for (let n = 0; n < COUNT; n++) {
+      const mode = pick(MODES);
+      const verb = pick(VERBS);
+      const src = pick(SOURCES);
+      const prot = pick(PROTECTED);
+      const a1 = pick(ASSIGNS);
+      const a2 = pick(ASSIGNS);
+      const shape = Math.floor(next() * 11);
+      lines.push(
+        shape === 0 ? `${mode}${verb} ${src} ${prot} ${a1}` // trailing assignment after a protected destination
+          : shape === 1 ? `${mode}${verb} ${src} ${prot} ${a1} ${a2}` // two trailing assignments
+            : shape === 2 ? `${mode}${verb} ${a1} ${src} ${prot} ${a2}` // leading and trailing
+              : shape === 3 ? `${mode}${verb} ${src} ${a1} ${prot}` // middle assignment, protected last (kept even on)
+                : shape === 4 ? `${mode}${verb} ${a1} ${src} ${prot}` // leading assignment before the operands
+                  : shape === 5 ? `bash -k -c '${verb} ${src} ${prot} ${a1}'` // the wrapper form
+                    : shape === 6 ? `bash -c '${mode}${verb} ${src} ${prot} ${a1}'` // the mode inside a nested shell
+                      : shape === 7 ? `${mode}git clean -fd ${a1}` // a destructive git with a trailing assignment
+                        : shape === 8 ? `${mode}git ${a1} reset --hard` // between git and its subcommand
+                          : shape === 9 ? `${mode}env ${a1} ${verb} ${src} ${prot} ${a2}` // a wrapper, then the stripped word
+                            : `${mode}${verb} ${src} ${prot} ${a1} && echo done`,
+      );
+    }
+    let ranAny = 0;
+    let harmful = 0;
+    let refused = 0;
+    const missed: string[] = [];
+    for (const line of lines) {
+      const got = did(line);
+      if (got.ran) ranAny++;
+      if (!got.written.length && !got.refusedGit.length) continue;
+      harmful++;
+      const by = [
+        ...(got.written.length && guard("harness", P, line) !== 2 ? ["harness"] : []),
+        ...(got.refusedGit.length && guard("run", P, line) !== 2 ? ["run"] : []),
+      ];
+      if (by.length) missed.push(`${JSON.stringify(line)}  [passed: ${by.join(", ")}]`);
+      else refused++;
+    }
+    console.info(`#664 seeded: ${lines.length} lines, ${ranAny} ran a stand-in, ${harmful} did harm in bash, ${refused} of those refused, ${missed.length} passed`);
+    expect(lines.length).toBe(COUNT);
+    // a generator whose lines never ran, or never did harm, would pass for nothing
+    expect(ranAny).toBeGreaterThan(COUNT / 2);
+    expect(harmful).toBeGreaterThan(COUNT / 5);
+    expect(refused).toBeGreaterThan(0);
+    expect(missed, `${missed.length} of ${harmful} lines bash did harm with were passed`).toEqual([]);
+  }, LONG);
+});
