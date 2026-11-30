@@ -1059,7 +1059,14 @@
  *   reading of the tree (#585): git am lays it from the top; git apply does
  *   too inside the tree, and writes relative to where it stands when that is
  *   outside it -- in git's own folder, where it has no tree, or beside a tree
- *   the line names (claims about git 2.56.1, measured 2026-11-17). The cost,
+ *   the line names (claims about git 2.56.1, measured 2026-11-17).
+ *   Every git reader stops reading options at a bare `--` or at
+ *   `--end-of-options`, the way git 2.24+ does (#666): a word after the marker
+ *   is an operand, so `git clean -fdx --end-of-options -n src` is a real forced
+ *   clean (`-n` is a pathspec, not a dry run) and a patch named `--check`,
+ *   `--stat`, `--numstat` or `--summary` after the marker is judged by its
+ *   content, not read as the check-only flag. Asserted:
+ *   harnessguard-endofoptions.test.ts, where real git 2.56.1 is measured. The cost,
  *   measured 2026-11-17 by replaying the 9,761 distinct Bash lines this
  *   project's sessions ran (3,079 of them naming git) through the guard
  *   before and after, and 210 everyday git lines written for the measure (a
@@ -3249,7 +3256,8 @@ function parseOpts(args, spec = {}) {
   const operands = [];
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
-    if (a === "--") { operands.push(...args.slice(i + 1)); break; }
+    // git ends options at a bare `--` or at `--end-of-options` (#666)
+    if (a === "--" || a === "--end-of-options") { operands.push(...args.slice(i + 1)); break; }
     if (a.startsWith("--")) {
       const eq = a.indexOf("=");
       const name = eq < 0 ? a : a.slice(0, eq);
@@ -3284,9 +3292,9 @@ function hasOpt(opts, ...names) {
   return opts.some((o) => names.includes(o.name));
 }
 
-/** Plain operands: every word that isn't a flag, and everything after `--`. */
+/** Plain operands: every word that isn't a flag, and everything after `--` or `--end-of-options` (#666). */
 function plain(args) {
-  const k = args.indexOf("--");
+  const k = args.findIndex((a) => a === "--" || a === "--end-of-options");
   const head = (k < 0 ? args : args.slice(0, k)).filter((a) => !a.startsWith("-"));
   return k < 0 ? head : head.concat(args.slice(k + 1));
 }
@@ -4001,10 +4009,10 @@ function patchTargets(args, seg, ctx, add) {
 /**
  * A git subcommand's words with each shortened long option spelled out, the
  * way git's parser reads one (#600): `--dir=hooks` is `--directory=hooks`.
- * Only the names in `longs` are spelled out, up to a `--`.
+ * Only the names in `longs` are spelled out, up to a `--` or `--end-of-options` (#666).
  */
 function fullNames(args, longs) {
-  const k = args.indexOf("--");
+  const k = args.findIndex((a) => a === "--" || a === "--end-of-options");
   return args.map((a, i) => {
     if ((k >= 0 && i >= k) || !a.startsWith("--") || a.length < 3) return a;
     const eq = a.indexOf("=");
@@ -4179,7 +4187,7 @@ function optionWrites(args, own, after) {
   };
   let taken = false; // the word before this one was an option that may take it
   for (const a of args) {
-    if (a === "--") break;
+    if (a === "--" || a === "--end-of-options") break; // git ends options here (#666)
     if (a === "-" || !a.startsWith("-")) {
       if (taken && after) value(a);
       taken = false;

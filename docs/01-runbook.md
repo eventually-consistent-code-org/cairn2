@@ -2493,7 +2493,13 @@ typescript); and all of these inside wrappers and the same program
 runners the run guard reads through — including the off-table backstop,
 so a write behind `op run --`, `bundle exec`, `pnpm exec`, `uv run` or
 `tmux new-session -d` is seen — `bash -c`, `su -c`, a heredoc fed to a
-shell, or shell keywords and grouping. A word bash expands to no word
+shell, or shell keywords and grouping. Every git reader stops reading
+options at a bare `--` or at `--end-of-options` (git 2.24+, #666), so a
+word after the marker is an operand: `git clean -fdx --end-of-options -n
+src` is a real forced clean (`-n` is a pathspec, not a dry run) and is
+refused, and a patch named `--check` after the marker is judged by its
+content, not read as the check-only flag (asserted by
+`harnessguard-endofoptions.test.ts`, against real git 2.56.1). A word bash expands to no word
 at all is no word to the guard either (#642), since `cp`, `install`,
 `ln`, `rsync` and `mv` write their last word: `cp f hooks/x {,}`, `cp f
 hooks/x "$@"` in a shell with no arguments, and `install f hooks/x
