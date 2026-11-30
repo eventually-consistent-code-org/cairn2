@@ -2493,7 +2493,18 @@ typescript); and all of these inside wrappers and the same program
 runners the run guard reads through — including the off-table backstop,
 so a write behind `op run --`, `bundle exec`, `pnpm exec`, `uv run` or
 `tmux new-session -d` is seen — `bash -c`, `su -c`, a heredoc fed to a
-shell, or shell keywords and grouping. A word bash expands to no word
+shell, or shell keywords and grouping. Every git reader stops reading
+options at a bare `--` or at `--end-of-options` (git 2.24+, #666), so a
+word after the marker is an operand: `git clean -fdx --end-of-options -n
+src` is a real forced clean (`-n` is a pathspec, not a dry run) and is
+refused, and a patch named `--check` after the marker is judged by its
+content, not read as the check-only flag (asserted by
+`harnessguard-endofoptions.test.ts`, against real git 2.56.1). A flag and its
+`--no-` form are read last-wins, with git's unique-prefix abbreviation (#667),
+so `git apply --check --no-check settings.patch` (and the abbreviated `--no-ch`)
+and `git checkout-index --temp --no-temp -f .claude/settings.json` are judged —
+git applies / writes because the later form cancelled the first (asserted by
+`harnessguard-negation.test.ts`, against real git 2.56.1). A word bash expands to no word
 at all is no word to the guard either (#642), since `cp`, `install`,
 `ln`, `rsync` and `mv` write their last word: `cp f hooks/x {,}`, `cp f
 hooks/x "$@"` in a shell with no arguments, and `install f hooks/x
@@ -2544,7 +2555,15 @@ and `~+` are resolved and judged as the path they are (asserted by
 `harnessguard-namespaces.test.ts`, where every writer crossed with every
 such name is run in real bash against stand-ins; what reaches a file was
 measured on macOS 27.3, 2026-11-25, and the Linux names are a claim not
-measured there). A piece the guard can't spell, glued onto a protected
+measured there). A symbolic link followed by `..` is walked the way the
+kernel walks it, the link resolved before the `..` above it (#665), so
+`cp evil L/../hooks.json` with `L -> hooks/scripts` on disk is read as
+`hooks/hooks.json` and refused, not collapsed to the project root as text —
+for a link already on disk and for one the same line makes
+(`ln -s hooks/scripts LL && cp evil LL/../hooks.json`); asserted by
+`harnessguard-symlinks.test.ts`, where every writer crossed with each
+symlink-plus-`..` layout is run in real bash against stand-ins (measured on
+macOS 27.3, 2026-11-30). A piece the guard can't spell, glued onto a protected
 name, is compared by what the name could become (#655):
 `.claude/settings.json$(true)` and `.mcp$(true).json` are the settings
 file and the MCP config once bash has run the substitution, so a

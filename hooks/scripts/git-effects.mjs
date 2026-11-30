@@ -596,6 +596,12 @@ export function readArgs(args, { short = "", longs = [], valued = [], alias = {}
   };
   for (let k = 0; k < args.length; k++) {
     const a = args[k];
+    // git stops reading options at a bare `--` or at `--end-of-options` (git
+    // 2.24+); every word after it is an operand, not a flag (#666)
+    if (a === "--" || a === "--end-of-options") {
+      for (const w of args.slice(k + 1)) { words.push(w); own.push(w); }
+      break;
+    }
     if (a.startsWith("--")) {
       const eq = a.indexOf("=");
       const name = eq < 0 ? a : a.slice(0, eq);
@@ -749,8 +755,11 @@ export const pushWild = (inv) => pushArgs(inv).own.find((w) => inv.wild?.has(w) 
  * A git command's words (from `git` on, wrappers already peeled) as an
  * invocation: the -C directories in order, the -c and --config-env values,
  * --git-dir / --work-tree / --bare / --exec-path=DIR as `opts`, the subcommand, its args (cut
- * at a bare `--`), and the paths past that `--`, which are paths, not flags
- * -- `git checkout -- .` (#264). An inline `-c alias.<name>=<value>` naming
+ * at a bare `--` or at `--end-of-options`, whichever comes first), and the
+ * operands past that marker, which are operands, not flags -- `git checkout
+ * -- .` (#264), and `git clean -fdx --end-of-options -n` where git reads `-n`
+ * as a pathspec, not a dry run (git 2.24+, #666; readArgs stops at the same
+ * two markers). An inline `-c alias.<name>=<value>` naming
  * the subcommand is expanded in place (#430, resolveAlias), so `sub` is
  * what git runs and `alias` the name typed; `aliases: false` leaves it,
  * for the expansion's own re-parse. With `env`, a lookup from a variable's
@@ -793,7 +802,9 @@ export function parseInvocation(words, { aliases = true, env } = {}) {
     i += GIT_VALUE_OPTS.has(w) ? 2 : 1;
   }
   const rest = words.slice(i + 1);
-  const dashes = rest.indexOf("--");
+  // git ends options at a bare `--` or at `--end-of-options`, whichever comes
+  // first (git 2.24+); the words past it are operands, not flags (#666)
+  const dashes = rest.findIndex((w) => w === "--" || w === "--end-of-options");
   const inv = {
     dirs, configs, configEnvs, unread, opts,
     sub: words[i] ?? "",

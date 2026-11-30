@@ -104,7 +104,14 @@
  *   refuses the same keys with OWNER_ONLY (config.test.ts "owner-only").
  *
  *   A path is judged by its text, and its real path where it exists, so
- *   another name the system gives the same file is placed first (#656).
+ *   another name the system gives the same file is placed first (#656). The
+ *   real path is walked the way the kernel walks it (#665): each symbolic link
+ *   is followed before the `..` above it, so `L/../hooks.json` with `L ->
+ *   hooks/scripts` on disk is read as hooks/hooks.json, not collapsed to the
+ *   project root as text -- for a link on disk (spellings, via canonical) and
+ *   for one this line makes (reached, matched on the uncollapsed path). The
+ *   "as written" spelling still collapses `..` lexically, so a protected name
+ *   typed straight still catches even when a link points it elsewhere.
  *   Refused as a write target, and as the folder a later write is judged
  *   from (cd, pushd, env -C, git -C, a find start), for every writer and for
  *   the file tools' file_path: a name the system resolves by something
@@ -127,14 +134,16 @@
  *   file; `/.file/id=` and a path below `/dev/fd/N` do not, and are refused
  *   all the same. A claim about Linux, dated 2026-11-25 and not measured
  *   (no Linux where this was written): `/proc/self/cwd`, `/proc/self/root`
- *   and a path below `/proc/self/fd/N` reach one. Not seen, dated 2026-11-25
- *   (#656; the descriptor shape pinned there under "Not seen"): another mount of the project's
- *   volume, a bind mount, or any alias on disk that is no symbolic link and
- *   is none of the names above -- the guard compares names, never device and
- *   inode numbers; and on Linux a descriptor opened on a protected file for
- *   reading and written through its `/dev/fd/N`, `/dev/stdin` or
- *   `/proc/self/fd/N` name, which reopens the file there (macOS answers
- *   "Permission denied", measured).
+ *   and a path below `/proc/self/fd/N` reach one. A symbolic link IS walked
+ *   now, with or without a `..` after it (#665), so it is no longer the gap
+ *   it was. Not seen, dated 2026-11-30 (#656, #665; the descriptor shape
+ *   pinned under "Not seen"): another mount of the project's volume, a bind
+ *   mount, or any alias on disk that is no symbolic link and is none of the
+ *   names above -- the guard compares names, never device and inode numbers,
+ *   and only a symbolic link is one it can walk; and on Linux a descriptor
+ *   opened on a protected file for reading and written through its
+ *   `/dev/fd/N`, `/dev/stdin` or `/proc/self/fd/N` name, which reopens the
+ *   file there (macOS answers "Permission denied", measured).
  *
  *   Bash: read as a shell reads it (shell-words.mjs, #270) for what it
  *   WRITES -- redirects and the operands of commands that change files,
@@ -1050,7 +1059,20 @@
  *   reading of the tree (#585): git am lays it from the top; git apply does
  *   too inside the tree, and writes relative to where it stands when that is
  *   outside it -- in git's own folder, where it has no tree, or beside a tree
- *   the line names (claims about git 2.56.1, measured 2026-11-17). The cost,
+ *   the line names (claims about git 2.56.1, measured 2026-11-17).
+ *   Every git reader stops reading options at a bare `--` or at
+ *   `--end-of-options`, the way git 2.24+ does (#666): a word after the marker
+ *   is an operand, so `git clean -fdx --end-of-options -n src` is a real forced
+ *   clean (`-n` is a pathspec, not a dry run) and a patch named `--check`,
+ *   `--stat`, `--numstat` or `--summary` after the marker is judged by its
+ *   content, not read as the check-only flag. Asserted:
+ *   harnessguard-endofoptions.test.ts, where real git 2.56.1 is measured.
+ *   A flag and its `--no-` form are read last-wins, git's unique-prefix
+ *   abbreviation included (#667): `git apply --check --no-check` and `--check
+ *   --no-ch` apply the patch (the check is cancelled), and `checkout-index
+ *   --temp --no-temp` writes the real path, so each is judged, not waved
+ *   through on the earlier form. Asserted: harnessguard-negation.test.ts,
+ *   against real git 2.56.1. The cost,
  *   measured 2026-11-17 by replaying the 9,761 distinct Bash lines this
  *   project's sessions ran (3,079 of them naming git) through the guard
  *   before and after, and 210 everyday git lines written for the measure (a
@@ -1918,10 +1940,20 @@ function canonical(abs) {
   }
 }
 
-/** Both spellings of a folder, deduped. */
+/**
+ * Both spellings of a path, deduped: the path as written (`..` collapsed as
+ * text, symbolic links kept), and its real path -- each symbolic link walked
+ * before the `..` above it, the way the kernel does (#665). canonical walks the
+ * UNcollapsed `dir`, since resolve() would collapse `L/..` to the folder above
+ * L as text and lose the link, so `L/../hooks.json` with `L -> hooks/scripts`
+ * on disk comes back hooks/hooks.json. A claim about macOS, measured 2026-11-30
+ * on 27.3 (harnessguard-symlinks.test.ts): the real path bash writes through
+ * matches this walk for a pre-existing link, a chain, an absolute target and a
+ * nested link.
+ */
 function spellings(dir) {
   const abs = resolve(dir);
-  const real = canonical(abs);
+  const real = canonical(isAbsolute(dir) ? dir : abs);
   return real === abs ? [abs] : [abs, real];
 }
 
@@ -1968,10 +2000,14 @@ function resolveIn(dir, raw) {
     if (/^~\+(?=\/|$)/.test(raw)) raw = `.${raw.slice(2)}`;
     else if (TILDE_NAME.test(raw) && tildeExpands(raw)) return join(NOWHERE, raw.slice(1));
   }
-  if (isAbsolute(raw)) return resolve(raw);
-  const abs = resolve(dir, raw);
-  // `..` never climbs out of a folder the guard lost track of
-  return isLost(dir) && !isLost(abs) ? LOST : abs;
+  // The path is left UNcollapsed so spellings can walk each symbolic link
+  // before the `..` above it (#665), rather than collapse `L/..` as text and
+  // lose the link; the "as written" spelling is still resolve()'s lexical one.
+  if (isAbsolute(raw)) return raw;
+  const abs = `${dir}${sep}${raw}`;
+  // `..` never climbs out of a folder the guard lost track of -- judged on the
+  // collapsed form, which is where a climb out of it shows
+  return isLost(dir) && !isLost(resolve(abs)) ? LOST : abs;
 }
 
 /** True when a path component is `name`, letter case aside, or a pattern or a glued piece the shell could expand to it. */
@@ -3073,13 +3109,20 @@ function globRule(abs, mode) {
  * link counts for every write the call reads, wherever it sits on the line,
  * the way a cd does (#258); a chain is followed link by link, a pattern in
  * the path is matched against the link's name, and LOST comes back for a
- * link whose target the guard couldn't read. `maker` is the mark of the
- * command whose own words are being judged: the links it makes are skipped.
+ * link whose target the guard couldn't read. A `..` after the link's name is
+ * applied to the target, not collapsed away before the name is matched (#665),
+ * so `ln -s hooks/scripts LL && cp x LL/../hooks.json` is read as
+ * hooks/hooks.json. `maker` is the mark of the command whose own words are
+ * being judged: the links it makes are skipped.
  */
 function reached(abs, maker) {
   const seen = new Set(placings(abs));
   if (!LINKS.length) return [...seen];
-  const queue = [...seen];
+  // The UNcollapsed `abs` is matched against the links too, so a link's name is
+  // seen before a `..` above it collapses it away (#665): `ln -s hooks/scripts
+  // LL && cp x LL/../hooks.json` is matched as LL, then the `..` applied to the
+  // target. Only the substituted results (placings, collapsed) enter `seen`.
+  const queue = [...new Set([...seen, abs])];
   for (let k = 0; k < queue.length && seen.size <= MAX_LINKED; k++) {
     const at = queue[k].split(sep).filter(Boolean);
     for (const link of LINKS) {
@@ -3219,7 +3262,8 @@ function parseOpts(args, spec = {}) {
   const operands = [];
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
-    if (a === "--") { operands.push(...args.slice(i + 1)); break; }
+    // git ends options at a bare `--` or at `--end-of-options` (#666)
+    if (a === "--" || a === "--end-of-options") { operands.push(...args.slice(i + 1)); break; }
     if (a.startsWith("--")) {
       const eq = a.indexOf("=");
       const name = eq < 0 ? a : a.slice(0, eq);
@@ -3249,14 +3293,30 @@ function optValue(opts, ...names) {
   return v;
 }
 
-/** True when any of these option names was given. */
+/**
+ * True when one of these option names is in effect, honouring the LAST of a
+ * flag and its `--no-` form (#667), with git's unique-prefix abbreviation:
+ * `--check --no-check` and `--check --no-ch` are off, `--no-check --check` on.
+ * A long name matches a shorter spelling that is a prefix of it (`--che` is
+ * `--check`); `--no-<abbrev>` cancels the name whose body it prefixes. A short
+ * `-x` matches only itself. A later `--no-` that the guard recognizes wins,
+ * since a missed cancel would read a destructive line as safe.
+ */
 function hasOpt(opts, ...names) {
-  return opts.some((o) => names.includes(o.name));
+  let on = false;
+  for (const o of opts) {
+    const neg = o.name.startsWith("--no-");
+    const body = neg ? `--${o.name.slice(5)}` : o.name;
+    const hit = names.some((n) => n === o.name
+      || (n.startsWith("--") && body.startsWith("--") && body.length > 2 && n.startsWith(body)));
+    if (hit) on = !neg;
+  }
+  return on;
 }
 
-/** Plain operands: every word that isn't a flag, and everything after `--`. */
+/** Plain operands: every word that isn't a flag, and everything after `--` or `--end-of-options` (#666). */
 function plain(args) {
-  const k = args.indexOf("--");
+  const k = args.findIndex((a) => a === "--" || a === "--end-of-options");
   const head = (k < 0 ? args : args.slice(0, k)).filter((a) => !a.startsWith("-"));
   return k < 0 ? head : head.concat(args.slice(k + 1));
 }
@@ -3632,7 +3692,8 @@ function holdersUnder(start) {
 function walkHit(spec, dir, mode = "write") {
   // `find ~/.cairn` walks the home folder (#263); a start that is a link the line makes walks its target (#546)
   const starts = spec.starts.flatMap((s) => {
-    const marked = resolveIn(dir, markHoles(expandVars(s)));
+    // a find start is judged by its text here, so the `..` is collapsed as before (#665 walks write targets, not find starts)
+    const marked = resolve(resolveIn(dir, markHoles(expandVars(s))));
     // #655 -- a start with a piece glued onto its name walks the folder that name is with the piece empty
     const typed = glued(marked) ? unholed(marked) : marked;
     // #656 -- and one under the data volume's mount walks the folder it is
@@ -3970,10 +4031,10 @@ function patchTargets(args, seg, ctx, add) {
 /**
  * A git subcommand's words with each shortened long option spelled out, the
  * way git's parser reads one (#600): `--dir=hooks` is `--directory=hooks`.
- * Only the names in `longs` are spelled out, up to a `--`.
+ * Only the names in `longs` are spelled out, up to a `--` or `--end-of-options` (#666).
  */
 function fullNames(args, longs) {
-  const k = args.indexOf("--");
+  const k = args.findIndex((a) => a === "--" || a === "--end-of-options");
   return args.map((a, i) => {
     if ((k >= 0 && i >= k) || !a.startsWith("--") || a.length < 3) return a;
     const eq = a.indexOf("=");
@@ -4148,7 +4209,7 @@ function optionWrites(args, own, after) {
   };
   let taken = false; // the word before this one was an option that may take it
   for (const a of args) {
-    if (a === "--") break;
+    if (a === "--" || a === "--end-of-options") break; // git ends options here (#666)
     if (a === "-" || !a.startsWith("-")) {
       if (taken && after) value(a);
       taken = false;
@@ -4610,7 +4671,9 @@ function writeTrees(inv, dir, ctx) {
   const own = [gitRoot(dir), ...ROOTS, ...PROJECTS.flatMap(gitWorktrees)].flatMap((d) => spellings(d));
   // a folder git merely stands in, inside its own, is no tree the line named
   const stood = treeless ? spellings(dir) : [];
-  return { tops, named: tops.filter((t) => isLost(t) || ![...own, ...stood].some((o) => same(o, t))) };
+  // a tree is "own" when any spelling of it is -- `--work-tree=.` is `${dir}/.`
+  // now resolveIn keeps `..` uncollapsed (#665), so compare by spellings, not text
+  return { tops, named: tops.filter((t) => isLost(t) || !spellings(t).some((ts) => [...own, ...stood].some((o) => same(o, ts)))) };
 }
 
 /** True for a word the shell works out as the line runs, a substitution or a name the line set from one (#506). */
@@ -6155,7 +6218,8 @@ function spellKnown(word, vars, here) {
 function headReaches(target, dir) {
   const head = literalHead(target);
   if (!head) return false;
-  const folder = resolveIn(dir, head);
+  // judged by text here (#524); the `..` is collapsed as before, not walked (#665)
+  const folder = resolve(resolveIn(dir, head));
   if (isLost(folder) || TEMP_ROOT.test(folder)) return false;
   // a zone counts on its own only outside the roots: one under a project is that project's
   ANCHORS ??= [...ROOTS, ...HOMES, ...ZONES.map((z) => z.dir).filter((d) => ![...ROOTS, ...HOMES].some((a) => holds(a, d)))];
