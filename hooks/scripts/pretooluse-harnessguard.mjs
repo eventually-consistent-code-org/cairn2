@@ -836,7 +836,7 @@
  *   `bash -c 'cp f hooks/x $1'`) -- and one it can't follow is lost as a
  *   write's target; a glob on a line that turns nullglob on is read as typed
  *   and as gone. Asserted, against bash 3.2 and 5.3 with stand-in writers and
- *   seeded lines: guards-vanish.test.ts. Not seen, dated 2026-11-23 (#642,
+ *   seeded lines: guards-vanish.test.ts. Since #654 (wave 14) the reader names no such road: it proves a word leaves at least one word and reads anything unproven both ways, there and gone. Not seen, dated 2026-11-23 (#642,
  *   pinned there under "Not seen"): nullglob from a file the line sources or
  *   from the session, and a glob a variable the line never assigned brings.
  *
