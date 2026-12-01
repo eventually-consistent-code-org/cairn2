@@ -1217,6 +1217,50 @@ function carriedValues(args, { longs = [], letter = "", valued = "", joined = fa
   return out;
 }
 
+// `git config`'s value-taking options (so the key is found past them), the
+// words that only read, the ones that take a key away or rename a section, and
+// the 2.46+ subcommand that saves a value (#629). Kept beside the harness
+// guard's GIT_CONFIG tables, which read the same forms.
+const CONFIG_VALUE_OPTS = new Set(["--file", "--blob", "--type", "--default", "--get-color", "--comment", "--value", "--url"]);
+const CONFIG_READS = new Set(["--get", "--get-all", "--get-regexp", "--get-urlmatch", "--get-color",
+  "--get-colorbool", "-l", "--list", "-e", "--edit", "get", "list", "edit"]);
+const CONFIG_UNSET_SECTION = new Set(["--unset", "--unset-all", "unset", "--remove-section", "--rename-section",
+  "remove-section", "rename-section"]);
+
+/**
+ * The command a `git config` call saves under a program-naming key (#629), or
+ * undefined. The run guard reads a saved COMMAND_KEYS (or foreign-section)
+ * value the way it reads an inline `-c core.pager=...`, since a value that
+ * destroys work fires at the next ordinary git command, not at the `git config`
+ * that saved it. git stops reading options at the key and takes the next word
+ * as the value whatever it begins with (#658, measured git 2.56.1); a read, an
+ * unset or a section rename carries no command to run.
+ */
+export function savedConfigCommand(inv) {
+  if (inv.sub !== "config") return undefined;
+  const words = inv.paths.length ? [...inv.args, ...inv.paths] : [...inv.args];
+  let i = 0;
+  // leading options end at the first operand -- git's parse-options STOP_AT_NON_OPTION
+  for (; i < words.length; i++) {
+    const a = words[i];
+    if (a === "--" || a === "--end-of-options") { i++; break; }
+    if (a.startsWith("-") && a.length > 1) {
+      if (a.startsWith("--")) {
+        const name = a.includes("=") ? a.slice(0, a.indexOf("=")) : a;
+        if (CONFIG_READS.has(name) || CONFIG_UNSET_SECTION.has(name)) return undefined;
+        if (!a.includes("=") && CONFIG_VALUE_OPTS.has(name)) i++; // -f/--file and kin consume their value
+      } else if (a === "-f") i++;
+      continue;
+    }
+    break;
+  }
+  const rest = words.slice(i);
+  if (CONFIG_READS.has(rest[0]) || CONFIG_UNSET_SECTION.has(rest[0])) return undefined;
+  const [key, value] = rest[0] === "set" ? [rest[1], rest[2]] : [rest[0], rest[1]];
+  if (key === undefined || value === undefined || !readAsCommand(key)) return undefined;
+  return value.replace(/^!/, "");
+}
+
 /**
  * Every command line one invocation carries (#586), each { line } for a
  * value git hands a shell, or { words, top } for a command given word by
@@ -1248,6 +1292,9 @@ export function carriedCommands(inv) {
     const eq = c.indexOf("=");
     if (eq > 0 && readAsCommand(c.slice(0, eq))) out.push({ line: c.slice(eq + 1).replace(/^!/, "") });
   }
+  // #629 -- a command key's value saved with `git config` is read like an inline one
+  const saved = savedConfigCommand(inv);
+  if (saved !== undefined) out.push({ line: saved });
   // #632, #633 -- the command an ext:: address names, wherever the invocation
   // spells one: as the transport splits it, and as typed, the reading before #632
   const lines = new Set();

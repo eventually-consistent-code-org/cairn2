@@ -442,14 +442,24 @@
  *   inline and saved, to both guards (git-effects.mjs inlineAlias,
  *   resolveAlias). What both stand on is measured by the test each run.
  *
- *   Not seen, dated 2026-11-18 (#618, by the decision of #506; pinned by
- *   harnessguard-configkeys.test.ts "Not seen (#618)"): a command-carrying
- *   or file-naming key in text written into a git config file -- only the
- *   pointer words are read there (#465, #617), since judging every
- *   `editor =` line would refuse daily configuration; and a key in one of
- *   git's own sections that its list does not print and no documentation
- *   read so far names. A key in any other section is another tool's, and
- *   its value is read as a command line (#635).
+ *   Read into a git config file as text (#624): a raw write into such a file
+ *   -- `printf '[core]\n\tpager = CMD\n' >> .git/config`, or a file tool's
+ *   content -- is read the way `git config <key> <value>` is, each
+ *   assignment's value judged as a command line, and refused when it would
+ *   write a protected file. An everyday `editor = vim` or `pager = less`
+ *   writes nothing and passes. Asserted: harnessguard-configkeys.test.ts
+ *   "(#624)".
+ *
+ *   Not seen, dated 2026-11-30 (#624, #618, by the decision of #506; pinned by
+ *   harnessguard-configkeys.test.ts "Not seen (#618)"): in text written into a
+ *   git config file, a value that names a program to run without spelling a
+ *   write, a pointer or hook section the raw text does not spell -- only the
+ *   pointer words are read there (#465, #617), since judging every `editor =`
+ *   line would refuse daily configuration -- and a program key
+ *   (remote.<name>.vcs, a tool's .path), which the `git config` command form
+ *   judges (#626, #627); and a key in one of git's own sections that its list
+ *   does not print and no documentation read so far names. A key in any other
+ *   section is another tool's, and its value is read as a command line (#635).
  *
  *   A remote address that runs a command (#632, #633): git's ext transport
  *   runs the program an address names, `ext::<command> <arguments>`, and
@@ -1164,7 +1174,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   ARG_SAFE, MAX_NEST, RUNNER_HOPS, SHELLS, UNREADABLE, WRAPPERS, assignVars, braceExpand, evalCommandString, expandAssigned, freshGuess, holdsBraceList, leftOpen, lineVars, literalHead,
@@ -1320,6 +1330,17 @@ const HOOKS_POINTER_WORDS = /hookspath|include/;
 const WORK_TREE_KEY = "core.worktree";
 const WORK_TREE_WHAT = "the folder git writes its working tree into (core.worktree)";
 const WORK_TREE_WORDS = /core\.worktree|worktree\s*=/;
+// #627 -- the keys that name a program git runs for a tool, by path: difftool,
+// mergetool, browser and man each run the executable their <tool>.path names.
+// The value is a program, not a command line the guard can read as inert, so
+// setting one is refused (the inversion: only unset/empty is proven safe).
+const PROGRAM_PATH_KEY = /^(?:difftool|mergetool|browser|man)\..+\.path$/i;
+const PROGRAM_PATH_WHAT = "a program git runs for a tool (difftool/mergetool/browser/man.<tool>.path)";
+// #626 -- remote.<name>.vcs makes git run git-remote-<value> from PATH; a value
+// naming a helper that runs a program (ext, or any git does not ship) is refused,
+// the same inversion remoteAddresses draws for a <helper>:: address.
+const VCS_KEY = /^remote\..+\.vcs$/i;
+const VCS_WHAT = "the helper program git runs for a remote (remote.<name>.vcs names git-remote-<value>)";
 // #596 -- the variable that names the folder git finds its own programs in
 // (`--exec-path=DIR` is the option), what a refusal calls it, and the one
 // value the shell computes that the guard can still vouch for: the installed
@@ -1865,6 +1886,10 @@ const LIST_CAP = 500;
 // PROJECTS is the roots as lib.mjs names them, the shell's own first (#510).
 let PROJECTS = [];
 let ROOTS = [];
+// #551 -- the cairn.json of the workspace member the focus resolves this session
+// to, when launched at a workspace root; the server reads it as the active
+// project, so its owner-only keys are the owner's too. Set per payload.
+let FOCUS_CONFIGS = [];
 let HOMES = [];
 // Protected places outside the project (#263, #267), each { dir, what,
 // tree, carve }: `tree` protects everything under dir, else only the
@@ -2798,6 +2823,16 @@ function gitConfigFiles() {
   return [...new Set(files.flatMap((f) => spellings(f)))];
 }
 
+// #624 -- the git config file paths, asked once per call, for reading a raw write
+// into one as config text (separate from GIT_CONFIGS, which is populated only when
+// the call spells a pointer and refuses the write outright).
+let GIT_CONFIG_PATH_SET = null;
+/** True when `abs` is a git config file in any spelling -- a file git reads config from. */
+function isGitConfigFile(abs) {
+  GIT_CONFIG_PATH_SET ??= new Set(GIT_CONFIGS.length ? GIT_CONFIGS : gitConfigFiles());
+  return spellings(abs).some((p) => GIT_CONFIG_PATH_SET.has(p));
+}
+
 /**
  * Every protected script, as { path, what } -- what the settings run
  * (#312), then what the MCP configs launch (#314) -- and every folder an
@@ -3173,7 +3208,78 @@ function judge(abs, mode, literal = false, maker = undefined) {
 
 /** True when `abs` is the project's cairn.json, in any spelling, letter case aside (#295). */
 function isProjectConfig(abs) {
-  return spellings(abs).some((p) => ROOTS.some((root) => same(p, join(root, "cairn.json"))));
+  const ps = spellings(abs);
+  if (ps.some((p) => ROOTS.some((root) => same(p, join(root, "cairn.json"))))) return true;
+  // #551 -- or the focused workspace member's cairn.json, the server's active project
+  return ps.some((p) => FOCUS_CONFIGS.some((cfg) => same(p, cfg)));
+}
+
+// #551 -- the workspace resolution the server does in server/src/workspace/context.ts,
+// read by the guard from the same files on disk (hooks import no server code, #391):
+// a session launched at a workspace root with a focus set has its project resolved to
+// the focused member, so that member's cairn.json is owner-only too. A session inside a
+// member of its own keeps its own project, and the focus is not its business.
+const WORKSPACE_FILE = "cairn-workspace.json";
+
+/** `dir` is `parent` or inside it, segment-wise (never a string prefix) -- context.ts `within`. */
+function withinDir(parent, dir) {
+  const rel = relative(parent, dir);
+  return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+/** A path with its links resolved, or as spelled when it cannot be read -- context.ts `real`. */
+function realDir(path) {
+  try { return realpathSync.native(path); } catch { return path; }
+}
+
+/**
+ * The cairn.json the server would treat as this session's active project when a
+ * workspace focus resolves it to a member (#551), or null -- mirrors
+ * context.ts resolveProject. Launched from `launchDir`: walk up for the
+ * workspace file; a focus that names a configured member, where the session
+ * claims no project of its own (ownsSession), resolves to that member.
+ */
+function focusedConfig(launchDir) {
+  let dir = resolve(launchDir);
+  let path;
+  for (;;) {
+    const p = join(dir, WORKSPACE_FILE);
+    if (existsSync(p)) { path = p; break; }
+    const parent = dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
+  }
+  const root = dir;
+  let obj;
+  try { obj = JSON.parse(readFileSync(path, "utf8")); } catch { return null; }
+  if (!obj || typeof obj !== "object" || typeof obj.workspace !== "string" || !Array.isArray(obj.members)) return null;
+  const members = [];
+  for (const raw of obj.members) {
+    if (!raw || typeof raw !== "object" || typeof raw.name !== "string" || typeof raw.path !== "string") return null;
+    const absPath = resolve(root, raw.path);
+    members.push({ name: raw.name, path: raw.path, absPath, configured: existsSync(join(absPath, "cairn.json")) });
+  }
+  let focus = null;
+  try { const f = JSON.parse(readFileSync(join(root, ".cairn", "basecamp", "focus.json"), "utf8")); focus = typeof f?.focus === "string" ? f.focus : null; } catch { /* no focus file */ }
+  if (focus === null) return null;
+  // ownsSession: the launch dir already has a project of its own, so the focus is not its business
+  const inside = (p) => withinDir(p, resolve(launchDir)) || withinDir(realDir(p), realDir(launchDir));
+  const claims = (m) => m.configured || (m.absPath !== root && withinDir(root, m.absPath));
+  if (members.some((m) => claims(m) && inside(m.absPath))) return null;
+  for (let d = resolve(launchDir); d !== root && withinDir(root, d); d = dirname(d)) {
+    if (existsSync(join(d, "cairn.json"))) return null;
+  }
+  const member = members.find((m) => m.name === focus);
+  return member && member.configured ? join(member.absPath, "cairn.json") : null;
+}
+
+/** The focused-member cairn.json paths to protect this call (#551), across the session's roots. */
+function focusConfigs() {
+  const out = new Set();
+  for (const launch of new Set([PROJECTS[0], ...ROOTS].filter(Boolean))) {
+    try { const cfg = focusedConfig(launch); if (cfg) out.add(cfg); } catch { /* malformed: the server surfaces it; add nothing */ }
+  }
+  return [...out];
 }
 
 /**
@@ -3183,9 +3289,35 @@ function isProjectConfig(abs) {
  * it sets, never which value, so the word is the judgment.
  */
 function ownerKeyInText(text) {
-  const t = fold(String(text ?? "").replace(/\\u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16))));
+  // #281 a JSON \u escape, #550 a printf/echo C escape (\xNN, \NNN octal): decode so a
+  // key hidden behind one is spelled. Used only to find a key leaf, never to rebuild bytes.
+  const decoded = String(text ?? "")
+    .replace(/\\u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16)))
+    .replace(/\\x([0-9a-fA-F]{1,2})/g, (_, h) => String.fromCharCode(parseInt(h, 16)))
+    .replace(/\\([0-7]{1,3})/g, (_, o) => String.fromCharCode(parseInt(o, 8)));
+  const t = fold(decoded);
   for (const [key, leaf] of OWNER_LEAVES) if (new RegExp(`(?<![a-z0-9_])${leaf}(?![a-z0-9_])`).test(t)) return key;
   return null;
+}
+
+/**
+ * One Bash line as the shell reads it (#550): every segment's words spelled
+ * through the same reader the targets came from -- quotes joined, the variables
+ * the line set filled in -- so a key split across quotes (`rer''un`) or built
+ * from two variables ($A$B) is spelled for the owner-key search. Fails open to
+ * the empty string: this only ADDS to the raw-line search, never replaces it.
+ */
+function shellSpelled(line) {
+  try {
+    const segs = shellSegments(line, READ);
+    let vars = seedVars(segs, new Map(), SPELL);
+    const words = [];
+    for (let k = 0; k < segs.length; k++) {
+      for (const { words: ws } of spellWords(segs[k], vars, SPELL)) words.push(...ws);
+      vars = lineVars(segs[k], vars, SPELL);
+    }
+    return words.join(" ");
+  } catch { return ""; }
 }
 
 /** Every value a config holds at a dotted key, `*` matching one segment, as [path, value] (#281); a null or absent key is none. */
@@ -3241,10 +3373,15 @@ function ownerHit(raw, changed, text) {
 
 /** The hit for a shell line that writes cairn.json and spells an owner-only key (#281), or null -- a removal restores the defaults. */
 function ownerLineHit(targets, text) {
-  // #655 -- and cairn.json with a piece glued onto its name, which is cairn.json once the shell has filled it in
-  const gluedOn = (abs) => glued(abs) && spellings(abs).some((p) => ROOTS.some((root) => couldBe(p, join(root, "cairn.json"))));
-  const t = targets.find((x) => x.abs && x.mode === "write" && !HAS_STANDIN.test(x.abs) && (isProjectConfig(x.abs) || gluedOn(x.abs)));
-  return t ? ownerHit(t.raw, undefined, text) : null;
+  // #655 -- cairn.json with a piece glued onto its name, #550 -- a glob target
+  // (cairn.jso?): both are cairn.json once the shell has filled them in.
+  const couldBeConfig = (abs) => spellings(abs).some((p) => ROOTS.some((root) => couldBe(p, join(root, "cairn.json"))));
+  const t = targets.find((x) => x.abs && x.mode === "write"
+    && (isProjectConfig(x.abs) || ((glued(x.abs) || HAS_STANDIN.test(x.abs)) && couldBeConfig(x.abs))));
+  if (!t) return null;
+  // #550 -- read the key off the raw line (a JSON/C escape ownerKeyInText decodes)
+  // and off the line as the shell reads it (quotes joined, variables filled)
+  return ownerHit(t.raw, undefined, text) ?? ownerHit(t.raw, undefined, shellSpelled(text));
 }
 
 // Reading commands
@@ -4296,10 +4433,20 @@ function gitConfigTargets(rest, seg, ctx, add, out) {
   const section = flagged(GIT_CONFIG_SECTIONS) || GIT_CONFIG_SECTIONS.has(sub);
   const writes = section || flagged(GIT_CONFIG_WRITES) || GIT_CONFIG_WRITES.has(sub);
   const keyed = GIT_CONFIG_WRITES.has(sub) || GIT_CONFIG_SECTIONS.has(sub) ? operands.slice(1) : operands;
+  // #658 -- git takes the word after the key as its value even when it begins with a
+  // dash (`git config core.hooksPath -x` saves -x, `help.autocorrect -1` saves -1, `set`
+  // and `--add` the same: measured, git 2.56.1), where the option reader above took it
+  // for a flag and dropped it from the operands. In a value-taking form (not a read,
+  // unset or section) the value is keyed[1] when it is a plain word, else that dashed
+  // word that follows the key in the stream. git stops reading options at the key
+  // (parse-options STOP_AT_NON_OPTION), so nothing after it is a flag.
+  const taking = flagged(GIT_CONFIG_UNSETS) || GIT_CONFIG_UNSETS.has(sub) || section;
+  const after = keyed[0] === undefined ? undefined : words[words.lastIndexOf(keyed[0]) + 1];
+  const value = keyed[1] ?? (!taking && after !== undefined && after.startsWith("-") ? after : undefined);
   // #601 -- the file a write is pointed at is a file git writes: -f and --file,
   // in one word or two, opened from where git stands. A read of it passes above
   // and below, as a read of any file does.
-  if (writes || keyed.length >= 2) {
+  if (writes || keyed.length >= 2 || value !== undefined) {
     for (const o of opts) if ((o.name === "-f" || o.name === "--file") && o.value !== null) add(o.value, "write", ctx.dir);
   }
   const streamed = words.find((a) => STANDINS.some((m) => a.includes(m)));
@@ -4308,17 +4455,13 @@ function gitConfigTargets(rest, seg, ctx, add, out) {
     return;
   }
   // #657 -- saved, the switch that makes git run its guess at a mistyped command: any value off the
-  // short list measured to run nothing, in any scope or file. Read ahead of the legacy rule below,
-  // since git takes the word after a key as its value even when it starts with a dash (`git config
-  // help.autocorrect -1` saves -1: measured, git 2.56.1), which the option reading above took for a flag.
-  const taking = flagged(GIT_CONFIG_UNSETS) || GIT_CONFIG_UNSETS.has(sub) || section;
+  // short list measured to run nothing, in any scope or file. Read ahead of the legacy rule below.
   if (!taking && keyed[0] !== undefined && could(keyed[0], AUTOCORRECT_KEY)) {
-    const after = words[words.lastIndexOf(keyed[0]) + 1];
-    const value = keyed[1] ?? (after !== undefined && after.startsWith("-") ? after : undefined);
     if (value !== undefined && autocorrectRuns(value)) out.push({ raw: `${keyed[0]} (a git config key)`, what: AUTOCORRECT_WHAT });
   }
-  // the legacy form writes only with a value after the key; alone, the key is read
-  if (!writes && keyed.length < 2) return;
+  // the legacy form writes only with a value after the key (keyed[1], or a dashed value, #658);
+  // alone, the key is read
+  if (!writes && value === undefined) return;
   const key = keyed[0];
   if (key === undefined) return;
   // #506 -- a key the shell computes is any key; saving an alias is judged as
@@ -4327,26 +4470,26 @@ function gitConfigTargets(rest, seg, ctx, add, out) {
     out.push({ raw: `${key} (a git config key the guard can't read)`, what: HOOKS_PATH_WHAT });
     return;
   }
-  if (fold(key).startsWith("alias.") && keyed[1] !== undefined) {
-    if (keyed[1].startsWith("!")) out.push(...shellAliasTargets(keyed[1].slice(1), ctx.dir, ctx));
-    else gitTargets(aliasWords(keyed[1]), seg, ctx, add, out);
+  if (fold(key).startsWith("alias.") && value !== undefined) {
+    if (value.startsWith("!")) out.push(...shellAliasTargets(value.slice(1), ctx.dir, ctx));
+    else gitTargets(aliasWords(value), seg, ctx, add, out);
   }
   // #586 -- a key whose value git runs as a command, saved: judged as that command, the way a saved alias is
   // #635 -- and a key in a section that is not git's own: another tool's, read the same way
-  if (readAsCommand(key) && keyed[1] !== undefined && !section) {
-    gather(out, shellAliasTargets(keyed[1].replace(/^!/, ""), ctx.dir, ctx));
+  if (readAsCommand(key) && value !== undefined && !section) {
+    gather(out, shellAliasTargets(value.replace(/^!/, ""), ctx.dir, ctx));
   }
   // #618 -- a key whose value names a file git writes, saved: judged as that write
-  const written = section || keyed[1] === undefined ? undefined : writtenKey(key);
-  if (written) for (const v of keyPaths(written, keyed[1])) add(v, "write", ctx.dir);
+  const written = section || value === undefined ? undefined : writtenKey(key);
+  if (written) for (const v of keyPaths(written, value)) add(v, "write", ctx.dir);
   // a section renamed onto one holds the same key under the new name
-  const onto = section && keyed[1] !== undefined ? keyed[1] : null;
+  const onto = section && value !== undefined ? value : null;
   // #632, #633 -- saved, the switch that lets git run a remote's address as a
   // command, and a url rewrite onto a transport that runs a program: the
   // command then runs at the next ordinary fetch, which names neither. Taking
   // either away (an unset, a section removed) and a value of `never` pass.
   const unsets = flagged(GIT_CONFIG_UNSETS) || GIT_CONFIG_UNSETS.has(sub);
-  const arms = !section && !unsets && keyed[1] !== undefined && EXT_ALLOW_KEYS.has(fold(key)) && armsExt(keyed[1]);
+  const arms = !section && !unsets && value !== undefined && EXT_ALLOW_KEYS.has(fold(key)) && armsExt(value);
   if (arms || (onto !== null && EXT_ALLOW_SECTIONS.has(fold(onto)))) out.push({ raw: `${key} (a git config key)`, what: EXT_ALLOW_WHAT });
   const rewrite = (k) => {
     const helper = addressHelper(urlBase(k) ?? "");
@@ -4357,6 +4500,14 @@ function gitConfigTargets(rest, seg, ctx, add, out) {
   }
   // #657 -- and a section renamed onto `help` carries the switch under its new name
   if (onto !== null && could(onto, "help")) out.push({ raw: `${key} (a git config key)`, what: AUTOCORRECT_WHAT });
+  // #626, #627 -- a key that names a program git runs, where the value is the
+  // program itself and not a command line (a tool's .path, remote.<name>.vcs):
+  // the guard cannot confirm the program is inert, so any value set refuses.
+  // Taking it away (an unset, a section removed) restores git's own default.
+  if (!section && !unsets && value !== undefined && value !== "") {
+    if (PROGRAM_PATH_KEY.test(key)) { out.push({ raw: `${key} (a git config key)`, what: PROGRAM_PATH_WHAT }); return; }
+    if (VCS_KEY.test(key) && helperRuns(value)) { out.push({ raw: `${key} (a git config key)`, what: VCS_WHAT }); return; }
+  }
   // #617 -- any key of the hook section, set, unset, removed or renamed: a
   // hook git runs from its config is defined there, so it is the hooks'
   // configuration whatever the value. Reading it passed above.
@@ -4384,6 +4535,97 @@ function gitConfigTargets(rest, seg, ctx, add, out) {
 function keyPaths(row, value) {
   const paths = row.as ? writtenPaths([`${row.as}=${value}`], []).map((x) => x.value) : value === "" ? [] : [value];
   return paths.filter((v) => !DEVICE.test(v));
+}
+
+/**
+ * The key=value assignments a git config file's text spells (#624), each
+ * [fullKey, value]: a `[section]` or `[section "sub"]` header sets the prefix
+ * (git allows `[section] key = value` on one line too), `key = value` is one
+ * assignment, a bare key is a true boolean, and a `#`/`;` comment is dropped.
+ * Enough of git's config grammar to read what a raw write would set; the bytes
+ * a hostile value could hide behind are the stated limit, as for the pointer words.
+ */
+function configAssignments(text) {
+  const out = [];
+  let section = "";
+  for (const rawLine of String(text ?? "").split(/\r?\n/)) {
+    let line = rawLine.replace(/\s+[;#].*$/, "").replace(/^[;#].*$/, "").trim();
+    if (!line) continue;
+    const sec = /^\[\s*([^\]]+?)\s*\](.*)$/.exec(line);
+    if (sec) {
+      const sub = /^([A-Za-z0-9.-]+)\s+"(.*)"$/.exec(sec[1].trim());
+      section = sub ? `${sub[1]}.${sub[2]}` : sec[1].replace(/\s+/g, "");
+      line = sec[2].trim();
+      if (!line) continue;
+    }
+    const kv = /^([A-Za-z0-9.-]+)\s*=\s*(.*)$/.exec(line);
+    const name = kv ? kv[1] : /^([A-Za-z0-9.-]+)$/.exec(line)?.[1];
+    if (!name) continue;
+    const key = section ? `${section}.${name}` : name;
+    const value = kv ? kv[2].trim().replace(/^"(.*)"$/, "$1") : "true";
+    out.push([key, value]);
+  }
+  return out;
+}
+
+/**
+ * The hit for a raw write into a git config file (#624), read the way `git
+ * config <key> <value>` is: each assignment judged through gitConfigTargets, so
+ * a command key's value is read as a command line and refused when it would
+ * write a protected file, a pointer/hook/program key is refused, and an
+ * everyday `editor = vim` writes nothing and passes. Null for no such hit.
+ */
+function configTextHit(text, dir) {
+  const ctx = { dir, vars: new Map(), assigns: [], handed: [], depth: 0 };
+  const seg = { words: [], redirects: [], heredocs: [] };
+  for (const [key, value] of configAssignments(text)) {
+    const out = [];
+    const add = (p, mode, d) => out.push({ raw: String(p), abs: resolveIn(d ?? dir, expandHome(String(p))), mode, literal: true });
+    try { gitConfigTargets([key, value], seg, ctx, add, out); } catch { continue; }
+    for (const t of out) {
+      // the ruling (#624): refused when the value would WRITE a protected file. A config-key
+      // classification gitConfigTargets pushes with its own `what` (a pointer/hook section, a
+      // program key) keeps its own route and stated limit -- POINTER_WORDS for the pointer and
+      // hook, the `git config` command form for #626/#627 -- so it is left to them here.
+      if (t.what) continue;
+      const hit = judgeTarget(t);
+      if (hit && hit.what) return hit;
+    }
+  }
+  return null;
+}
+
+/**
+ * The hit for a Bash line that writes config text into a git config file (#624):
+ * when a write target is a git config file, the text the line's printers produce
+ * (printf, echo, a heredoc body) is read as config text and judged. The bytes a
+ * value hides behind a construct the printer reader can't follow are the stated
+ * limit, as for the owner-key word search.
+ */
+function configTextBashHit(targets, line, dir) {
+  if (!targets.some((t) => t.abs && t.mode === "write" && !HAS_STANDIN.test(t.abs) && isGitConfigFile(t.abs))) return null;
+  let segs;
+  try { segs = shellSegments(line, READ); } catch { return null; }
+  if (tooDeep(segs)) return null;
+  const parts = [];
+  for (const sg of segs) {
+    try {
+      const printed = printedText(unwrap(sg.words, READ).words, sg);
+      if (printed) parts.push(...printed);
+    } catch { /* a segment the printer reader can't follow: skipped */ }
+    for (const h of sg.heredocs ?? []) if (typeof h.body === "string") parts.push(h.body);
+  }
+  return parts.length ? configTextHit(parts.join("\n"), dir) : null;
+}
+
+/** The text a file tool would leave in `abs` (#624): a Write's content, or an Edit applied; null when it can't be read. */
+function resultingText(abs, tool, input) {
+  if (tool !== "Edit") return typeof input?.content === "string" ? input.content : null;
+  let current;
+  try { current = readFileSync(abs, "utf8"); } catch { return null; }
+  const { old_string: o, new_string: n } = input ?? {};
+  if (typeof o !== "string" || typeof n !== "string" || !o || !current.includes(o)) return null;
+  return input.replace_all ? current.split(o).join(n) : current.replace(o, () => n);
 }
 
 /**
@@ -6484,6 +6726,9 @@ function lineHit(line, dir) {
     if (hit) return hit;
     if (overBudget(READ.budget)) return { deep: true };
   }
+  // #624 -- a raw write of config text into a git config file, read like git config <key> <value>
+  const cfg = configTextBashHit(targets, line, dir);
+  if (cfg) return cfg;
   // #281 -- a write onto cairn.json the guard can't run: judged by the key word it spells
   return ownerLineHit(targets, line);
 }
@@ -6613,6 +6858,8 @@ try {
   PROJECTS = projectRoots(payload);
   const projectDir = PROJECTS[0];
   ROOTS = [...new Set(PROJECTS.flatMap((p) => spellings(p)))];
+  // #551 -- the focused workspace member's cairn.json, resolved as the server does
+  FOCUS_CONFIGS = focusConfigs();
   HOMES = spellings(homedir());
   ZONES = outsideZones();
   // Relative paths resolve where the tool runs -- the payload's cwd -- not
@@ -6667,6 +6914,8 @@ try {
     // #281 -- cairn.json is ordinary work but for the owner-only keys: the
     // edit is applied in the guard's head and each key compared
     else if (abs && isProjectConfig(abs)) hit = ownerHit(p, ownerKeyChanged(abs, tool, toolInput), JSON.stringify(withoutPaths(toolInput)));
+    // #624 -- a file tool writing config text into a git config file is read the same way
+    else if (abs && isGitConfigFile(abs)) { const txt = resultingText(abs, tool, toolInput); if (txt !== null) hit = configTextHit(txt, dirname(abs)); }
   } else {
     // a path field is taken as written, never globbed: no shell expands it
     for (const { raw, mode } of mcpPaths) {

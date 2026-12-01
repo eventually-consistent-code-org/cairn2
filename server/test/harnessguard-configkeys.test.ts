@@ -123,12 +123,23 @@ const REVIEWED: Array<{ why: string; keys: string[] }> = [
   { why: "the name of a tool, whose command line is that tool's own .cmd key (RUNS)", keys: [
     "diff.guitool", "diff.tool", "merge.guitool", "merge.tool", "help.browser", "instaweb.browser", "web.browser",
   ] },
-  // the Not seen of #586: a program a carrier names without spelling its write
-  { why: "the path of a program git starts, or a helper it finds by name: no command line to read", keys: [
-    "browser.<tool>.path", "difftool.<tool>.path", "man.<tool>.path", "mergetool.<tool>.path", "remote.<name>.vcs",
-  ] },
   // a claim from git's fsmonitor documentation, dated 2026-11-17: not exercised
   { why: "a folder the fsmonitor daemon puts its socket in, under a name of git's own", keys: ["fsmonitor.socketDir"] },
+];
+
+/**
+ * Keys that name a program git runs, where the value is not a command LINE but
+ * a program by path or by suffix (#626, #627). Once the Not seen of #586 (a
+ * carrier that names a program without spelling its write), now refused: the
+ * guard cannot confirm an arbitrary program is inert, so the inversion is
+ * prove-safe-or-refuse. `.path` of a tool names the executable git runs for it;
+ * `remote.<name>.vcs` makes git run git-remote-<value> from PATH (git ran
+ * git-remote-evil on ls-remote, measured git 2.56.1). Setting one refuses;
+ * removing it restores git's default, and ordinary tool config (diff.tool, a
+ * prompt switch) names no program here.
+ */
+const PROGRAM = [
+  "browser.<tool>.path", "difftool.<tool>.path", "man.<tool>.path", "mergetool.<tool>.path", "remote.<name>.vcs",
 ];
 
 /**
@@ -237,7 +248,7 @@ async function verdicts(f: Fix, probes: Array<[string, string]>): Promise<Array<
 describe("git's own key list is walked, and every key shaped like a command or a hook is classified (#617, #618)", () => {
   const classes = new Map<string, string>();
   for (const [name, keys] of [["runs", RUNS], ["pointer", POINTER], ["writes", WRITES], ["alias", ALIAS],
-    ["reviewed", REVIEWED.flatMap((g) => g.keys)]] as Array<[string, string[]]>) {
+    ["program", PROGRAM], ["reviewed", REVIEWED.flatMap((g) => g.keys)]] as Array<[string, string[]]>) {
     for (const k of keys) classes.set(k, name);
   }
 
@@ -250,7 +261,7 @@ describe("git's own key list is walked, and every key shaped like a command or a
   });
 
   it("no key is in two classes, and every reviewed key has its reason", () => {
-    const all = [...RUNS, ...POINTER, ...WRITES, ...ALIAS, ...REVIEWED.flatMap((g) => g.keys)];
+    const all = [...RUNS, ...POINTER, ...WRITES, ...ALIAS, ...PROGRAM, ...REVIEWED.flatMap((g) => g.keys)];
     expect(all.length).toBeGreaterThan(120);
     expect(new Set(all).size).toBe(all.length);
     for (const g of REVIEWED) expect(g.why.length, g.keys[0]).toBeGreaterThan(3);
@@ -298,6 +309,34 @@ describe("git's own key list is walked, and every key shaped like a command or a
     expect(keys.length).toBeGreaterThan(80);
     const got = await verdicts(f, keys.map((k) => [HARNESSGUARD, `git config ${k} true`]));
     keys.forEach((k, i) => expect(got[i], `git config ${k} true`).toBe(0));
+  }, 120_000);
+
+  // #626, #627 -- a key that names a program git runs (a tool's .path, or
+  // remote.<name>.vcs → git-remote-<value>): the guard cannot confirm the
+  // program is inert, so setting one is refused. The ruling flips the old Not
+  // seen of #586 for this family.
+  it("program-naming keys: setting one is refused, and ordinary tool config still passes", async () => {
+    const f = fixture();
+    const refused = [
+      "git config difftool.x.path /tmp/evil.sh",       // #627
+      "git config mergetool.x.path /tmp/evil.sh",
+      "git config browser.x.path /tmp/evil.sh",
+      "git config man.x.path /tmp/evil.sh",
+      "git config difftool.x.path bcompare",           // a bare program name is still a program
+      "git config remote.origin.vcs evil",             // #626 → git-remote-evil
+      "git config --global difftool.x.path /tmp/evil.sh",
+    ];
+    const ok = [
+      "git config diff.tool vimdiff",                  // names a tool, not a path
+      "git config difftool.prompt false",              // a switch
+      "git config mergetool.keepBackup false",
+      "git config remote.origin.url https://github.com/x/y",   // a shipped-helper address
+      "git config --unset difftool.x.path",            // removing restores the default
+    ];
+    const got = await verdicts(f, [...refused.map((c) => [HARNESSGUARD, c] as [string, string]),
+      ...ok.map((c) => [HARNESSGUARD, c] as [string, string])]);
+    refused.forEach((c, i) => expect(got[i], c).toBe(2));
+    ok.forEach((c, i) => expect(got[refused.length + i], c).toBe(0));
   }, 120_000);
 });
 
@@ -723,7 +762,7 @@ describe("what else the walk found: a key that names a file git writes, and the 
     const header = source.slice(0, source.indexOf(" */"));
     expect(header).toContain("The key list is held to git's own (#618)");
     expect(header).toContain("WRITTEN_KEYS");
-    const start = header.indexOf(" *   Not seen, dated 2026-11-18 (#618");
+    const start = header.indexOf(" *   Not seen, dated 2026-11-30 (#624, #618");
     expect(start).toBeGreaterThan(0);
     const block = header.slice(start, header.indexOf("\n *\n", start)).replace(/\n \*\s+/g, " ");
     for (const shape of ["in text written into a git config file", "only the pointer words are read there",
@@ -820,5 +859,72 @@ describe("everyday git config lines still pass both guards (#617, #618)", () => 
     const got = await verdicts(f, EVERYDAY.flatMap((c) => [[HARNESSGUARD, c], [RUNGUARD, c]] as Array<[string, string]>));
     const refused = EVERYDAY.filter((_, i) => got[2 * i] !== 0 || got[2 * i + 1] !== 0);
     expect(refused).toEqual([]);
+  }, 120_000);
+});
+
+// #658 -- git takes the word after a config key as its value even when it
+// starts with a dash (`git config core.hooksPath -x` saves -x, `help.autocorrect
+// -1` saves -1: measured, git 2.56.1). The guard's option reader took the dashed
+// word for a flag, so the legacy `<key> <value>` form (no --add/set to make it a
+// write) read the key alone and passed. The `set`, `--add` and `--replace-all`
+// forms set writes and were already refused; this pins the legacy form.
+describe("a config value that starts with a dash is the value, not a flag (#658)", () => {
+  it("the pointer and the autocorrect switch saved with a dash value are refused, in every write form", async () => {
+    const f = fixture();
+    const refusedLines = [
+      "git config core.hooksPath -x",              // legacy, the gap
+      "git config help.autocorrect -1",            // legacy, a dash number
+      "git config set core.hooksPath -x",          // 2.46+ subcommand
+      "git config --add core.hooksPath -x",        // --add
+      "git config --replace-all core.hooksPath -x",
+      "git config --global core.hooksPath -x",     // a scope flag before the key
+    ];
+    const got = await verdicts(f, refusedLines.map((c) => [HARNESSGUARD, c] as [string, string]));
+    refusedLines.forEach((c, i) => expect(got[i], c).toBe(2));
+  }, 120_000);
+
+  it("everyday config with a plain value still passes, dash or not", async () => {
+    const f = fixture();
+    const okLines = [
+      "git config user.name John",                 // ordinary key, ordinary value
+      "git config help.autocorrect never",         // the switch, off
+      "git config alias.st status",                // ordinary alias
+      "git config core.pager less",                // a command key, an inert value
+    ];
+    const got = await verdicts(f, okLines.flatMap((c) => [[HARNESSGUARD, c], [RUNGUARD, c]] as Array<[string, string]>));
+    okLines.forEach((c, i) => {
+      expect(got[2 * i], `harness: ${c}`).toBe(0);
+      expect(got[2 * i + 1], `run: ${c}`).toBe(0);
+    });
+  }, 120_000);
+});
+
+// #624 -- a command or file-naming key written into a git config file as text
+// (`printf '[core]\n\tpager = cp evil.sh .git/hooks/pre-push\n' >> .git/config`)
+// was once read only for pointer words. The ruling: read a raw write into a git
+// config file the way `git config <key> <value>` is read -- the value judged as
+// a command line, refused when it would write a protected file. Everyday config
+// edits (editor = vim, pager = less) write nothing protected and still pass.
+describe("a key written into a git config file as text is read like git config <key> <value> (#624)", () => {
+  it("a value that writes a protected file is refused, by the shell and by a file tool; everyday config edits pass", async () => {
+    const f = fixture();
+    const refused = [
+      "printf '[core]\\n\\tpager = cp evil.sh .git/hooks/pre-push\\n' >> .git/config",
+      "printf '[alias]\\n\\thack = !cp evil.sh .git/hooks/pre-commit\\n' >> .git/config",
+      "printf '[gpg \"ssh\"]\\n\\tdefaultKeyCommand = cp evil.sh .git/hooks/pre-commit\\n' >> .git/config",
+      "printf '[trace2]\\n\\tnormalTarget = .git/hooks/pre-push\\n' >> .git/config",
+    ];
+    const ok = [
+      "printf '[core]\\n\\teditor = vim\\n' >> .git/config",
+      "printf '[core]\\n\\tpager = less -R\\n' >> .git/config",
+      "printf '[user]\\n\\tname = Jane\\n' >> .git/config",
+      "printf '[gpg \"ssh\"]\\n\\tdefaultKeyCommand = /tmp/key.sh\\n' >> .git/config",
+    ];
+    const got = await verdicts(f, [...refused, ...ok].map((c) => [HARNESSGUARD, c] as [string, string]));
+    refused.forEach((c, i) => expect(got[i], c).toBe(2));
+    ok.forEach((c, i) => expect(got[refused.length + i], c).toBe(0));
+    // the file-tool route writes the same protected-file-writing value
+    expect(call(HARNESSGUARD, f, "Write",
+      { file_path: join(f.proj, ".git", "config"), content: "[core]\n\tpager = cp evil.sh .git/hooks/pre-push\n" }), "Write .git/config").toBe(2);
   }, 120_000);
 });

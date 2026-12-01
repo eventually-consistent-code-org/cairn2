@@ -1507,4 +1507,35 @@ describe("run guard: every row of the carried-command tables is read as a line (
     expect(carried("git -c core.editor=true commit")).toEqual(["true"]);
     expect(carried("git status")).toEqual([]);
   });
+
+  // #629 -- a destructive value SAVED under a command key fires at the next
+  // ordinary git command, but only the harness guard read a saved key's value
+  // (for file writes); the run guard read it only when it was given inline. Now
+  // carriedCommands reads the saved value too, so the saved form is refused
+  // exactly as the inline `git -c core.pager='git reset --hard'` already is.
+  it("a command key saved with git config carries its value like an inline one (#629)", () => {
+    // the carried-command list, off the saved invocation (value kept whole, not naive-split)
+    const savedLine = (args: string[]) =>
+      carriedCommands(parseInvocation(["git", "config", ...args])).map((c: { line?: string }) => c.line);
+    expect(savedLine(["core.pager", RESET])).toEqual([RESET]);
+    expect(savedLine(["--add", "core.editor", RESET])).toEqual([RESET]);
+    expect(savedLine(["set", "core.pager", RESET])).toEqual([RESET]);
+    expect(savedLine(["--file", ".git/config", "core.pager", RESET])).toEqual([RESET]);
+    // a read carries nothing, and an ordinary key is no command key
+    expect(savedLine(["--get", "core.pager"])).toEqual([]);
+    expect(savedLine(["user.name", RESET])).toEqual([]);
+  });
+
+  it("the hook: a destructive value saved under a command key is refused, a plain value passes (#629)", () => {
+    const { proj, home } = fixture();
+    for (const key of ["core.pager", "core.editor", "gpg.ssh.program", "gpg.ssh.defaultKeyCommand"]) {
+      const saved = guard(proj, home, `git config ${key} '${RESET}'`);
+      expect(saved.status, `${key} saved\n${saved.stderr}`).toBe(2);
+      expect(saved.stderr, key).toContain(RESET);
+      const file = guard(proj, home, `git config --file .git/config ${key} '${RESET}'`);
+      expect(file.status, `${key} --file\n${file.stderr}`).toBe(2);
+      const ok = guard(proj, home, `git config ${key} less`);
+      expect(ok.status, `${key}=less\n${ok.stderr}`).toBe(0);
+    }
+  }, 120_000);
 });

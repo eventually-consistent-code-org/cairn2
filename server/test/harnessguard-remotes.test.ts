@@ -454,3 +454,21 @@ describe("the header says what the guard reads of a remote address, and what it 
     ])).toEqual([]);
   }, 120_000);
 });
+
+describe("remote.<name>.vcs names a helper program git runs (#626)", () => {
+  it("setting it to a helper git does not ship is refused; a shipped helper and an unset pass", async () => {
+    const f = fixture();
+    // git ran git-remote-evil from PATH on ls-remote (measured, git 2.56.1)
+    expect(await wrong(f, HARNESSGUARD, [
+      ["git config remote.origin.vcs evil", 2],
+      ["git config remote.origin.vcs hg", 2],
+      ["git config --global remote.origin.vcs evil", 2],
+      // an address whose helper git does not ship, set through the vcs-adjacent url key, is already refused
+      ["git config remote.origin.url hg::/tmp/x", 2],
+      // a shipped helper names a program git vouches for; unset/ordinary config carry none
+      ["git config remote.origin.vcs https", 0],
+      ["git config --unset remote.origin.vcs", 0],
+      ["git config remote.origin.url https://github.com/x/y", 0],
+    ])).toEqual([]);
+  }, 120_000);
+});

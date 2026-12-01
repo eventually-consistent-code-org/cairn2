@@ -7979,6 +7979,79 @@ describe("an owner-only key in cairn.json needs the owner: the harness guard (#2
     const hook = await import(pathToFileURL(join(scriptsDir, "owner-keys.mjs")).href);
     expect([...hook.OWNER_ONLY_KEYS]).toEqual(["leakGuard.enabled", "ship.confirm", "auto.breaker", "peers.*.execCapable", "guards.writers", "verify.rerun"]);
   });
+
+  // #550 -- ownerKeyInText searched the raw line for the key's last word, so a
+  // key split across quotes (`rer''un`), hidden behind a C escape (`\x72erun`),
+  // joined from two variables ($A$B), or written to a glob target (cairn.jso?)
+  // slipped the word search. The line is now read as the shell reads it (quotes
+  // joined, variables filled, C escapes decoded), and a glob target that could
+  // be cairn.json is judged. The panel's stated limit stands: a line that never
+  // spells the key (in-place sed on false->true, an edit_block) is not caught.
+  it("the owner-key search reads the line as the shell does, and judges a glob target (#550)", () => {
+    const f = fixture();
+    const refused = [
+      `printf '{"verify":{"rer''un":true}}' > cairn.json`,               // quote-split
+      `printf '{"verify":{"\\x72erun":true}}' > cairn.json`,             // a C hex escape
+      `A=rer; B=un; printf '{"verify":{"'$A$B'":true}}' > cairn.json`,   // two variables
+      `printf '{"verify":{"rerun":true}}' > cairn.jso?`,                 // a glob target
+    ];
+    for (const c of refused) {
+      const r = run(f, bash(c));
+      expect(r.status, c).toBe(2);
+      expect(r.stderr, c).toContain("an owner-only key in cairn.json (verify.rerun)");
+    }
+    // everyday writes to cairn.json that spell no owner key still pass
+    for (const c of [`echo '{"foo":1}' > cairn.json`, `echo '{"drift":{"staleDays":9}}' > cairn.json`]) {
+      expect(run(f, bash(c)).status, c).toBe(0);
+    }
+    // the panel's stated limit holds: a line that never spells the key is not caught
+    expect(run(f, bash(`sed -i '' 's/false/true/' cairn.json`)).status, "sed false->true").toBe(0);
+    expect(run(f, mcp(`${DC}edit_block`, { file_path: join(f.p, "cairn.json"), old_string: "false", new_string: "true" })).status, "edit_block").toBe(0);
+  });
+});
+
+// #551 -- from a workspace root with focus on member `a`, the server resolves
+// its project to <root>/a and reads <root>/a/cairn.json, but the harness guard
+// knew only <root>/cairn.json, so a plain write of a/cairn.json's owner-only
+// keys passed. The guard now resolves the focused member the way the server
+// does and protects that cairn.json too.
+describe("the focused workspace member's cairn.json is the owner's too (#551)", () => {
+  const text = (o: unknown) => JSON.stringify(o, null, 2) + "\n";
+  const CONFIG = { tracker: { type: "github", config: { repo: "o/r" } }, verify: { rerun: false } };
+
+  /** A workspace root with a member `a` (its own cairn.json) and focus on `a`; a home. */
+  function wfixture() {
+    const root = freshDir("cairn-551-root-");
+    const home = freshDir("cairn-551-home-");
+    mkdirSync(join(root, "a"), { recursive: true });
+    mkdirSync(join(root, "b"), { recursive: true });
+    mkdirSync(join(root, ".cairn", "basecamp"), { recursive: true });
+    writeFileSync(join(root, "cairn-workspace.json"), text({ workspace: "ws", members: [{ name: "a", path: "a" }] }));
+    writeFileSync(join(root, "a", "cairn.json"), text(CONFIG));
+    writeFileSync(join(root, ".cairn", "basecamp", "focus.json"), text({ focus: "a" }));
+    return { root, home };
+  }
+  function wrun(f: ReturnType<typeof wfixture>, payload: Record<string, unknown>, cwd?: string) {
+    const env: Record<string, string | undefined> = { ...process.env, CLAUDE_PROJECT_DIR: f.root, HOME: f.home };
+    for (const k of ["CAIRN_HARNESS_EDIT", "CDPATH", "CLAUDE_PLUGIN_ROOT"]) delete env[k];
+    const at = cwd ?? f.root;
+    const r = spawnSync(process.execPath, [HARNESSGUARD], { cwd: at, env, encoding: "utf8", timeout: 5000, input: JSON.stringify({ ...payload, cwd: at }) });
+    return { status: r.status, stderr: r.stderr ?? "" };
+  }
+  const write = (p: string, c: string) => ({ tool_name: "Write", tool_input: { file_path: p, content: c } });
+  const bash = (c: string) => ({ tool_name: "Bash", tool_input: { command: c } });
+
+  it("a write of the focused member's owner key is refused by every route; a sibling key and a non-member file pass", () => {
+    const f = wfixture();
+    const memberCfg = join(f.root, "a", "cairn.json");
+    const onR = wrun(f, write(memberCfg, text({ ...CONFIG, verify: { rerun: true } })));
+    expect(onR.status, "Write a/cairn.json rerun:true").toBe(2);
+    expect(onR.stderr).toContain("an owner-only key in cairn.json (verify.rerun)");
+    expect(wrun(f, bash(`echo '{"verify":{"rerun":true}}' > a/cairn.json`)).status, "shell a/cairn.json").toBe(2);
+    // a sibling (non-owner) key passes; a non-member file is ordinary work
+    expect(wrun(f, write(memberCfg, text({ ...CONFIG, drift: { staleDays: 9 } }))).status, "sibling key").toBe(0);
+    expect(wrun(f, bash(`echo '{"verify":{"rerun":true}}' > b/cairn.json`)).status, "non-member b/cairn.json").toBe(0);
+  });
 });
 
 // #509 -- #291 spelled a plain $NAME / ${NAME} of a same-line NAME=value and
