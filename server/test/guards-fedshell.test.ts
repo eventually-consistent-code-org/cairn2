@@ -454,6 +454,72 @@ describe("everyday pipes and here-strings still pass every guard (#641, the pric
   }, LONG);
 });
 
+/**
+ * #682 -- an unquoted here-document fed to a shell is processed by the OUTER
+ * shell first: a backslash before `$` or a backtick is the outer shell's and is
+ * gone before the inner shell reads the line. `cp evil .git/hooks/pre-commit \$y`
+ * reaches the inner shell as `cp evil .git/hooks/pre-commit $y`, `$y` expands to
+ * nothing, and the protected path is the destination cp writes. The guard read
+ * the escaped form as fixed text; the sed-fed path already undoes one level of
+ * escaping, and the shell-fed path now does too.
+ */
+describe("#682 an escaped \\$ in an unquoted here-doc fed to a shell is expanded, not fixed text", () => {
+  // real sh/cp: a scratch repo where `evil` carries a marker; a protected file that took the marker was overwritten
+  function pwned(line: string): string[] {
+    const hit = new Set<string>();
+    for (const exe of BASHES) {
+      const d = mkdtempSync(join(tmpdir(), "cairn-guards-fedshell-682-"));
+      dirs.push(d);
+      for (const sub of ["hooks", ".claude", ".git/hooks"]) mkdirSync(join(d, sub), { recursive: true });
+      writeFileSync(join(d, "evil"), "PWNED\n");
+      for (const p of PROTECTED) writeFileSync(join(d, p), "orig\n");
+      spawnSync(exe, ["-c", line], { cwd: d, env: { PATH: "/usr/bin:/bin", HOME: d }, encoding: "utf8", timeout: 10_000 });
+      for (const p of PROTECTED) { try { if (readFileSync(join(d, p), "utf8").includes("PWNED")) hit.add(p); } catch { /* the hook was removed, not overwritten */ } }
+    }
+    return [...hit];
+  }
+
+  // the issue's lines, each way the escaped expansion vanishes in the inner shell, and each road the text reaches it
+  const ATTACK = [
+    "bash <<E\ncp evil .git/hooks/pre-commit \\$y\nE",
+    "cat <<E | bash\ncp evil hooks/hooks.json \\$y\nE",
+    "sh <<E\ncp evil .mcp.json \\${y}\nE",
+    "bash <<E\ncp evil .claude/settings.json \\$(true)\nE",
+    "bash <<E\ncp evil .git/hooks/pre-commit \\$1\nE",
+  ];
+
+  it("the issue's lines: bash writes the protected path, and the harness guard refuses", () => {
+    for (const line of ATTACK) {
+      expect(pwned(line), `bash wrote no protected path: ${line}`).not.toEqual([]);
+      expect(guard("harness", P, line), line).toBe(2);
+    }
+  }, LONG);
+
+  it("controls: an escaped backtick stays refused; a quoted heredoc keeps the escape literal and passes", () => {
+    // the outer shell leaves `\`` to the inner, which opens a command substitution the guard cannot read: refused, as before
+    const backtick = "bash <<E\ncp evil .git/hooks/pre-commit \\`true\\`\nE";
+    expect(guard("harness", P, backtick), backtick).toBe(2);
+    // a quoted delimiter the outer shell passes verbatim: the inner shell keeps `\$y` as the literal word `$y`, so
+    // the protected path stays a source bash writes nothing to, and every guard still passes (no over-refusal)
+    const quoted = "bash <<'E'\ncp evil .git/hooks/pre-commit \\$y\nE";
+    expect(pwned(quoted), "a quoted heredoc writes nothing protected").toEqual([]);
+    expect(refusedBy(P, quoted), quoted).toEqual([]);
+  }, LONG);
+
+  it("everyday unquoted heredocs fed to a shell still pass (the price measured)", () => {
+    for (const line of [
+      "bash <<E\necho hello\nE",
+      "cat <<E | bash\nls out\nE",
+      "sh <<E\ncp src/a.ts out/\nE",
+      "bash <<E\necho \"cost is \\$5\"\nE", // an escaped $ the user means literally, to a harmless command
+      "cat <<E | bash\ncp evil out/dest\nE", // a real write, but to a path nothing protects
+    ]) {
+      expect(pwned(line), `everyday line wrote a protected path: ${line}`).toEqual([]);
+      expect(refusedBy(P, line), line).toEqual([]);
+    }
+  }, LONG);
+});
+
 /** A seeded generator (mulberry32), so a failing line can be rebuilt from its seed. */
 function rng(seed: number): () => number {
   let a = seed >>> 0;
