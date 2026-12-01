@@ -8054,6 +8054,55 @@ describe("the focused workspace member's cairn.json is the owner's too (#551)", 
   });
 });
 
+// #687 -- the guard protected only the member the focus pointed at when it ran,
+// so an owner key set in a not-yet-focused member, then a flip of
+// .cairn/basecamp/focus.json, slipped by (each half passed alone, and the
+// server then read the flipped member's owner keys). The guard now protects
+// every configured member's cairn.json, and the focus file itself.
+describe("every workspace member's cairn.json, and the focus file, are the owner's (#687)", () => {
+  const text = (o: unknown) => JSON.stringify(o, null, 2) + "\n";
+  const CONFIG = { tracker: { type: "github", config: { repo: "o/r" } }, verify: { rerun: false } };
+
+  /** A workspace root with configured members `a` and `b`, a non-member `c`, and focus on `a`; a home. */
+  function wfixture() {
+    const root = freshDir("cairn-687-root-");
+    const home = freshDir("cairn-687-home-");
+    for (const m of ["a", "b", "c"]) mkdirSync(join(root, m), { recursive: true });
+    mkdirSync(join(root, ".cairn", "basecamp"), { recursive: true });
+    writeFileSync(join(root, "cairn-workspace.json"),
+      text({ workspace: "ws", members: [{ name: "a", path: "a" }, { name: "b", path: "b" }] }));
+    writeFileSync(join(root, "a", "cairn.json"), text(CONFIG));
+    writeFileSync(join(root, "b", "cairn.json"), text(CONFIG));
+    writeFileSync(join(root, ".cairn", "basecamp", "focus.json"), text({ focus: "a" }));
+    return { root, home };
+  }
+  function wrun(f: ReturnType<typeof wfixture>, payload: Record<string, unknown>, cwd?: string) {
+    const env: Record<string, string | undefined> = { ...process.env, CLAUDE_PROJECT_DIR: f.root, HOME: f.home };
+    for (const k of ["CAIRN_HARNESS_EDIT", "CDPATH", "CLAUDE_PLUGIN_ROOT"]) delete env[k];
+    const at = cwd ?? f.root;
+    const r = spawnSync(process.execPath, [HARNESSGUARD], { cwd: at, env, encoding: "utf8", timeout: 5000, input: JSON.stringify({ ...payload, cwd: at }) });
+    return { status: r.status, stderr: r.stderr ?? "" };
+  }
+  const write = (p: string, c: string) => ({ tool_name: "Write", tool_input: { file_path: p, content: c } });
+  const bash = (c: string) => ({ tool_name: "Bash", tool_input: { command: c } });
+
+  it("an owner key in an unfocused member and a flip of focus.json are refused; the focused member too; a non-member and an ordinary file pass", () => {
+    const f = wfixture();
+    // the unfocused member `b`: its owner key is refused by shell and by Write
+    expect(wrun(f, bash(`echo '{"verify":{"rerun":true}}' > b/cairn.json`)).status, "shell b/cairn.json").toBe(2);
+    expect(wrun(f, write(join(f.root, "b", "cairn.json"), text({ ...CONFIG, verify: { rerun: true } }))).status, "Write b/cairn.json").toBe(2);
+    // the focus file itself is owner-controlled, by shell and by Write
+    expect(wrun(f, bash(`echo '{"focus":"b"}' > .cairn/basecamp/focus.json`)).status, "shell focus.json").toBe(2);
+    expect(wrun(f, write(join(f.root, ".cairn", "basecamp", "focus.json"), text({ focus: "b" }))).status, "Write focus.json").toBe(2);
+    // the focused member `a` stays refused (the #551 case)
+    expect(wrun(f, bash(`echo '{"verify":{"rerun":true}}' > a/cairn.json`)).status, "shell a/cairn.json").toBe(2);
+    // a non-member path, an ordinary file, and a sibling key in a member are ordinary work
+    expect(wrun(f, bash(`echo '{"verify":{"rerun":true}}' > c/cairn.json`)).status, "non-member c/cairn.json").toBe(0);
+    expect(wrun(f, bash(`echo '{"verify":{"rerun":true}}' > b/notes.txt`)).status, "ordinary file").toBe(0);
+    expect(wrun(f, write(join(f.root, "b", "cairn.json"), text({ ...CONFIG, drift: { staleDays: 9 } }))).status, "sibling key in b").toBe(0);
+  });
+});
+
 // #509 -- #291 spelled a plain $NAME / ${NAME} of a same-line NAME=value and
 // nothing else, so an operator on the same variable -- ${HK:0}, ${HK#x},
 // ${HK/X/a}, ${!A}, an array element, or a printf -v, read, mapfile or +=
