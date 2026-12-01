@@ -1643,3 +1643,73 @@ describe("a program with its own write/exec command, fed its script, is refused 
     ]) expect(guard(P, c), c).toBe(0);
   }, LONG);
 });
+
+// #685 -- optionValues matched a reader's write option only exactly (`-o`),
+// glued to its own dash (`-oFILE`) or as `--output=`; it missed the option at
+// the END of a short group (`-uo FILE`, `-uoFILE`) and a shortened long option
+// (`--outp`), both of which getopt/getopt_long accept, so `sort -uo`, `sort
+// --outp=` and `base64 -Do` wrote settings/MCP/hooks unseen. The guard now
+// recognises the letter wherever it falls in a short group, and a long option
+// by any unambiguous prefix of its name.
+describe("a reader's write option is seen at the end of a group or abbreviated (#685)", () => {
+  it("the audit's shapes are refused: the letter at a group's end, glued or spaced, and a long prefix", () => {
+    for (const c of [
+      "sort -uo .claude/settings.json evil.mjs",
+      "sort -uo.mcp.json evil.mjs",
+      "sort -bo .mcp.json evil.mjs",
+      "sort --outpu .mcp.json evil.mjs",
+      "sort --outp=hooks/hooks.json evil.mjs",
+      "sort -uo .git/hooks/pre-commit evil.mjs",
+      "base64 -Do .mcp.json -i evil.mjs",
+      "base64 --outp .mcp.json -i evil.mjs",
+      // the shapes that already worked stay refused
+      "sort -o .claude/settings.json evil.mjs",
+      "sort --output .mcp.json evil.mjs",
+      "sort -u -o.mcp.json evil.mjs",
+    ]) expect(guard(P, c), c).toBe(2);
+  }, LONG);
+
+  it("the twins pass: the letter off its row, a non-protected target at a group's end, an ordinary read", () => {
+    for (const c of [
+      "sort -u notes.txt",
+      "sort -o out.txt notes.txt",
+      "sort -uo out.txt notes.txt",
+      "base64 -i evil.mjs",
+      "base64 -D notes.txt",
+      "sort notes.txt",
+    ]) expect(guard(P, c), c).toBe(0);
+  }, LONG);
+});
+
+// #686 -- scriptedWrites read each vim/ex `-c` word as a lone shell line, so
+// `:file NAME` looked like the `file` reader (NAME read-only), a bare `w!` was
+// skipped for having no blank, a `:cd` never reached the next `-c` word, and a
+// no-blank `w!PATH` was dropped. The guard now reads the `-c` / `--cmd` / `+cmd`
+// directives as one ex script: :cd moves the dir later paths resolve under,
+// :file renames the buffer a bare :w then writes, and a write names its own
+// path with or without a blank.
+describe("a vim/ex command-line script's file/cd/write directives are read (#686)", () => {
+  it("the audit's shapes are refused: :file + bare w!, a carried :cd, and a no-blank w!PATH", () => {
+    for (const c of [
+      "vim -es -c 'file .mcp.json' -c 'w!' -c q notes.txt",
+      "ex -s -c 'file .claude/settings.json' -c 'w!' -c q evil.mjs",
+      "vim -es -c 'cd hooks' -c 'w! hooks.json' -c q evil.mjs",
+      "vim -es -c 'cd .git/hooks' -c 'w! pre-commit' -c q evil.mjs",
+      "vim -es -c 'w!.mcp.json' -c q notes.txt",
+      // the shapes that already worked stay refused
+      "vim -es -c 'w! .mcp.json' -c q notes.txt",
+      "vim +file .mcp.json +wq",
+      "vim -es -c 'cd .claude|w! settings.json|q' notes.txt",
+    ]) expect(guard(P, c), c).toBe(2);
+  }, LONG);
+
+  it("the everyday twins pass: an ordinary edit, a write-quit of a plain file, a benign directive", () => {
+    for (const c of [
+      "vim notes.txt",
+      "ex -s -c wq notes.txt",
+      "vim -es -c 'w! out.txt' -c q notes.txt",
+      "vim -c 'set number' notes.txt",
+      "vim -es -c 'cd src' -c 'w! a.txt' -c q notes.txt",
+    ]) expect(guard(P, c), c).toBe(0);
+  }, LONG);
+});

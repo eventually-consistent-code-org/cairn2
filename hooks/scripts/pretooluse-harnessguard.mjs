@@ -1174,7 +1174,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   ARG_SAFE, MAX_NEST, RUNNER_HOPS, SHELLS, UNREADABLE, WRAPPERS, assignVars, braceExpand, evalCommandString, expandAssigned, freshGuess, holdsBraceList, leftOpen, lineVars, literalHead,
@@ -1215,6 +1215,10 @@ const PROTECTED = [
   { re: /^(?:.*\/)?\.claude\/commands\//i, what: "the project's slash commands" },
   { re: /^(?:.*\/)?\.cursor\/hooks(?:\.json$|\/)/i, what: "Cursor's hooks" },
   { re: /^(?:.*\/)?\.cursor\/mcp\.json$/i, what: "Cursor's MCP server config" },
+  // #687 -- the workspace focus file the server reads to resolve the active
+  // member: flipping it repoints which project's owner-only config is live, so
+  // it is the owner's to set, the way settings and the member configs are
+  { re: /^(?:.*\/)?\.cairn\/basecamp\/focus\.json$/i, what: "the workspace focus" },
 ];
 
 // Folders whose whole contents are protected, as [parent, folder, what]
@@ -3218,74 +3222,53 @@ function judge(abs, mode, literal = false, maker = undefined) {
 function isProjectConfig(abs) {
   const ps = spellings(abs);
   if (ps.some((p) => ROOTS.some((root) => same(p, join(root, "cairn.json"))))) return true;
-  // #551 -- or the focused workspace member's cairn.json, the server's active project
+  // #551, #687 -- or any configured workspace member's cairn.json: a focus the
+  // server resolves (or the agent flips) can make any of them the active project
   return ps.some((p) => FOCUS_CONFIGS.some((cfg) => same(p, cfg)));
 }
 
-// #551 -- the workspace resolution the server does in server/src/workspace/context.ts,
-// read by the guard from the same files on disk (hooks import no server code, #391):
-// a session launched at a workspace root with a focus set has its project resolved to
-// the focused member, so that member's cairn.json is owner-only too. A session inside a
-// member of its own keeps its own project, and the focus is not its business.
+// #551, #687 -- the workspace the server reads in server/src/workspace/context.ts,
+// read by the guard from the same file on disk (hooks import no server code, #391):
+// a session at or above a workspace root has its project resolved to a member by the
+// focus, so every member's cairn.json is owner-only too, not only the one focused when
+// the guard runs -- the focus can be flipped (focus.json is protected as owner-controlled,
+// PROTECTED), and an owner key planted in a not-yet-focused member is the #687 attack.
 const WORKSPACE_FILE = "cairn-workspace.json";
 
-/** `dir` is `parent` or inside it, segment-wise (never a string prefix) -- context.ts `within`. */
-function withinDir(parent, dir) {
-  const rel = relative(parent, dir);
-  return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
-}
-
-/** A path with its links resolved, or as spelled when it cannot be read -- context.ts `real`. */
-function realDir(path) {
-  try { return realpathSync.native(path); } catch { return path; }
-}
-
 /**
- * The cairn.json the server would treat as this session's active project when a
- * workspace focus resolves it to a member (#551), or null -- mirrors
- * context.ts resolveProject. Launched from `launchDir`: walk up for the
- * workspace file; a focus that names a configured member, where the session
- * claims no project of its own (ownsSession), resolves to that member.
+ * The cairn.json of every configured member of the workspace `launchDir` sits
+ * in or at the root of (#551, #687), each one owner-only; empty when there is
+ * no workspace file above it or it cannot be read. The member's cairn.json is
+ * returned whether or not it exists yet, since the write under judgement may be
+ * the one that creates it.
  */
-function focusedConfig(launchDir) {
+function workspaceConfigs(launchDir) {
   let dir = resolve(launchDir);
   let path;
   for (;;) {
     const p = join(dir, WORKSPACE_FILE);
     if (existsSync(p)) { path = p; break; }
     const parent = dirname(dir);
-    if (parent === dir) return null;
+    if (parent === dir) return [];
     dir = parent;
   }
   const root = dir;
   let obj;
-  try { obj = JSON.parse(readFileSync(path, "utf8")); } catch { return null; }
-  if (!obj || typeof obj !== "object" || typeof obj.workspace !== "string" || !Array.isArray(obj.members)) return null;
-  const members = [];
+  try { obj = JSON.parse(readFileSync(path, "utf8")); } catch { return []; }
+  if (!obj || typeof obj !== "object" || typeof obj.workspace !== "string" || !Array.isArray(obj.members)) return [];
+  const out = [];
   for (const raw of obj.members) {
-    if (!raw || typeof raw !== "object" || typeof raw.name !== "string" || typeof raw.path !== "string") return null;
-    const absPath = resolve(root, raw.path);
-    members.push({ name: raw.name, path: raw.path, absPath, configured: existsSync(join(absPath, "cairn.json")) });
+    if (!raw || typeof raw !== "object" || typeof raw.name !== "string" || typeof raw.path !== "string") return [];
+    out.push(join(resolve(root, raw.path), "cairn.json"));
   }
-  let focus = null;
-  try { const f = JSON.parse(readFileSync(join(root, ".cairn", "basecamp", "focus.json"), "utf8")); focus = typeof f?.focus === "string" ? f.focus : null; } catch { /* no focus file */ }
-  if (focus === null) return null;
-  // ownsSession: the launch dir already has a project of its own, so the focus is not its business
-  const inside = (p) => withinDir(p, resolve(launchDir)) || withinDir(realDir(p), realDir(launchDir));
-  const claims = (m) => m.configured || (m.absPath !== root && withinDir(root, m.absPath));
-  if (members.some((m) => claims(m) && inside(m.absPath))) return null;
-  for (let d = resolve(launchDir); d !== root && withinDir(root, d); d = dirname(d)) {
-    if (existsSync(join(d, "cairn.json"))) return null;
-  }
-  const member = members.find((m) => m.name === focus);
-  return member && member.configured ? join(member.absPath, "cairn.json") : null;
+  return out;
 }
 
-/** The focused-member cairn.json paths to protect this call (#551), across the session's roots. */
+/** Every workspace member's cairn.json to protect this call (#551, #687), across the session's roots. */
 function focusConfigs() {
   const out = new Set();
   for (const launch of new Set([PROJECTS[0], ...ROOTS].filter(Boolean))) {
-    try { const cfg = focusedConfig(launch); if (cfg) out.add(cfg); } catch { /* malformed: the server surfaces it; add nothing */ }
+    try { for (const cfg of workspaceConfigs(launch)) out.add(cfg); } catch { /* malformed: the server surfaces it; add nothing */ }
   }
   return [...out];
 }
@@ -3381,11 +3364,18 @@ function ownerHit(raw, changed, text) {
 
 /** The hit for a shell line that writes cairn.json and spells an owner-only key (#281), or null -- a removal restores the defaults. */
 function ownerLineHit(targets, text) {
-  // #655 -- cairn.json with a piece glued onto its name, #550 -- a glob target
+  // #688 -- judge the path a link made on the line resolves to, as judge() does
+  // via reached(): the same `ln -s` that is followed for hooks/.mcp.json is
+  // followed for the owner-key check too, never the spelled path alone. #655 --
+  // cairn.json with a piece glued onto its name, #550 -- a glob target
   // (cairn.jso?): both are cairn.json once the shell has filled them in.
-  const couldBeConfig = (abs) => spellings(abs).some((p) => ROOTS.some((root) => couldBe(p, join(root, "cairn.json"))));
-  const t = targets.find((x) => x.abs && x.mode === "write"
-    && (isProjectConfig(x.abs) || ((glued(x.abs) || HAS_STANDIN.test(x.abs)) && couldBeConfig(x.abs))));
+  const hitsConfig = (p) => ROOTS.some((root) => same(p, join(root, "cairn.json"))) || FOCUS_CONFIGS.some((cfg) => same(p, cfg));
+  const couldHitConfig = (p) => ROOTS.some((root) => couldBe(p, join(root, "cairn.json")));
+  const reachesConfig = (x) => {
+    const loose = glued(x.abs) || HAS_STANDIN.test(x.abs);
+    return reached(x.abs, x.maker).some((p) => !isLost(p) && (hitsConfig(p) || (loose && couldHitConfig(p))));
+  };
+  const t = targets.find((x) => x.abs && x.mode === "write" && reachesConfig(x));
   if (!t) return null;
   // #550 -- read the key off the raw line (a JSON/C escape ownerKeyInText decodes)
   // and off the line as the shell reads it (quotes joined, variables filled)
@@ -5478,21 +5468,38 @@ function setupTargets(cmd, args, out) {
 }
 
 /**
- * The value of each of these options on a line: `-o F`, `-oF`, `--output F`
- * and `--output=F`, up to a `--`.
+ * The value of each of these options on a line, up to a `--`, the way
+ * getopt/getopt_long read one (#685): a short option takes the rest of its
+ * word, or the next word, wherever its letter falls in a cluster -- `-o F`,
+ * `-oF`, and at a group's end `-uo F`, `-uoF` -- and a long option takes the
+ * word after `=` or the next word, under its full name or any unambiguous
+ * prefix of it (`--output`, `--output=F`, `--outp F`). The letters before the
+ * value-taking one in a cluster are read as plain flags, as getopt does.
  */
 function optionValues(args, names) {
+  const shortLetters = names.filter((n) => /^-[^-]$/.test(n)).map((n) => n[1]);
+  const longNames = names.filter((n) => n.startsWith("--"));
   const out = [];
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === "--") break;
-    if (names.includes(a)) {
-      if (i + 1 < args.length) out.push(args[++i]);
+    if (a.startsWith("--")) {
+      const eq = a.indexOf("=");
+      const head = eq < 0 ? a : a.slice(0, eq);
+      // a prefix of a listed long name is that option, as getopt_long accepts
+      // an unambiguous abbreviation; `--` alone is end-of-options, caught above
+      if (head.length > 2 && longNames.some((n) => n.startsWith(head))) {
+        if (eq >= 0) out.push(a.slice(eq + 1));
+        else if (i + 1 < args.length) out.push(args[++i]);
+      }
       continue;
     }
-    for (const n of names) {
-      if (n.startsWith("--") ? a.startsWith(`${n}=`) : a.startsWith(n) && a.length > n.length) {
-        out.push(a.slice(n.startsWith("--") ? n.length + 1 : n.length));
+    if (a.startsWith("-") && a.length > 1) {
+      for (let k = 1; k < a.length; k++) {
+        if (!shortLetters.includes(a[k])) continue;
+        if (k + 1 < a.length) out.push(a.slice(k + 1));
+        else if (i + 1 < args.length) out.push(args[++i]);
+        break;
       }
     }
   }
@@ -6060,6 +6067,58 @@ function scriptedWrites(args, ctx, out, add) {
     if (!/\s/.test(a) || a.length > MAX_PATTERN) continue;
     if (readsLikeShell(a)) for (const t of deeper(a, ctx)) if (!t.deep) out.push(t);
     else scriptTokens(a, out, add);
+  }
+  // #686 -- a vim/ex script, carried across its `-c` / `--cmd` / `+cmd` words:
+  // read apart from the loop above, which sees each word alone and so takes
+  // vim's `:file` for the `file` reader, skips a no-blank `w!PATH`, and loses a
+  // `:cd` before the next word.
+  exScriptWrites(args, add);
+}
+
+/**
+ * What a vim/ex command-line script writes (#686): the directives handed by
+ * `-c`, `--cmd` and a `+cmd` word, read in order as ex commands (parted on `|`
+ * and newlines) with the editor's own grammar. `:cd`/`:lcd` move the directory
+ * a later relative path resolves under; `:file NAME` renames the buffer, so a
+ * bare `:w` after it writes NAME; a write (`w`, `wq`, `x`, `update`, `saveas`,
+ * `!` or not, a blank before the path or not) names the path it is given,
+ * resolved under the cd. A write with no path of its own writes the buffer
+ * `:file` set, or else the operand the editor opened -- which is judged already
+ * where every handed word is (#556), so none is added here.
+ */
+function exScriptWrites(args, add) {
+  const directives = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if ((a === "-c" || a === "--cmd") && i + 1 < args.length) directives.push(args[++i]);
+    else if (a.length > 1 && a[0] === "+" && a[1] !== "+") directives.push(a.slice(1));
+  }
+  if (!directives.length) return;
+  // the shortest spelling the editor accepts for each command, and its full word
+  const CD = [["cd", "cd"], ["chd", "chdir"], ["lc", "lcd"], ["lch", "lchdir"], ["tc", "tcd"], ["tch", "tchdir"]];
+  const FILE = [["f", "file"]];
+  const WRITE = [["w", "write"], ["wq", "wq"], ["wa", "wall"], ["wqa", "wqall"], ["x", "xit"], ["xa", "xall"],
+    ["exi", "exit"], ["up", "update"], ["sav", "saveas"], ["wn", "wnext"], ["wp", "wprevious"]];
+  const is = (name, table) => table.some(([min, full]) => full.startsWith(name) && name.length >= min.length);
+  let cwd = "";
+  let buffer = null;
+  const under = (p) => (isAbsolute(p) ? p : join(cwd, p));
+  for (const directive of directives) {
+    if (directive.length > MAX_PATTERN) continue;
+    for (const piece of directive.split(/[|\n]/)) {
+      // drop a leading colon, blanks, and a line range/address before the command
+      const body = piece.replace(/^[\s:]+/, "").replace(/^[-+.$%0-9,;]+/, "");
+      const m = /^([a-zA-Z]+)(!?)\s*(.*)$/.exec(body);
+      if (!m) continue;
+      const name = m[1].toLowerCase();
+      const arg = m[3].trim().replace(/^['"]|['"]$/g, "");
+      if (is(name, CD)) { if (arg) cwd = isAbsolute(arg) ? arg : join(cwd, arg); }
+      else if (is(name, FILE)) { if (arg) buffer = under(arg); }
+      else if (is(name, WRITE)) {
+        if (arg) add(under(arg));
+        else if (buffer !== null) add(buffer);
+      }
+    }
   }
 }
 
