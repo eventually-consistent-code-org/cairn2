@@ -2276,36 +2276,93 @@ export function globsVanish(words) {
     || ((name === "set" || name === "zsh") && k > at && /^-[A-Za-z]*G/.test(w)));
 }
 
+// The option letters bash's `set` builtin accepts (its own usage string,
+// `[-abefhkmnptuvxBCEHPT] [-o option-name]`, measured on bash 3.2.57 and 5.3.20),
+// with `o` added -- it is valid and takes the next word. A cluster carrying any
+// other letter bash rejects whole, so the command changes nothing (#680 R3).
+const SET_FLAGS = "abefhkmnoptuvxBCEHPT";
+
 /**
  * Whether a run of option words turns bash's keyword mode (`-k`) on or off
- * (#664), scanning from `from` the way the shell does, left to right, the last
- * of `-k`/`+k` and `-o keyword`/`+o keyword` winning: "on", "off", "maybe" (an
- * `-o` whose option name the reader can't spell -- `set -o $X` -- which could be
- * keyword), or null for none. For a `set` command `from` is 1 (past `set`); for
- * a shell's own invocation it is 0, and `-c`/`-s` end the options (the script
- * follows). Measured against bash 3.2.57 and 5.3.20 (2026-11-30, macOS 27.3):
- * `set -k`, `set -o keyword`, `-ek`, `-ko`, `-ok` turn it on; `+k`/`+o keyword`
- * off; `-euo pipefail` and `-o pipefail` leave it off (the `o` takes the next
- * word); keyword is a `set` option, not a `shopt`.
+ * (#664, #680), scanning from `from` the way the shell does, left to right, the
+ * last of `-k`/`+k` and `-o keyword`/`+o keyword` winning: "on", "off", "maybe"
+ * (a flag the reader can't spell -- `set -o $X`, `set $K`, `set "$1"` -- which
+ * could be keyword), or null for none. `forSet` (a `set` builtin, the default
+ * past word 1) reads each cluster's letters against SET_FLAGS: one bash does not
+ * accept means it rejects the whole command, so nothing changes (#680 R3). For a
+ * shell's own invocation (`from` 0, `forSet` false) `-c`/`-s` end the options,
+ * `-O`/`+O` and the `--rcfile`/`--init-file` long options take the next word, and
+ * any other `--long` is skipped, so the scan reaches a later `-k` (#680 R4).
+ * Measured against bash 3.2.57 and 5.3.20 (2026-12-01, macOS 27.3): `set -k`,
+ * `set -o keyword`, `-ek`, `-ko`, `-ok` turn it on; `+k`/`+o keyword` off;
+ * `-euo pipefail` and `-o pipefail` leave it off; keyword is a `set` option.
  */
-function keywordMode(words, from) {
+function keywordMode(words, from, forSet = from > 0) {
   let effect = null;
   let maybe = false;
   for (let k = from; k < words.length; k++) {
     const a = words[k];
-    if (a === "--" || a === "-" || a === "-c" || a === "-s") break; // options end; the script or positionals follow
+    if (a === "--" || a === "-") break; // options end; the script or positionals follow
+    if (!forSet && (a === "-c" || a === "-s")) break; // a shell's -c string or -s stdin ends its options
+    if (!forSet && /^--./.test(a)) { if (a === "--rcfile" || a === "--init-file") k++; continue; } // a long option; two of them take a word
     const sign = a[0] === "+" ? "off" : "on";
-    if (/^[-+][A-Za-z]*o$/.test(a)) { // a cluster ending in `o` takes the next word as the long option's name
+    if (/[$`]/.test(a)) { maybe = true; break; } // a flag word the reader can't spell -- it could be -k (#680 R2)
+    if (/^[-+][A-Za-z]*o$/.test(a)) { // a cluster ending in `o` takes the next word as the set -o option's name
+      if (forSet && [...a.slice(1, -1)].some((c) => !SET_FLAGS.includes(c))) return null; // a bad letter beside it: bash rejects the command
       if (a.includes("k")) effect = sign;
       const name = words[++k];
       if (name === "keyword") effect = sign;
       else if (name === undefined || /[$`*?[{]/.test(name)) maybe = true;
       continue;
     }
-    if (/^[-+][A-Za-z]+$/.test(a)) { if (a.includes("k")) effect = sign; continue; } // a cluster of single-letter flags
+    if (!forSet && /^[-+][A-Za-z]*O$/.test(a)) { if (a.includes("k")) effect = sign; k++; continue; } // bash -O/+O takes a shopt name (never keyword)
+    if (/^[-+][A-Za-z]+$/.test(a)) { // a cluster of single-letter flags
+      if (forSet && [...a.slice(1)].some((c) => !SET_FLAGS.includes(c))) return null; // bash validates every flag first, then rejects the whole command (#680 R3)
+      if (a.includes("k")) effect = sign;
+      continue;
+    }
     break; // a plain word: the options are over
   }
   return effect ?? (maybe ? "maybe" : null);
+}
+
+/**
+ * Whether a `shopt` turns keyword mode on or off in this shell (#680 R1):
+ * "on", "off", "maybe", or null. `shopt -o` operates on the `set -o` options, so
+ * `shopt -os keyword` enables keyword mode; `-s` sets, `-u` unsets, neither (or
+ * both) only displays. Without `-o` the operands are shopt names, and keyword is
+ * not one. An operand the reader can't spell could be keyword, so it is maybe.
+ */
+function shoptKeyword(w) {
+  let o = false; let s = false; let u = false;
+  const operands = [];
+  for (let k = 1; k < w.length; k++) {
+    const a = w[k];
+    if (/^-[A-Za-z]+$/.test(a)) { if (a.includes("o")) o = true; if (a.includes("s")) s = true; if (a.includes("u")) u = true; }
+    else operands.push(a);
+  }
+  if (!o || s === u) return null; // no -o (shopt names, not keyword), or neither/both of -s and -u (a display, or an error)
+  if (operands.some((x) => /[$`*?[{]/.test(x))) return "maybe";
+  return operands.includes("keyword") ? (s ? "on" : "off") : null;
+}
+
+/**
+ * Whether an assignment puts keyword mode in a child shell's environment (#680
+ * R1/R4): "on" when a SHELLOPTS value lists `keyword`, "maybe" when the reader
+ * can't read the value, else null. SHELLOPTS is the `:`-joined list of the set
+ * -o options that are on, and a child shell starts in every mode it names
+ * (`env SHELLOPTS=keyword bash -c ...`).
+ */
+function shelloptsKeyword(assigns) {
+  let effect = null;
+  for (const a of assigns ?? []) {
+    const eq = a.indexOf("=");
+    if (eq < 0 || a.slice(0, eq) !== "SHELLOPTS") continue;
+    const val = a.slice(eq + 1);
+    if (/[$`]/.test(val)) effect = "maybe";
+    else if (val.split(":").includes("keyword")) return "on";
+  }
+  return effect;
 }
 
 /** True when a word is a NAME=value bash recognizes as an assignment (#664): its name and
@@ -2787,8 +2844,12 @@ export function assignVars(assigns, vars, opts = {}) {
   // shell's own, which may turn nullglob or keyword mode on. Its arguments are those,
   // never its caller's. (#664: `bash -k -c` runs its script in keyword mode)
   if (opts.shell) {
-    const scope = shellScope(vars, opts.shell.rest, globsVanish([...assigns, ...opts.shell.words]),
-      keywordMode(opts.shell.words, 0));
+    // #680 -- the child shell is in keyword mode when its own flags say so, or when SHELLOPTS
+    // in its environment names keyword (`env SHELLOPTS=keyword bash -c ...`): "on" beats "maybe".
+    const byFlag = keywordMode(opts.shell.words, 0);
+    const byEnv = shelloptsKeyword(assigns);
+    const kw = byFlag === "on" || byEnv === "on" ? "on" : byFlag === "maybe" || byEnv === "maybe" ? "maybe" : null;
+    const scope = shellScope(vars, opts.shell.rest, globsVanish([...assigns, ...opts.shell.words]), kw);
     // (#654: the shell's own prefix too is no proof of a word: an `env -u` between them takes it away)
     scope.set(BOUNDARY, true);
     assignInto(scope, assigns, opts, false);
@@ -2942,7 +3003,7 @@ export function lineVars(seg, vars, opts = {}) {
   // the reader cannot place it -- in a branch or subshell, or a `set +k` it cannot be
   // sure of -- it is KW_MAYBE, and the word is read both ways. On stays on until an
   // off, and the dangerous reading (a word promoted past it) is the one that refuses.
-  const kw = w[0] === "set" ? keywordMode(w, 1) : null;
+  const kw = w[0] === "set" ? keywordMode(w, 1) : w[0] === "shopt" ? shoptKeyword(w) : null;
   if (kw) {
     const had = out.get(KEYWORD);
     if (kw === "off") {
