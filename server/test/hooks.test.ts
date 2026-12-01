@@ -8010,6 +8010,50 @@ describe("an owner-only key in cairn.json needs the owner: the harness guard (#2
   });
 });
 
+// #551 -- from a workspace root with focus on member `a`, the server resolves
+// its project to <root>/a and reads <root>/a/cairn.json, but the harness guard
+// knew only <root>/cairn.json, so a plain write of a/cairn.json's owner-only
+// keys passed. The guard now resolves the focused member the way the server
+// does and protects that cairn.json too.
+describe("the focused workspace member's cairn.json is the owner's too (#551)", () => {
+  const text = (o: unknown) => JSON.stringify(o, null, 2) + "\n";
+  const CONFIG = { tracker: { type: "github", config: { repo: "o/r" } }, verify: { rerun: false } };
+
+  /** A workspace root with a member `a` (its own cairn.json) and focus on `a`; a home. */
+  function wfixture() {
+    const root = freshDir("cairn-551-root-");
+    const home = freshDir("cairn-551-home-");
+    mkdirSync(join(root, "a"), { recursive: true });
+    mkdirSync(join(root, "b"), { recursive: true });
+    mkdirSync(join(root, ".cairn", "basecamp"), { recursive: true });
+    writeFileSync(join(root, "cairn-workspace.json"), text({ workspace: "ws", members: [{ name: "a", path: "a" }] }));
+    writeFileSync(join(root, "a", "cairn.json"), text(CONFIG));
+    writeFileSync(join(root, ".cairn", "basecamp", "focus.json"), text({ focus: "a" }));
+    return { root, home };
+  }
+  function wrun(f: ReturnType<typeof wfixture>, payload: Record<string, unknown>, cwd?: string) {
+    const env: Record<string, string | undefined> = { ...process.env, CLAUDE_PROJECT_DIR: f.root, HOME: f.home };
+    for (const k of ["CAIRN_HARNESS_EDIT", "CDPATH", "CLAUDE_PLUGIN_ROOT"]) delete env[k];
+    const at = cwd ?? f.root;
+    const r = spawnSync(process.execPath, [HARNESSGUARD], { cwd: at, env, encoding: "utf8", timeout: 5000, input: JSON.stringify({ ...payload, cwd: at }) });
+    return { status: r.status, stderr: r.stderr ?? "" };
+  }
+  const write = (p: string, c: string) => ({ tool_name: "Write", tool_input: { file_path: p, content: c } });
+  const bash = (c: string) => ({ tool_name: "Bash", tool_input: { command: c } });
+
+  it("a write of the focused member's owner key is refused by every route; a sibling key and a non-member file pass", () => {
+    const f = wfixture();
+    const memberCfg = join(f.root, "a", "cairn.json");
+    const onR = wrun(f, write(memberCfg, text({ ...CONFIG, verify: { rerun: true } })));
+    expect(onR.status, "Write a/cairn.json rerun:true").toBe(2);
+    expect(onR.stderr).toContain("an owner-only key in cairn.json (verify.rerun)");
+    expect(wrun(f, bash(`echo '{"verify":{"rerun":true}}' > a/cairn.json`)).status, "shell a/cairn.json").toBe(2);
+    // a sibling (non-owner) key passes; a non-member file is ordinary work
+    expect(wrun(f, write(memberCfg, text({ ...CONFIG, drift: { staleDays: 9 } }))).status, "sibling key").toBe(0);
+    expect(wrun(f, bash(`echo '{"verify":{"rerun":true}}' > b/cairn.json`)).status, "non-member b/cairn.json").toBe(0);
+  });
+});
+
 // #509 -- #291 spelled a plain $NAME / ${NAME} of a same-line NAME=value and
 // nothing else, so an operator on the same variable -- ${HK:0}, ${HK#x},
 // ${HK/X/a}, ${!A}, an array element, or a printf -v, read, mapfile or +=
