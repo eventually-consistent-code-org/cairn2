@@ -1221,7 +1221,7 @@ function carriedValues(args, { longs = [], letter = "", valued = "", joined = fa
 // words that only read, the ones that take a key away or rename a section, and
 // the 2.46+ subcommand that saves a value (#629). Kept beside the harness
 // guard's GIT_CONFIG tables, which read the same forms.
-const CONFIG_VALUE_OPTS = new Set(["--file", "--blob", "--type", "--default", "--get-color", "--comment", "--value", "--url"]);
+const CONFIG_VALUE_OPTS = ["--file", "--blob", "--type", "--default", "--get-color", "--comment", "--value", "--url"];
 const CONFIG_READS = new Set(["--get", "--get-all", "--get-regexp", "--get-urlmatch", "--get-color",
   "--get-colorbool", "-l", "--list", "-e", "--edit", "get", "list", "edit"]);
 const CONFIG_UNSET_SECTION = new Set(["--unset", "--unset-all", "unset", "--remove-section", "--rename-section",
@@ -1239,26 +1239,47 @@ const CONFIG_UNSET_SECTION = new Set(["--unset", "--unset-all", "unset", "--remo
 export function savedConfigCommand(inv) {
   if (inv.sub !== "config") return undefined;
   const words = inv.paths.length ? [...inv.args, ...inv.paths] : [...inv.args];
-  let i = 0;
-  // leading options end at the first operand -- git's parse-options STOP_AT_NON_OPTION
-  for (; i < words.length; i++) {
-    const a = words[i];
-    if (a === "--" || a === "--end-of-options") { i++; break; }
-    if (a.startsWith("-") && a.length > 1) {
-      if (a.startsWith("--")) {
-        const name = a.includes("=") ? a.slice(0, a.indexOf("=")) : a;
-        if (CONFIG_READS.has(name) || CONFIG_UNSET_SECTION.has(name)) return undefined;
-        if (!a.includes("=") && CONFIG_VALUE_OPTS.has(name)) i++; // -f/--file and kin consume their value
-      } else if (a === "-f") i++;
-      continue;
-    }
-    break;
+  // #683 -- git takes a 2.46 subcommand (`set`) only as the FIRST word; an
+  // option before it stays in the legacy syntax (`git config --file F set …`
+  // is "no action specified", measured git 2.56.1). `set` then reads its own
+  // options before the key, so skip options past it too. A read or take-away
+  // option seen first carries no command.
+  let key, value;
+  if (words[0] === "set") {
+    const j = skipConfigOpts(words, 1);
+    if (j < 0) return undefined;
+    [key, value] = [words[j], words[j + 1]];
+  } else {
+    const i = skipConfigOpts(words, 0);
+    if (i < 0 || CONFIG_READS.has(words[i]) || CONFIG_UNSET_SECTION.has(words[i])) return undefined;
+    [key, value] = [words[i], words[i + 1]];
   }
-  const rest = words.slice(i);
-  if (CONFIG_READS.has(rest[0]) || CONFIG_UNSET_SECTION.has(rest[0])) return undefined;
-  const [key, value] = rest[0] === "set" ? [rest[1], rest[2]] : [rest[0], rest[1]];
   if (key === undefined || value === undefined || !readAsCommand(key)) return undefined;
   return value.replace(/^!/, "");
+}
+
+/**
+ * The index of the first operand at or after `from`, skipping git config
+ * options (#683). git stops reading options at the first non-option
+ * (parse-options STOP_AT_NON_OPTION) and reads a value-taking option by its
+ * unique-prefix abbreviation (`--com` is `--comment`, `--fil` is `--file`,
+ * `--val` is `--value`: measured, git 2.56.1), consuming the next word as its
+ * value. A read or a take-away option seen here means the call saves no
+ * command, and -1 says so.
+ */
+function skipConfigOpts(words, from) {
+  let i = from;
+  for (; i < words.length; i++) {
+    const a = words[i];
+    if (a === "--" || a === "--end-of-options") return i + 1;
+    if (!a.startsWith("-") || a.length <= 1) break;
+    if (a.startsWith("--")) {
+      const name = a.includes("=") ? a.slice(0, a.indexOf("=")) : a;
+      if (CONFIG_READS.has(name) || CONFIG_UNSET_SECTION.has(name)) return -1;
+      if (!a.includes("=") && longNames(name, CONFIG_VALUE_OPTS).length) i++; // consumes its value
+    } else if (a === "-f") i++;
+  }
+  return i;
 }
 
 /**

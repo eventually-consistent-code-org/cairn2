@@ -4432,7 +4432,13 @@ function degitTargets(words, add) {
  * the guard can't see (Not seen).
  */
 function gitConfigTargets(rest, seg, ctx, add, out) {
-  const words = fullNames(ctx.positional ? rest.map((a) => a.replace(POSITIONAL, ctx.positional)) : rest, ["--file"]);
+  // #683 -- expand the unique-prefix abbreviation of EVERY value-taking git
+  // config option, not --file alone: git reads `--com x core.hooksPath /tmp/h`
+  // as `--comment x` then key core.hooksPath (measured, git 2.56.1), so an
+  // abbreviated option before the key swallows the next word and the real key
+  // follows. With only --file expanded, `--com` was a bare flag and `x` was read
+  // as the key. GIT_CONFIG.long is that value-taking set.
+  const words = fullNames(ctx.positional ? rest.map((a) => a.replace(POSITIONAL, ctx.positional)) : rest, GIT_CONFIG.long);
   const { opts, operands } = parseOpts(words, GIT_CONFIG);
   const names = opts.map((o) => o.name);
   const sub = fold(operands[0] ?? "");
@@ -4546,32 +4552,87 @@ function keyPaths(row, value) {
 }
 
 /**
+ * Physical lines joined where git joins them (#684): a `\` at the end of a line
+ * continues onto the next, so git reads one value from `editor = true \<nl>&&
+ * cp …`. A `\` is itself the escape, so the trailing run's parity decides -- an
+ * odd count ends in a real continuation, an even one (`val\\`) does not. A
+ * trailing `\` at end of input has no next line, so its text is kept and the `\`
+ * dropped (measured, git 2.56.1).
+ */
+function joinConfigLines(text) {
+  const out = [];
+  let buf = null;
+  for (const phys of String(text ?? "").split("\n")) {
+    const cur = (buf === null ? "" : buf) + phys.replace(/\r$/, "");
+    if (/(\\*)$/.exec(cur)[1].length % 2 === 1) buf = cur.slice(0, -1);
+    else { out.push(cur); buf = null; }
+  }
+  if (buf !== null) out.push(buf);
+  return out;
+}
+
+/**
+ * The value git stores for a `key = <raw>` line, read by git's own grammar
+ * (#684), or null for a line git would reject (so nothing is saved). A `"`
+ * toggles quoting; `;`/`#` begin a comment only OUTSIDE quotes (so `"true ;"`
+ * keeps its `;`); trailing whitespace outside quotes is trimmed; and `\`
+ * escapes `n`/`t`/`b`/`"`/`\` -- any other `\x`, or an unterminated quote,
+ * is a git parse error (null). Measured, git 2.56.1.
+ */
+const CONFIG_ESCAPE = Object.freeze({ n: "\n", t: "\t", b: "\b", '"': '"', "\\": "\\" });
+function parseConfigValue(raw) {
+  raw = raw.replace(/^[ \t]+/, ""); // git skips whitespace after the `=` before the value begins
+  let out = "";
+  let end = 0;
+  let quoted = false;
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw[i];
+    if (c === "\\") {
+      const n = raw[i + 1];
+      if (n === undefined) break; // a dangling `\` at end of input: keep the text so far
+      const esc = CONFIG_ESCAPE[n];
+      if (esc === undefined) return null; // git rejects any other escape
+      out += esc; end = out.length; i++;
+      continue;
+    }
+    if (c === '"') { quoted = !quoted; continue; }
+    if (!quoted && (c === ";" || c === "#")) break; // a comment ends the value
+    out += c;
+    if (quoted || !/\s/.test(c)) end = out.length; // trailing unquoted whitespace is trimmed
+  }
+  return quoted ? null : out.slice(0, end);
+}
+
+/**
  * The key=value assignments a git config file's text spells (#624), each
  * [fullKey, value]: a `[section]` or `[section "sub"]` header sets the prefix
  * (git allows `[section] key = value` on one line too), `key = value` is one
  * assignment, a bare key is a true boolean, and a `#`/`;` comment is dropped.
- * Enough of git's config grammar to read what a raw write would set; the bytes
- * a hostile value could hide behind are the stated limit, as for the pointer words.
+ * Follows git's INI grammar (#684): lines are joined at a `\`-continuation
+ * first, then each value is read by parseConfigValue so a quoted `;`/`#` stays
+ * and a continued value is read whole; a line git would reject is skipped.
  */
 function configAssignments(text) {
   const out = [];
   let section = "";
-  for (const rawLine of String(text ?? "").split(/\r?\n/)) {
-    let line = rawLine.replace(/\s+[;#].*$/, "").replace(/^[;#].*$/, "").trim();
-    if (!line) continue;
+  for (const joined of joinConfigLines(text)) {
+    let line = joined.trim();
+    if (!line || /^[;#]/.test(line)) continue;
     const sec = /^\[\s*([^\]]+?)\s*\](.*)$/.exec(line);
     if (sec) {
       const sub = /^([A-Za-z0-9.-]+)\s+"(.*)"$/.exec(sec[1].trim());
       section = sub ? `${sub[1]}.${sub[2]}` : sec[1].replace(/\s+/g, "");
       line = sec[2].trim();
-      if (!line) continue;
+      if (!line || /^[;#]/.test(line)) continue;
     }
-    const kv = /^([A-Za-z0-9.-]+)\s*=\s*(.*)$/.exec(line);
-    const name = kv ? kv[1] : /^([A-Za-z0-9.-]+)$/.exec(line)?.[1];
+    const eq = line.indexOf("=");
+    const name = eq < 0
+      ? /^([A-Za-z0-9.-]+)/.exec(line)?.[1]
+      : /^([A-Za-z0-9.-]+)$/.exec(line.slice(0, eq).trim())?.[1];
     if (!name) continue;
-    const key = section ? `${section}.${name}` : name;
-    const value = kv ? kv[2].trim().replace(/^"(.*)"$/, "$1") : "true";
-    out.push([key, value]);
+    const value = eq < 0 ? "true" : parseConfigValue(line.slice(eq + 1));
+    if (value === null) continue; // git would reject this line, so nothing is saved
+    out.push([section ? `${section}.${name}` : name, value]);
   }
   return out;
 }
