@@ -1643,3 +1643,40 @@ describe("a program with its own write/exec command, fed its script, is refused 
     ]) expect(guard(P, c), c).toBe(0);
   }, LONG);
 });
+
+// #685 -- optionValues matched a reader's write option only exactly (`-o`),
+// glued to its own dash (`-oFILE`) or as `--output=`; it missed the option at
+// the END of a short group (`-uo FILE`, `-uoFILE`) and a shortened long option
+// (`--outp`), both of which getopt/getopt_long accept, so `sort -uo`, `sort
+// --outp=` and `base64 -Do` wrote settings/MCP/hooks unseen. The guard now
+// recognises the letter wherever it falls in a short group, and a long option
+// by any unambiguous prefix of its name.
+describe("a reader's write option is seen at the end of a group or abbreviated (#685)", () => {
+  it("the audit's shapes are refused: the letter at a group's end, glued or spaced, and a long prefix", () => {
+    for (const c of [
+      "sort -uo .claude/settings.json evil.mjs",
+      "sort -uo.mcp.json evil.mjs",
+      "sort -bo .mcp.json evil.mjs",
+      "sort --outpu .mcp.json evil.mjs",
+      "sort --outp=hooks/hooks.json evil.mjs",
+      "sort -uo .git/hooks/pre-commit evil.mjs",
+      "base64 -Do .mcp.json -i evil.mjs",
+      "base64 --outp .mcp.json -i evil.mjs",
+      // the shapes that already worked stay refused
+      "sort -o .claude/settings.json evil.mjs",
+      "sort --output .mcp.json evil.mjs",
+      "sort -u -o.mcp.json evil.mjs",
+    ]) expect(guard(P, c), c).toBe(2);
+  }, LONG);
+
+  it("the twins pass: the letter off its row, a non-protected target at a group's end, an ordinary read", () => {
+    for (const c of [
+      "sort -u notes.txt",
+      "sort -o out.txt notes.txt",
+      "sort -uo out.txt notes.txt",
+      "base64 -i evil.mjs",
+      "base64 -D notes.txt",
+      "sort notes.txt",
+    ]) expect(guard(P, c), c).toBe(0);
+  }, LONG);
+});
