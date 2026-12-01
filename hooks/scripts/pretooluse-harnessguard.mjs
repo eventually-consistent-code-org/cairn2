@@ -3364,11 +3364,18 @@ function ownerHit(raw, changed, text) {
 
 /** The hit for a shell line that writes cairn.json and spells an owner-only key (#281), or null -- a removal restores the defaults. */
 function ownerLineHit(targets, text) {
-  // #655 -- cairn.json with a piece glued onto its name, #550 -- a glob target
+  // #688 -- judge the path a link made on the line resolves to, as judge() does
+  // via reached(): the same `ln -s` that is followed for hooks/.mcp.json is
+  // followed for the owner-key check too, never the spelled path alone. #655 --
+  // cairn.json with a piece glued onto its name, #550 -- a glob target
   // (cairn.jso?): both are cairn.json once the shell has filled them in.
-  const couldBeConfig = (abs) => spellings(abs).some((p) => ROOTS.some((root) => couldBe(p, join(root, "cairn.json"))));
-  const t = targets.find((x) => x.abs && x.mode === "write"
-    && (isProjectConfig(x.abs) || ((glued(x.abs) || HAS_STANDIN.test(x.abs)) && couldBeConfig(x.abs))));
+  const hitsConfig = (p) => ROOTS.some((root) => same(p, join(root, "cairn.json"))) || FOCUS_CONFIGS.some((cfg) => same(p, cfg));
+  const couldHitConfig = (p) => ROOTS.some((root) => couldBe(p, join(root, "cairn.json")));
+  const reachesConfig = (x) => {
+    const loose = glued(x.abs) || HAS_STANDIN.test(x.abs);
+    return reached(x.abs, x.maker).some((p) => !isLost(p) && (hitsConfig(p) || (loose && couldHitConfig(p))));
+  };
+  const t = targets.find((x) => x.abs && x.mode === "write" && reachesConfig(x));
   if (!t) return null;
   // #550 -- read the key off the raw line (a JSON/C escape ownerKeyInText decodes)
   // and off the line as the shell reads it (quotes joined, variables filled)
