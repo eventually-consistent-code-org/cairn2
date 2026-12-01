@@ -516,3 +516,45 @@ describe("seeded lines: wherever a fed program ran the destructive command, a gu
     expect(missed, `${missed.length} of ${ranDestructive} lines that ran a destructive git passed every guard`).toEqual([]);
   }, LONG);
 });
+
+describe("a script that reaches sed or a shell by one more hop (#651)", () => {
+  it("a shell fed text the line spells, reached through a runner, is refused", () => {
+    // find hands its standard input down to the shell it starts; the here-string
+    // is a real shell write, so the #641 guess that reads find's stdin refuses it
+    for (const c of [
+      "find . -name f -exec bash \\; <<< 'echo x > hooks/hooks.json'",
+    ]) expect(refusedBy(P, c), c).toContain("harness");
+  }, LONG);
+
+  it("a sed script read through a symlink the line makes to standard input is refused", () => {
+    for (const c of [
+      "ln -s /dev/stdin s; sed -n -f s f <<< 'w hooks/hooks.json'",
+      "ln -s /dev/stdin s; sed -n -f s f <<< 'w .mcp.json'",
+    ]) expect(refusedBy(P, c), c).toContain("harness");
+  }, LONG);
+
+  it("the everyday twins pass: a reader reached through a runner, and a symlinked stdin that only reads or writes an ordinary file", () => {
+    for (const c of [
+      "find . -name f -exec bash \\; <<< 'ls hooks'",
+      "ln -s /dev/stdin s; sed -n -f s f <<< '1,5p'",
+      "ln -s /dev/stdin s; sed -n -f s f <<< 'w report.txt'",
+    ]) expect(refusedBy(P, c), c).toEqual([]);
+  }, LONG);
+
+  it("the stated limits stay, named (#651, #641, #644): a path named to a program the guard can't see write it, a fed script the line does not spell", () => {
+    // find -exec sed -f /dev/stdin: the here-string `w FILE` fed to find (a
+    // maybe-shell) reads in guess as `w` plus a named operand, the same limit as
+    // `echo 'w FILE' | ed` -- refusing it would refuse harmless prose fed to a
+    // shell, so it stays unseen. xargs puts the fed text into sed's -e as an
+    // opaque stdin marker, and a -f file written a step earlier is content the
+    // line read back, not spelled (#556, #644); a base64 decode and a `$(...)`
+    // substitution are likewise unreadable with no protected path on the line.
+    for (const c of [
+      "find . -name f -exec sed -n -f /dev/stdin {} + <<< 'w hooks/hooks.json'",
+      "echo 'w hooks/hooks.json' | xargs -I{} sed -n -e {} f",
+      "printf 'w hooks/hooks.json\\n' > s.sed; sed -n -f s.sed f",
+      "echo aGVsbG8K | base64 -d | sed -n -f - f",
+      "sed -n \"$(cat s.txt)\" f",
+    ]) expect(refusedBy(P, c), c).toEqual([]);
+  }, LONG);
+});
