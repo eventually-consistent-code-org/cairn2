@@ -4062,6 +4062,27 @@ function printfTexts(args) {
 }
 
 /**
+ * The lines an unquoted here-document hands the shell that reads it (#682). The
+ * outer shell processes the body before the fed shell sees it, so a backslash
+ * before `\\`, `$` or a backtick is the outer shell's and is gone: `cp evil
+ * .git/hooks/pre-commit \$y` reaches the fed shell as `... $y`, and `$y` vanishes.
+ * Read both the body as typed and the handed form, as the sed-fed path does
+ * (pretooluse-harnessguard.mjs sedFedFrom), so neither reading is missed. A quoted
+ * here-document (`<<'E'`) the outer shell passes verbatim, so it is left as typed.
+ */
+function handedHeredocs(docs) {
+  const out = [];
+  for (const h of docs) {
+    out.push(h.body);
+    if (!h.quoted && /\\[\\$`\n]/.test(h.body)) {
+      const handed = h.body.replace(/\\\n/g, "").replace(/\\([\\$`])/g, "$1");
+      if (handed !== h.body) out.push(handed);
+    }
+  }
+  return out;
+}
+
+/**
  * The text a command prints into a pipe, as a shell reading it would run it
  * (#530), or null when the guard can't say. `words` are the command's words,
  * spelled and unwrapped; `seg` is its segment. Read, every way a shell may print
@@ -4086,7 +4107,7 @@ export function printedText(words, seg, wild = new Set()) {
     return texts === null ? null : [...new Set(texts)];
   }
   if (name === "cat" && args.every((a) => a === "-")) {
-    const own = [...seg.heredocs.map((h) => h.body), ...(seg.herestrings ?? [])];
+    const own = [...handedHeredocs(seg.heredocs), ...(seg.herestrings ?? [])];
     return own.length ? own : null;
   }
   return null;
@@ -4113,7 +4134,7 @@ export function printedText(words, seg, wild = new Set()) {
  * are read. Asserted against real bash by shell-words.test.ts "(#593)".
  */
 export function stdinLines(seg, fed = [], text = null) {
-  const own = [...seg.heredocs.map((h) => h.body), ...(seg.herestrings ?? [])];
+  const own = [...handedHeredocs(seg.heredocs), ...(seg.herestrings ?? [])];
   const more = feedLines(seg.feeds ?? [], seg.fds, text);
   if (more === null) return null;
   own.push(...more);
