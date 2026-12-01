@@ -6017,6 +6017,58 @@ function scriptedWrites(args, ctx, out, add) {
     if (readsLikeShell(a)) for (const t of deeper(a, ctx)) if (!t.deep) out.push(t);
     else scriptTokens(a, out, add);
   }
+  // #686 -- a vim/ex script, carried across its `-c` / `--cmd` / `+cmd` words:
+  // read apart from the loop above, which sees each word alone and so takes
+  // vim's `:file` for the `file` reader, skips a no-blank `w!PATH`, and loses a
+  // `:cd` before the next word.
+  exScriptWrites(args, add);
+}
+
+/**
+ * What a vim/ex command-line script writes (#686): the directives handed by
+ * `-c`, `--cmd` and a `+cmd` word, read in order as ex commands (parted on `|`
+ * and newlines) with the editor's own grammar. `:cd`/`:lcd` move the directory
+ * a later relative path resolves under; `:file NAME` renames the buffer, so a
+ * bare `:w` after it writes NAME; a write (`w`, `wq`, `x`, `update`, `saveas`,
+ * `!` or not, a blank before the path or not) names the path it is given,
+ * resolved under the cd. A write with no path of its own writes the buffer
+ * `:file` set, or else the operand the editor opened -- which is judged already
+ * where every handed word is (#556), so none is added here.
+ */
+function exScriptWrites(args, add) {
+  const directives = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if ((a === "-c" || a === "--cmd") && i + 1 < args.length) directives.push(args[++i]);
+    else if (a.length > 1 && a[0] === "+" && a[1] !== "+") directives.push(a.slice(1));
+  }
+  if (!directives.length) return;
+  // the shortest spelling the editor accepts for each command, and its full word
+  const CD = [["cd", "cd"], ["chd", "chdir"], ["lc", "lcd"], ["lch", "lchdir"], ["tc", "tcd"], ["tch", "tchdir"]];
+  const FILE = [["f", "file"]];
+  const WRITE = [["w", "write"], ["wq", "wq"], ["wa", "wall"], ["wqa", "wqall"], ["x", "xit"], ["xa", "xall"],
+    ["exi", "exit"], ["up", "update"], ["sav", "saveas"], ["wn", "wnext"], ["wp", "wprevious"]];
+  const is = (name, table) => table.some(([min, full]) => full.startsWith(name) && name.length >= min.length);
+  let cwd = "";
+  let buffer = null;
+  const under = (p) => (isAbsolute(p) ? p : join(cwd, p));
+  for (const directive of directives) {
+    if (directive.length > MAX_PATTERN) continue;
+    for (const piece of directive.split(/[|\n]/)) {
+      // drop a leading colon, blanks, and a line range/address before the command
+      const body = piece.replace(/^[\s:]+/, "").replace(/^[-+.$%0-9,;]+/, "");
+      const m = /^([a-zA-Z]+)(!?)\s*(.*)$/.exec(body);
+      if (!m) continue;
+      const name = m[1].toLowerCase();
+      const arg = m[3].trim().replace(/^['"]|['"]$/g, "");
+      if (is(name, CD)) { if (arg) cwd = isAbsolute(arg) ? arg : join(cwd, arg); }
+      else if (is(name, FILE)) { if (arg) buffer = under(arg); }
+      else if (is(name, WRITE)) {
+        if (arg) add(under(arg));
+        else if (buffer !== null) add(buffer);
+      }
+    }
+  }
 }
 
 /**
