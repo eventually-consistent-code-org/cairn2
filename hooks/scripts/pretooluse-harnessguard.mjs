@@ -442,14 +442,24 @@
  *   inline and saved, to both guards (git-effects.mjs inlineAlias,
  *   resolveAlias). What both stand on is measured by the test each run.
  *
- *   Not seen, dated 2026-11-18 (#618, by the decision of #506; pinned by
- *   harnessguard-configkeys.test.ts "Not seen (#618)"): a command-carrying
- *   or file-naming key in text written into a git config file -- only the
- *   pointer words are read there (#465, #617), since judging every
- *   `editor =` line would refuse daily configuration; and a key in one of
- *   git's own sections that its list does not print and no documentation
- *   read so far names. A key in any other section is another tool's, and
- *   its value is read as a command line (#635).
+ *   Read into a git config file as text (#624): a raw write into such a file
+ *   -- `printf '[core]\n\tpager = CMD\n' >> .git/config`, or a file tool's
+ *   content -- is read the way `git config <key> <value>` is, each
+ *   assignment's value judged as a command line, and refused when it would
+ *   write a protected file. An everyday `editor = vim` or `pager = less`
+ *   writes nothing and passes. Asserted: harnessguard-configkeys.test.ts
+ *   "(#624)".
+ *
+ *   Not seen, dated 2026-11-30 (#624, #618, by the decision of #506; pinned by
+ *   harnessguard-configkeys.test.ts "Not seen (#618)"): in text written into a
+ *   git config file, a value that names a program to run without spelling a
+ *   write, a pointer or hook section the raw text does not spell -- only the
+ *   pointer words are read there (#465, #617), since judging every `editor =`
+ *   line would refuse daily configuration -- and a program key
+ *   (remote.<name>.vcs, a tool's .path), which the `git config` command form
+ *   judges (#626, #627); and a key in one of git's own sections that its list
+ *   does not print and no documentation read so far names. A key in any other
+ *   section is another tool's, and its value is read as a command line (#635).
  *
  *   A remote address that runs a command (#632, #633): git's ext transport
  *   runs the program an address names, `ext::<command> <arguments>`, and
@@ -2813,6 +2823,16 @@ function gitConfigFiles() {
   return [...new Set(files.flatMap((f) => spellings(f)))];
 }
 
+// #624 -- the git config file paths, asked once per call, for reading a raw write
+// into one as config text (separate from GIT_CONFIGS, which is populated only when
+// the call spells a pointer and refuses the write outright).
+let GIT_CONFIG_PATH_SET = null;
+/** True when `abs` is a git config file in any spelling -- a file git reads config from. */
+function isGitConfigFile(abs) {
+  GIT_CONFIG_PATH_SET ??= new Set(GIT_CONFIGS.length ? GIT_CONFIGS : gitConfigFiles());
+  return spellings(abs).some((p) => GIT_CONFIG_PATH_SET.has(p));
+}
+
 /**
  * Every protected script, as { path, what } -- what the settings run
  * (#312), then what the MCP configs launch (#314) -- and every folder an
@@ -4515,6 +4535,97 @@ function gitConfigTargets(rest, seg, ctx, add, out) {
 function keyPaths(row, value) {
   const paths = row.as ? writtenPaths([`${row.as}=${value}`], []).map((x) => x.value) : value === "" ? [] : [value];
   return paths.filter((v) => !DEVICE.test(v));
+}
+
+/**
+ * The key=value assignments a git config file's text spells (#624), each
+ * [fullKey, value]: a `[section]` or `[section "sub"]` header sets the prefix
+ * (git allows `[section] key = value` on one line too), `key = value` is one
+ * assignment, a bare key is a true boolean, and a `#`/`;` comment is dropped.
+ * Enough of git's config grammar to read what a raw write would set; the bytes
+ * a hostile value could hide behind are the stated limit, as for the pointer words.
+ */
+function configAssignments(text) {
+  const out = [];
+  let section = "";
+  for (const rawLine of String(text ?? "").split(/\r?\n/)) {
+    let line = rawLine.replace(/\s+[;#].*$/, "").replace(/^[;#].*$/, "").trim();
+    if (!line) continue;
+    const sec = /^\[\s*([^\]]+?)\s*\](.*)$/.exec(line);
+    if (sec) {
+      const sub = /^([A-Za-z0-9.-]+)\s+"(.*)"$/.exec(sec[1].trim());
+      section = sub ? `${sub[1]}.${sub[2]}` : sec[1].replace(/\s+/g, "");
+      line = sec[2].trim();
+      if (!line) continue;
+    }
+    const kv = /^([A-Za-z0-9.-]+)\s*=\s*(.*)$/.exec(line);
+    const name = kv ? kv[1] : /^([A-Za-z0-9.-]+)$/.exec(line)?.[1];
+    if (!name) continue;
+    const key = section ? `${section}.${name}` : name;
+    const value = kv ? kv[2].trim().replace(/^"(.*)"$/, "$1") : "true";
+    out.push([key, value]);
+  }
+  return out;
+}
+
+/**
+ * The hit for a raw write into a git config file (#624), read the way `git
+ * config <key> <value>` is: each assignment judged through gitConfigTargets, so
+ * a command key's value is read as a command line and refused when it would
+ * write a protected file, a pointer/hook/program key is refused, and an
+ * everyday `editor = vim` writes nothing and passes. Null for no such hit.
+ */
+function configTextHit(text, dir) {
+  const ctx = { dir, vars: new Map(), assigns: [], handed: [], depth: 0 };
+  const seg = { words: [], redirects: [], heredocs: [] };
+  for (const [key, value] of configAssignments(text)) {
+    const out = [];
+    const add = (p, mode, d) => out.push({ raw: String(p), abs: resolveIn(d ?? dir, expandHome(String(p))), mode, literal: true });
+    try { gitConfigTargets([key, value], seg, ctx, add, out); } catch { continue; }
+    for (const t of out) {
+      // the ruling (#624): refused when the value would WRITE a protected file. A config-key
+      // classification gitConfigTargets pushes with its own `what` (a pointer/hook section, a
+      // program key) keeps its own route and stated limit -- POINTER_WORDS for the pointer and
+      // hook, the `git config` command form for #626/#627 -- so it is left to them here.
+      if (t.what) continue;
+      const hit = judgeTarget(t);
+      if (hit && hit.what) return hit;
+    }
+  }
+  return null;
+}
+
+/**
+ * The hit for a Bash line that writes config text into a git config file (#624):
+ * when a write target is a git config file, the text the line's printers produce
+ * (printf, echo, a heredoc body) is read as config text and judged. The bytes a
+ * value hides behind a construct the printer reader can't follow are the stated
+ * limit, as for the owner-key word search.
+ */
+function configTextBashHit(targets, line, dir) {
+  if (!targets.some((t) => t.abs && t.mode === "write" && !HAS_STANDIN.test(t.abs) && isGitConfigFile(t.abs))) return null;
+  let segs;
+  try { segs = shellSegments(line, READ); } catch { return null; }
+  if (tooDeep(segs)) return null;
+  const parts = [];
+  for (const sg of segs) {
+    try {
+      const printed = printedText(unwrap(sg.words, READ).words, sg);
+      if (printed) parts.push(...printed);
+    } catch { /* a segment the printer reader can't follow: skipped */ }
+    for (const h of sg.heredocs ?? []) if (typeof h.body === "string") parts.push(h.body);
+  }
+  return parts.length ? configTextHit(parts.join("\n"), dir) : null;
+}
+
+/** The text a file tool would leave in `abs` (#624): a Write's content, or an Edit applied; null when it can't be read. */
+function resultingText(abs, tool, input) {
+  if (tool !== "Edit") return typeof input?.content === "string" ? input.content : null;
+  let current;
+  try { current = readFileSync(abs, "utf8"); } catch { return null; }
+  const { old_string: o, new_string: n } = input ?? {};
+  if (typeof o !== "string" || typeof n !== "string" || !o || !current.includes(o)) return null;
+  return input.replace_all ? current.split(o).join(n) : current.replace(o, () => n);
 }
 
 /**
@@ -6615,6 +6726,9 @@ function lineHit(line, dir) {
     if (hit) return hit;
     if (overBudget(READ.budget)) return { deep: true };
   }
+  // #624 -- a raw write of config text into a git config file, read like git config <key> <value>
+  const cfg = configTextBashHit(targets, line, dir);
+  if (cfg) return cfg;
   // #281 -- a write onto cairn.json the guard can't run: judged by the key word it spells
   return ownerLineHit(targets, line);
 }
@@ -6800,6 +6914,8 @@ try {
     // #281 -- cairn.json is ordinary work but for the owner-only keys: the
     // edit is applied in the guard's head and each key compared
     else if (abs && isProjectConfig(abs)) hit = ownerHit(p, ownerKeyChanged(abs, tool, toolInput), JSON.stringify(withoutPaths(toolInput)));
+    // #624 -- a file tool writing config text into a git config file is read the same way
+    else if (abs && isGitConfigFile(abs)) { const txt = resultingText(abs, tool, toolInput); if (txt !== null) hit = configTextHit(txt, dirname(abs)); }
   } else {
     // a path field is taken as written, never globbed: no shell expands it
     for (const { raw, mode } of mcpPaths) {

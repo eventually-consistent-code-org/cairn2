@@ -762,7 +762,7 @@ describe("what else the walk found: a key that names a file git writes, and the 
     const header = source.slice(0, source.indexOf(" */"));
     expect(header).toContain("The key list is held to git's own (#618)");
     expect(header).toContain("WRITTEN_KEYS");
-    const start = header.indexOf(" *   Not seen, dated 2026-11-18 (#618");
+    const start = header.indexOf(" *   Not seen, dated 2026-11-30 (#624, #618");
     expect(start).toBeGreaterThan(0);
     const block = header.slice(start, header.indexOf("\n *\n", start)).replace(/\n \*\s+/g, " ");
     for (const shape of ["in text written into a git config file", "only the pointer words are read there",
