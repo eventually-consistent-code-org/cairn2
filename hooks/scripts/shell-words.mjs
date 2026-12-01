@@ -2992,7 +2992,14 @@ export function lineVars(seg, vars, opts = {}) {
       if (w.slice(1).some((a) => /^-[a-zA-Z]*n/.test(a) || /^[^=]*[$`]/.test(a))) out.set(GONE_ALL, true);
     }
   } else if (w[0] === "eval") {
-    for (const inner of shellSegments(evalCommandString(w.slice(1)) ?? "", opts.read ?? {})) lineVars(inner, out, opts);
+    // #681 -- the eval's words carry the scope's values, as the command-reading path spells
+    // them before evalCommandString: `s='unset x'; eval "$s"` runs `unset x` in this shell, so
+    // `x` is gone for the words after it. Spell each word through the scope so the word-expansion
+    // path applies the eval's effect the command path already does; fall back to the words as
+    // typed when one can't be read off the scope.
+    const spelled = w.slice(1).map((a) => valueOf(a, out, opts));
+    const words = spelled.every((v) => Array.isArray(v) && v.length === 1) ? spelled.map((v) => v[0]) : w.slice(1);
+    for (const inner of shellSegments(evalCommandString(words) ?? "", opts.read ?? {})) lineVars(inner, out, opts);
   } else if (w[0] === "trap") {
     // #654 -- a trap's command runs in this shell, between the line's own: read for what it assigns and unsets
     const body = w.slice(1).find((a) => !/^-/.test(a));
