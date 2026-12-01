@@ -1568,8 +1568,16 @@ const SED_FEED_UNREAD = "feeds sed its script from text another command makes, w
 const SED_FED_CAP = 32;
 // the files a pattern in sed's -f word may find that are standard input or a descriptor (sedScriptNames)
 const SED_FED_NAMES = Object.freeze(["/dev/stdin", ...Array.from({ length: 10 }, (_, n) => [`/dev/fd/${n}`, `/proc/self/fd/${n}`]).flat()]);
-// awk's `print > "file"` and `>> "file"`.
-const AWK_WRITE = />>?\s*"([^"]+)"/g;
+// #625 -- the markers that say an awk script could write a file: a `>`/`>>`
+// redirect, a `| "cmd"` pipe, system(). With one (or gawk -i inplace) awk's
+// words and operands are judged as names it might write (awkTargets); the
+// language itself is not parsed, by the owner's rule of 2026-11-18 (#637).
+const AWK_WRITES = /[>|]|system/;
+// #637 -- the characters that part one path-shaped token from the next inside a
+// script in a tool's own language or one fed to it (scriptTokens): everything
+// but a path's own characters, so `hooks/hooks.json` comes whole out of
+// `>"hooks/hooks.json"}` or `.output hooks/hooks.json`.
+const SCRIPT_SPLIT = /[^\w./~@+-]+/;
 // An interpreter runs the first bare word it is handed as its script, which
 // it reads; the words after it are the script's, and it may write them.
 const INTERPRETERS = /^(?:node|nodejs|deno|bun|python[\d.]*|pypy[\d.]*|ruby|perl|php|lua|rscript)$/;
@@ -5694,20 +5702,84 @@ function sedTargets(args, ctx, out, add, seg) {
 }
 
 /**
- * What awk writes (#556): every file it is handed under gawk's `-i inplace`,
- * and the file a `print > "name"` in its script names. A script in a file
- * (-f) is content the line doesn't spell, and so is a name the script
- * builds.
+ * Every path-shaped token in a script text, judged as a write the program
+ * might make (#625, #637). A command substitution's output is Not seen (#289),
+ * so a `$(...)` or backtick span is dropped before the split; what is left is
+ * parted on everything but a path's own characters, and each piece spelled as a
+ * guess, dropped when it can't be placed. The split keeps a glob character so
+ * `spelled` reads it as the character it is, never a pattern.
  */
-function awkTargets(args, add) {
+function scriptTokens(text, out, add) {
+  const bare = String(text).replace(/`[^`]*`/g, " ").replace(/\$\([^()]*\)/g, " ");
+  for (const piece of bare.split(SCRIPT_SPLIT)) spelled(piece, out, add, true);
+}
+
+/** True when the reader reads `text` to its end as a shell would, nothing left open or nested past its depth (#637, as shell-words' readsAsShell). */
+function readsLikeShell(text) {
+  const budget = readBudget();
+  const segs = shellSegments(text, { ...READ, budget });
+  return !tooDeep(segs) && !budget.open && !budget.parted && !overBudget(budget);
+}
+
+/**
+ * The owner's rule of 2026-11-18 (#637) for a program off the reader-only list
+ * that takes a script in its own language on the command line: a quoted word is
+ * a directive the tool runs (`ex -c 'w! file'`, `vim -es -c 'w! file'`, sqlite3's
+ * `.output file`), read as the command it would be. Where that parses as a shell
+ * line, a reader among its words still only reads (`tmux new-session -d 'ls
+ * hooks'`), while an unknown command writes its operand (`w!`, `.output`) the
+ * same way a word handed an unknown program is a write (#556); where it is no
+ * shell line, every path-shaped token of it is a write it might make
+ * (scriptTokens). A reader on the list is left alone and an interpreter stays
+ * under the #289/#556 decision; both are kept out where this is called.
+ *
+ * Not read here: what the tool is FED on standard input. A program's stdin is
+ * read as a possible shell (#641), where a protected path named to no program
+ * that writes it is not a write (`echo 'see hooks/hooks.json ...' | someshell`
+ * passes). A tool whose stdin is its OWN non-shell language (`echo 'w FILE' |
+ * ed`, m4's `syscmd` fed in) cannot be told from that shell by name alone, so
+ * it stays a stated limit (Not seen, #637), while a real shell write fed in
+ * (`printf '...cp FILE\\n' | make -f -`) is refused by that same guess (#641).
+ */
+function scriptedWrites(args, ctx, out, add) {
+  for (const a of args) {
+    // a tool's write directive is a short word; one too long to be one is left
+    // to the main read's budget (#522), so this best-effort leg neither spends
+    // that budget on it nor adds a finding of its own
+    if (!/\s/.test(a) || a.length > MAX_PATTERN) continue;
+    if (readsLikeShell(a)) for (const t of deeper(a, ctx)) if (!t.deep) out.push(t);
+    else scriptTokens(a, out, add);
+  }
+}
+
+/**
+ * What awk writes (#556, #625): a reader whose script can write -- a `>` or
+ * `>>` redirect, a `| "cmd"` pipe, system(), or gawk's -i inplace -- writes the
+ * file its script names or reaches through a variable, ARGV or FILENAME, and
+ * the operand it edits in place. By the owner's rule of 2026-11-18 (#637) the
+ * language is not parsed: once the script can write, every path-shaped token of
+ * the line -- the script, a `-v` value, each operand -- is a name it might
+ * write (scriptTokens). A script with no write marker, and one in a file (-f)
+ * with no inplace, make no awk write, so the files awk is handed are read.
+ * awk's standard input is data, not a script, so it is not read here.
+ */
+function awkTargets(args, out, add) {
   const { opts, operands } = parseOpts(args, { short: "fvFie", long: ["--file", "--assign", "--field-separator",
     "--source", "--include", "--load", "--exec"] });
   const inplace = opts.some((o) => (o.name === "-i" || o.name === "--include") && fold(o.value ?? "") === "inplace");
   const typed = opts.filter((o) => (o.name === "-e" || o.name === "--source") && o.value !== null).map((o) => o.value);
   const filed = hasOpt(opts, "-f", "--file", "--exec");
   const scripts = typed.length || filed ? typed : operands.slice(0, 1);
-  for (const s of scripts) for (const m of s.matchAll(AWK_WRITE)) add(m[1]);
-  if (inplace) for (const o of typed.length || filed ? operands : operands.slice(1)) add(o);
+  const scriptText = scripts.join("\n");
+  if (!inplace && !AWK_WRITES.test(scriptText)) return;
+  // a path awk writes sits in a string the script redirects to or pipes to a
+  // shell (`> "f"`, `| "tee f"`), in a `-v name=f` value, or in a `system("...")`
+  // command -- a string the line spells, never a regex (`/hooks/`) or a field.
+  // A read operand becomes a write only when the script reaches it (FILENAME,
+  // ARGV) or edits it in place.
+  for (const s of scripts) for (const m of s.matchAll(/"((?:[^"\\]|\\.)*)"/g)) scriptTokens(m[1], out, add);
+  for (const o of opts) if ((o.name === "-v" || o.name === "--assign") && o.value) scriptTokens(o.value, out, add);
+  if (inplace || /FILENAME|ARGV/.test(scriptText)) for (const o of typed.length || filed ? operands : operands.slice(1)) add(o);
 }
 
 /**
@@ -6155,10 +6227,15 @@ function writeTargets(seg, ctx) {
     // #556 -- what the program itself writes: sed and awk by their script, a
     // reader by its row, any other by every path its words spell
     if (SEDS.has(cmd)) sedTargets(typed, ctx, out, add, seg);
-    else if (AWKS.has(cmd)) awkTargets(typed, add);
+    else if (AWKS.has(cmd)) awkTargets(typed, out, add);
     else {
       namedTargets(cmd, typed, args, ctx, out, add);
       if (known && !READERS.has(cmd)) handedTargets(ctx, out, add);
+      // #637 -- a program off the reader-only list takes a script in its own
+      // language on the command line: a protected path in that directive is a
+      // write it might make. A reader writes only its row, and an interpreter
+      // stays under the #289/#556 decision, so both are kept out here.
+      if (known && !READERS.has(cmd) && !INTERPRETERS.test(cmd) && !ctx.guess) scriptedWrites(typed, ctx, out, add);
     }
     // an alias holds a command line the shell runs when the name is next used
     if (cmd === "alias") {

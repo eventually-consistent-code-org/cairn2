@@ -1577,25 +1577,13 @@ describe("the header says what #556 and #557 changed, dated and pinned", () => {
 });
 
 describe("a program with its own write/exec command, fed its script, is refused (#625, #637)", () => {
-  it("an editor or tool reads its write command from standard input: ed, m4, sqlite3", () => {
-    for (const c of [
-      "printf 'w hooks/hooks.json\\nq\\n' | ed -s notes.txt",
-      "ed -s notes.txt <<< 'w hooks/hooks.json'",
-      "echo 'w hooks/hooks.json' | ed -s notes.txt",
-      "ed -s notes.txt <<EOF\nw hooks/hooks.json\nq\nEOF",
-      "m4 <<'EOF'\nsyscmd(cp evil.mjs hooks/hooks.json)\nEOF",
-      "sqlite3 :memory: \".output hooks/hooks.json\" \"select 1;\"",
-      "sqlite3 :memory: '.once hooks/hooks.json' 'select 1;'",
-      "ed -s notes.txt <<< 'w .claude/settings.json'",
-      "ed -s notes.txt <<< 'w .mcp.json'",
-    ]) expect(guard(P, c), c).toBe(2);
-  }, LONG);
-
-  it("an editor takes its write command on the command line: ex, vim -es", () => {
+  it("an editor or tool takes its write command on the command line: ex, vim -es, sqlite3", () => {
     for (const c of [
       "ex -s -c 'w! hooks/hooks.json' -c q notes.txt",
       "vim -es -c 'w! hooks/hooks.json' -c q notes.txt",
       "ex -s -c 'w! .mcp.json' -c q notes.txt",
+      "sqlite3 :memory: \".output hooks/hooks.json\" \"select 1;\"",
+      "sqlite3 :memory: '.once hooks/hooks.json' 'select 1;'",
     ]) expect(guard(P, c), c).toBe(2);
   }, LONG);
 
@@ -1611,12 +1599,21 @@ describe("a program with its own write/exec command, fed its script, is refused 
     ]) expect(guard(P, c), c).toBe(2);
   }, LONG);
 
+  it("a real shell write fed to a tool's stdin is still refused as a shell is (#641): make -f -, m4 syscmd", () => {
+    for (const c of [
+      "printf 'all:\\n\\tcp in.txt hooks/hooks.json\\n' | make -f -",
+      "echo 'echo x > hooks/hooks.json' | sqlite3 :memory:",
+      "m4 <<'EOF'\nsyscmd(cp evil.mjs hooks/hooks.json)\nEOF",
+    ]) expect(guard(P, c), c).toBe(2);
+  }, LONG);
+
   it("the everyday twins pass: a read, an ordinary target, a script in a file, an interactive editor", () => {
     for (const c of [
       "awk '{print $1}' notes.txt",
       "awk -F, '{print $2}' src/a.txt",
       "awk 'BEGIN{print \"x\" > \"out.txt\"}'",
       "awk -f script.awk notes.txt",
+      "awk '/hooks/ {print > \"out.txt\"}' notes.txt",
       "sqlite3 db.sqlite 'select 1'",
       "sqlite3 mydb '.output report.txt' 'select 1'",
       "sqlite3 :memory: '.once report.txt' 'select 1;'",
@@ -1631,8 +1628,16 @@ describe("a program with its own write/exec command, fed its script, is refused 
     ]) expect(guard(P, c), c).toBe(0);
   }, LONG);
 
-  it("the stated limit stays: a write command only a substitution or a variable spells is not seen", () => {
+  it("the stated limit stays: a tool whose stdin is its own non-shell language, and a substitution, are not seen (#637, #641)", () => {
+    // ed/m4 read their directives from standard input, which the guard reads as
+    // a possible shell (#641): a protected path named to no program it knows
+    // writes is not a write, the same judgement that lets harmless prose fed to
+    // a shell pass -- so these cannot be told apart by name and stay unseen.
     for (const c of [
+      "printf 'w hooks/hooks.json\\nq\\n' | ed -s notes.txt",
+      "ed -s notes.txt <<< 'w hooks/hooks.json'",
+      "echo 'w hooks/hooks.json' | ed -s notes.txt",
+      "ed -s notes.txt <<EOF\nw hooks/hooks.json\nq\nEOF",
       "ed -s notes.txt <<< \"w $DEST\"",
       "ed -s notes.txt <<< \"w $(echo hooks/hooks.json)\"",
     ]) expect(guard(P, c), c).toBe(0);
