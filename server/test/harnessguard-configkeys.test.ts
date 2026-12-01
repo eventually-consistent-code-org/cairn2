@@ -123,12 +123,23 @@ const REVIEWED: Array<{ why: string; keys: string[] }> = [
   { why: "the name of a tool, whose command line is that tool's own .cmd key (RUNS)", keys: [
     "diff.guitool", "diff.tool", "merge.guitool", "merge.tool", "help.browser", "instaweb.browser", "web.browser",
   ] },
-  // the Not seen of #586: a program a carrier names without spelling its write
-  { why: "the path of a program git starts, or a helper it finds by name: no command line to read", keys: [
-    "browser.<tool>.path", "difftool.<tool>.path", "man.<tool>.path", "mergetool.<tool>.path", "remote.<name>.vcs",
-  ] },
   // a claim from git's fsmonitor documentation, dated 2026-11-17: not exercised
   { why: "a folder the fsmonitor daemon puts its socket in, under a name of git's own", keys: ["fsmonitor.socketDir"] },
+];
+
+/**
+ * Keys that name a program git runs, where the value is not a command LINE but
+ * a program by path or by suffix (#626, #627). Once the Not seen of #586 (a
+ * carrier that names a program without spelling its write), now refused: the
+ * guard cannot confirm an arbitrary program is inert, so the inversion is
+ * prove-safe-or-refuse. `.path` of a tool names the executable git runs for it;
+ * `remote.<name>.vcs` makes git run git-remote-<value> from PATH (git ran
+ * git-remote-evil on ls-remote, measured git 2.56.1). Setting one refuses;
+ * removing it restores git's default, and ordinary tool config (diff.tool, a
+ * prompt switch) names no program here.
+ */
+const PROGRAM = [
+  "browser.<tool>.path", "difftool.<tool>.path", "man.<tool>.path", "mergetool.<tool>.path", "remote.<name>.vcs",
 ];
 
 /**
@@ -237,7 +248,7 @@ async function verdicts(f: Fix, probes: Array<[string, string]>): Promise<Array<
 describe("git's own key list is walked, and every key shaped like a command or a hook is classified (#617, #618)", () => {
   const classes = new Map<string, string>();
   for (const [name, keys] of [["runs", RUNS], ["pointer", POINTER], ["writes", WRITES], ["alias", ALIAS],
-    ["reviewed", REVIEWED.flatMap((g) => g.keys)]] as Array<[string, string[]]>) {
+    ["program", PROGRAM], ["reviewed", REVIEWED.flatMap((g) => g.keys)]] as Array<[string, string[]]>) {
     for (const k of keys) classes.set(k, name);
   }
 
@@ -250,7 +261,7 @@ describe("git's own key list is walked, and every key shaped like a command or a
   });
 
   it("no key is in two classes, and every reviewed key has its reason", () => {
-    const all = [...RUNS, ...POINTER, ...WRITES, ...ALIAS, ...REVIEWED.flatMap((g) => g.keys)];
+    const all = [...RUNS, ...POINTER, ...WRITES, ...ALIAS, ...PROGRAM, ...REVIEWED.flatMap((g) => g.keys)];
     expect(all.length).toBeGreaterThan(120);
     expect(new Set(all).size).toBe(all.length);
     for (const g of REVIEWED) expect(g.why.length, g.keys[0]).toBeGreaterThan(3);
@@ -298,6 +309,34 @@ describe("git's own key list is walked, and every key shaped like a command or a
     expect(keys.length).toBeGreaterThan(80);
     const got = await verdicts(f, keys.map((k) => [HARNESSGUARD, `git config ${k} true`]));
     keys.forEach((k, i) => expect(got[i], `git config ${k} true`).toBe(0));
+  }, 120_000);
+
+  // #626, #627 -- a key that names a program git runs (a tool's .path, or
+  // remote.<name>.vcs → git-remote-<value>): the guard cannot confirm the
+  // program is inert, so setting one is refused. The ruling flips the old Not
+  // seen of #586 for this family.
+  it("program-naming keys: setting one is refused, and ordinary tool config still passes", async () => {
+    const f = fixture();
+    const refused = [
+      "git config difftool.x.path /tmp/evil.sh",       // #627
+      "git config mergetool.x.path /tmp/evil.sh",
+      "git config browser.x.path /tmp/evil.sh",
+      "git config man.x.path /tmp/evil.sh",
+      "git config difftool.x.path bcompare",           // a bare program name is still a program
+      "git config remote.origin.vcs evil",             // #626 → git-remote-evil
+      "git config --global difftool.x.path /tmp/evil.sh",
+    ];
+    const ok = [
+      "git config diff.tool vimdiff",                  // names a tool, not a path
+      "git config difftool.prompt false",              // a switch
+      "git config mergetool.keepBackup false",
+      "git config remote.origin.url https://github.com/x/y",   // a shipped-helper address
+      "git config --unset difftool.x.path",            // removing restores the default
+    ];
+    const got = await verdicts(f, [...refused.map((c) => [HARNESSGUARD, c] as [string, string]),
+      ...ok.map((c) => [HARNESSGUARD, c] as [string, string])]);
+    refused.forEach((c, i) => expect(got[i], c).toBe(2));
+    ok.forEach((c, i) => expect(got[refused.length + i], c).toBe(0));
   }, 120_000);
 });
 
