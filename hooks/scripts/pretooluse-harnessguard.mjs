@@ -3194,9 +3194,35 @@ function isProjectConfig(abs) {
  * it sets, never which value, so the word is the judgment.
  */
 function ownerKeyInText(text) {
-  const t = fold(String(text ?? "").replace(/\\u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16))));
+  // #281 a JSON \u escape, #550 a printf/echo C escape (\xNN, \NNN octal): decode so a
+  // key hidden behind one is spelled. Used only to find a key leaf, never to rebuild bytes.
+  const decoded = String(text ?? "")
+    .replace(/\\u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16)))
+    .replace(/\\x([0-9a-fA-F]{1,2})/g, (_, h) => String.fromCharCode(parseInt(h, 16)))
+    .replace(/\\([0-7]{1,3})/g, (_, o) => String.fromCharCode(parseInt(o, 8)));
+  const t = fold(decoded);
   for (const [key, leaf] of OWNER_LEAVES) if (new RegExp(`(?<![a-z0-9_])${leaf}(?![a-z0-9_])`).test(t)) return key;
   return null;
+}
+
+/**
+ * One Bash line as the shell reads it (#550): every segment's words spelled
+ * through the same reader the targets came from -- quotes joined, the variables
+ * the line set filled in -- so a key split across quotes (`rer''un`) or built
+ * from two variables ($A$B) is spelled for the owner-key search. Fails open to
+ * the empty string: this only ADDS to the raw-line search, never replaces it.
+ */
+function shellSpelled(line) {
+  try {
+    const segs = shellSegments(line, READ);
+    let vars = seedVars(segs, new Map(), SPELL);
+    const words = [];
+    for (let k = 0; k < segs.length; k++) {
+      for (const { words: ws } of spellWords(segs[k], vars, SPELL)) words.push(...ws);
+      vars = lineVars(segs[k], vars, SPELL);
+    }
+    return words.join(" ");
+  } catch { return ""; }
 }
 
 /** Every value a config holds at a dotted key, `*` matching one segment, as [path, value] (#281); a null or absent key is none. */
@@ -3252,10 +3278,15 @@ function ownerHit(raw, changed, text) {
 
 /** The hit for a shell line that writes cairn.json and spells an owner-only key (#281), or null -- a removal restores the defaults. */
 function ownerLineHit(targets, text) {
-  // #655 -- and cairn.json with a piece glued onto its name, which is cairn.json once the shell has filled it in
-  const gluedOn = (abs) => glued(abs) && spellings(abs).some((p) => ROOTS.some((root) => couldBe(p, join(root, "cairn.json"))));
-  const t = targets.find((x) => x.abs && x.mode === "write" && !HAS_STANDIN.test(x.abs) && (isProjectConfig(x.abs) || gluedOn(x.abs)));
-  return t ? ownerHit(t.raw, undefined, text) : null;
+  // #655 -- cairn.json with a piece glued onto its name, #550 -- a glob target
+  // (cairn.jso?): both are cairn.json once the shell has filled them in.
+  const couldBeConfig = (abs) => spellings(abs).some((p) => ROOTS.some((root) => couldBe(p, join(root, "cairn.json"))));
+  const t = targets.find((x) => x.abs && x.mode === "write"
+    && (isProjectConfig(x.abs) || ((glued(x.abs) || HAS_STANDIN.test(x.abs)) && couldBeConfig(x.abs))));
+  if (!t) return null;
+  // #550 -- read the key off the raw line (a JSON/C escape ownerKeyInText decodes)
+  // and off the line as the shell reads it (quotes joined, variables filled)
+  return ownerHit(t.raw, undefined, text) ?? ownerHit(t.raw, undefined, shellSpelled(text));
 }
 
 // Reading commands
