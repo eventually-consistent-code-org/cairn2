@@ -5417,21 +5417,38 @@ function setupTargets(cmd, args, out) {
 }
 
 /**
- * The value of each of these options on a line: `-o F`, `-oF`, `--output F`
- * and `--output=F`, up to a `--`.
+ * The value of each of these options on a line, up to a `--`, the way
+ * getopt/getopt_long read one (#685): a short option takes the rest of its
+ * word, or the next word, wherever its letter falls in a cluster -- `-o F`,
+ * `-oF`, and at a group's end `-uo F`, `-uoF` -- and a long option takes the
+ * word after `=` or the next word, under its full name or any unambiguous
+ * prefix of it (`--output`, `--output=F`, `--outp F`). The letters before the
+ * value-taking one in a cluster are read as plain flags, as getopt does.
  */
 function optionValues(args, names) {
+  const shortLetters = names.filter((n) => /^-[^-]$/.test(n)).map((n) => n[1]);
+  const longNames = names.filter((n) => n.startsWith("--"));
   const out = [];
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === "--") break;
-    if (names.includes(a)) {
-      if (i + 1 < args.length) out.push(args[++i]);
+    if (a.startsWith("--")) {
+      const eq = a.indexOf("=");
+      const head = eq < 0 ? a : a.slice(0, eq);
+      // a prefix of a listed long name is that option, as getopt_long accepts
+      // an unambiguous abbreviation; `--` alone is end-of-options, caught above
+      if (head.length > 2 && longNames.some((n) => n.startsWith(head))) {
+        if (eq >= 0) out.push(a.slice(eq + 1));
+        else if (i + 1 < args.length) out.push(args[++i]);
+      }
       continue;
     }
-    for (const n of names) {
-      if (n.startsWith("--") ? a.startsWith(`${n}=`) : a.startsWith(n) && a.length > n.length) {
-        out.push(a.slice(n.startsWith("--") ? n.length + 1 : n.length));
+    if (a.startsWith("-") && a.length > 1) {
+      for (let k = 1; k < a.length; k++) {
+        if (!shortLetters.includes(a[k])) continue;
+        if (k + 1 < a.length) out.push(a.slice(k + 1));
+        else if (i + 1 < args.length) out.push(args[++i]);
+        break;
       }
     }
   }
