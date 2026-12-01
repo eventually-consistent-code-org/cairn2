@@ -5535,6 +5535,14 @@ function sedFed(value, seg, ctx) {
 function sedScriptNames(value, ctx) {
   const names = new Set();
   for (const word of braceExpand(value, ANY)) {
+    // #651 -- a -f word that names a symlink the same line points at standard
+    // input or a descriptor (`ln -s /dev/stdin s; sed -f s`): sed reads its
+    // script from there, so that stdin name stands among the ones this word
+    // brings, and sed's own grammar reads the here-string fed to it.
+    if (word !== "-" && !word.startsWith("<(")) {
+      const linked = resolve(isLost(ctx.dir) ? "/" : ctx.dir, expandHome(word));
+      for (const link of LINKS) if (link.path === linked && SED_FED_NAMES.includes(link.target)) names.add(link.target);
+    }
     if (word === "-" || word.startsWith("<(") || !word.includes("/")) {
       names.add(word);
       continue;
