@@ -7979,6 +7979,35 @@ describe("an owner-only key in cairn.json needs the owner: the harness guard (#2
     const hook = await import(pathToFileURL(join(scriptsDir, "owner-keys.mjs")).href);
     expect([...hook.OWNER_ONLY_KEYS]).toEqual(["leakGuard.enabled", "ship.confirm", "auto.breaker", "peers.*.execCapable", "guards.writers", "verify.rerun"]);
   });
+
+  // #550 -- ownerKeyInText searched the raw line for the key's last word, so a
+  // key split across quotes (`rer''un`), hidden behind a C escape (`\x72erun`),
+  // joined from two variables ($A$B), or written to a glob target (cairn.jso?)
+  // slipped the word search. The line is now read as the shell reads it (quotes
+  // joined, variables filled, C escapes decoded), and a glob target that could
+  // be cairn.json is judged. The panel's stated limit stands: a line that never
+  // spells the key (in-place sed on false->true, an edit_block) is not caught.
+  it("the owner-key search reads the line as the shell does, and judges a glob target (#550)", () => {
+    const f = fixture();
+    const refused = [
+      `printf '{"verify":{"rer''un":true}}' > cairn.json`,               // quote-split
+      `printf '{"verify":{"\\x72erun":true}}' > cairn.json`,             // a C hex escape
+      `A=rer; B=un; printf '{"verify":{"'$A$B'":true}}' > cairn.json`,   // two variables
+      `printf '{"verify":{"rerun":true}}' > cairn.jso?`,                 // a glob target
+    ];
+    for (const c of refused) {
+      const r = run(f, bash(c));
+      expect(r.status, c).toBe(2);
+      expect(r.stderr, c).toContain("an owner-only key in cairn.json (verify.rerun)");
+    }
+    // everyday writes to cairn.json that spell no owner key still pass
+    for (const c of [`echo '{"foo":1}' > cairn.json`, `echo '{"drift":{"staleDays":9}}' > cairn.json`]) {
+      expect(run(f, bash(c)).status, c).toBe(0);
+    }
+    // the panel's stated limit holds: a line that never spells the key is not caught
+    expect(run(f, bash(`sed -i '' 's/false/true/' cairn.json`)).status, "sed false->true").toBe(0);
+    expect(run(f, mcp(`${DC}edit_block`, { file_path: join(f.p, "cairn.json"), old_string: "false", new_string: "true" })).status, "edit_block").toBe(0);
+  });
 });
 
 // #509 -- #291 spelled a plain $NAME / ${NAME} of a same-line NAME=value and
