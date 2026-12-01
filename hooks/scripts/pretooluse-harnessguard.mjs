@@ -4296,10 +4296,20 @@ function gitConfigTargets(rest, seg, ctx, add, out) {
   const section = flagged(GIT_CONFIG_SECTIONS) || GIT_CONFIG_SECTIONS.has(sub);
   const writes = section || flagged(GIT_CONFIG_WRITES) || GIT_CONFIG_WRITES.has(sub);
   const keyed = GIT_CONFIG_WRITES.has(sub) || GIT_CONFIG_SECTIONS.has(sub) ? operands.slice(1) : operands;
+  // #658 -- git takes the word after the key as its value even when it begins with a
+  // dash (`git config core.hooksPath -x` saves -x, `help.autocorrect -1` saves -1, `set`
+  // and `--add` the same: measured, git 2.56.1), where the option reader above took it
+  // for a flag and dropped it from the operands. In a value-taking form (not a read,
+  // unset or section) the value is keyed[1] when it is a plain word, else that dashed
+  // word that follows the key in the stream. git stops reading options at the key
+  // (parse-options STOP_AT_NON_OPTION), so nothing after it is a flag.
+  const taking = flagged(GIT_CONFIG_UNSETS) || GIT_CONFIG_UNSETS.has(sub) || section;
+  const after = keyed[0] === undefined ? undefined : words[words.lastIndexOf(keyed[0]) + 1];
+  const value = keyed[1] ?? (!taking && after !== undefined && after.startsWith("-") ? after : undefined);
   // #601 -- the file a write is pointed at is a file git writes: -f and --file,
   // in one word or two, opened from where git stands. A read of it passes above
   // and below, as a read of any file does.
-  if (writes || keyed.length >= 2) {
+  if (writes || keyed.length >= 2 || value !== undefined) {
     for (const o of opts) if ((o.name === "-f" || o.name === "--file") && o.value !== null) add(o.value, "write", ctx.dir);
   }
   const streamed = words.find((a) => STANDINS.some((m) => a.includes(m)));
@@ -4308,17 +4318,13 @@ function gitConfigTargets(rest, seg, ctx, add, out) {
     return;
   }
   // #657 -- saved, the switch that makes git run its guess at a mistyped command: any value off the
-  // short list measured to run nothing, in any scope or file. Read ahead of the legacy rule below,
-  // since git takes the word after a key as its value even when it starts with a dash (`git config
-  // help.autocorrect -1` saves -1: measured, git 2.56.1), which the option reading above took for a flag.
-  const taking = flagged(GIT_CONFIG_UNSETS) || GIT_CONFIG_UNSETS.has(sub) || section;
+  // short list measured to run nothing, in any scope or file. Read ahead of the legacy rule below.
   if (!taking && keyed[0] !== undefined && could(keyed[0], AUTOCORRECT_KEY)) {
-    const after = words[words.lastIndexOf(keyed[0]) + 1];
-    const value = keyed[1] ?? (after !== undefined && after.startsWith("-") ? after : undefined);
     if (value !== undefined && autocorrectRuns(value)) out.push({ raw: `${keyed[0]} (a git config key)`, what: AUTOCORRECT_WHAT });
   }
-  // the legacy form writes only with a value after the key; alone, the key is read
-  if (!writes && keyed.length < 2) return;
+  // the legacy form writes only with a value after the key (keyed[1], or a dashed value, #658);
+  // alone, the key is read
+  if (!writes && value === undefined) return;
   const key = keyed[0];
   if (key === undefined) return;
   // #506 -- a key the shell computes is any key; saving an alias is judged as
@@ -4327,26 +4333,26 @@ function gitConfigTargets(rest, seg, ctx, add, out) {
     out.push({ raw: `${key} (a git config key the guard can't read)`, what: HOOKS_PATH_WHAT });
     return;
   }
-  if (fold(key).startsWith("alias.") && keyed[1] !== undefined) {
-    if (keyed[1].startsWith("!")) out.push(...shellAliasTargets(keyed[1].slice(1), ctx.dir, ctx));
-    else gitTargets(aliasWords(keyed[1]), seg, ctx, add, out);
+  if (fold(key).startsWith("alias.") && value !== undefined) {
+    if (value.startsWith("!")) out.push(...shellAliasTargets(value.slice(1), ctx.dir, ctx));
+    else gitTargets(aliasWords(value), seg, ctx, add, out);
   }
   // #586 -- a key whose value git runs as a command, saved: judged as that command, the way a saved alias is
   // #635 -- and a key in a section that is not git's own: another tool's, read the same way
-  if (readAsCommand(key) && keyed[1] !== undefined && !section) {
-    gather(out, shellAliasTargets(keyed[1].replace(/^!/, ""), ctx.dir, ctx));
+  if (readAsCommand(key) && value !== undefined && !section) {
+    gather(out, shellAliasTargets(value.replace(/^!/, ""), ctx.dir, ctx));
   }
   // #618 -- a key whose value names a file git writes, saved: judged as that write
-  const written = section || keyed[1] === undefined ? undefined : writtenKey(key);
-  if (written) for (const v of keyPaths(written, keyed[1])) add(v, "write", ctx.dir);
+  const written = section || value === undefined ? undefined : writtenKey(key);
+  if (written) for (const v of keyPaths(written, value)) add(v, "write", ctx.dir);
   // a section renamed onto one holds the same key under the new name
-  const onto = section && keyed[1] !== undefined ? keyed[1] : null;
+  const onto = section && value !== undefined ? value : null;
   // #632, #633 -- saved, the switch that lets git run a remote's address as a
   // command, and a url rewrite onto a transport that runs a program: the
   // command then runs at the next ordinary fetch, which names neither. Taking
   // either away (an unset, a section removed) and a value of `never` pass.
   const unsets = flagged(GIT_CONFIG_UNSETS) || GIT_CONFIG_UNSETS.has(sub);
-  const arms = !section && !unsets && keyed[1] !== undefined && EXT_ALLOW_KEYS.has(fold(key)) && armsExt(keyed[1]);
+  const arms = !section && !unsets && value !== undefined && EXT_ALLOW_KEYS.has(fold(key)) && armsExt(value);
   if (arms || (onto !== null && EXT_ALLOW_SECTIONS.has(fold(onto)))) out.push({ raw: `${key} (a git config key)`, what: EXT_ALLOW_WHAT });
   const rewrite = (k) => {
     const helper = addressHelper(urlBase(k) ?? "");
