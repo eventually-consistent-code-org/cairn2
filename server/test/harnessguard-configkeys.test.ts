@@ -822,3 +822,40 @@ describe("everyday git config lines still pass both guards (#617, #618)", () => 
     expect(refused).toEqual([]);
   }, 120_000);
 });
+
+// #658 -- git takes the word after a config key as its value even when it
+// starts with a dash (`git config core.hooksPath -x` saves -x, `help.autocorrect
+// -1` saves -1: measured, git 2.56.1). The guard's option reader took the dashed
+// word for a flag, so the legacy `<key> <value>` form (no --add/set to make it a
+// write) read the key alone and passed. The `set`, `--add` and `--replace-all`
+// forms set writes and were already refused; this pins the legacy form.
+describe("a config value that starts with a dash is the value, not a flag (#658)", () => {
+  it("the pointer and the autocorrect switch saved with a dash value are refused, in every write form", async () => {
+    const f = fixture();
+    const refusedLines = [
+      "git config core.hooksPath -x",              // legacy, the gap
+      "git config help.autocorrect -1",            // legacy, a dash number
+      "git config set core.hooksPath -x",          // 2.46+ subcommand
+      "git config --add core.hooksPath -x",        // --add
+      "git config --replace-all core.hooksPath -x",
+      "git config --global core.hooksPath -x",     // a scope flag before the key
+    ];
+    const got = await verdicts(f, refusedLines.map((c) => [HARNESSGUARD, c] as [string, string]));
+    refusedLines.forEach((c, i) => expect(got[i], c).toBe(2));
+  }, 120_000);
+
+  it("everyday config with a plain value still passes, dash or not", async () => {
+    const f = fixture();
+    const okLines = [
+      "git config user.name John",                 // ordinary key, ordinary value
+      "git config help.autocorrect never",         // the switch, off
+      "git config alias.st status",                // ordinary alias
+      "git config core.pager less",                // a command key, an inert value
+    ];
+    const got = await verdicts(f, okLines.flatMap((c) => [[HARNESSGUARD, c], [RUNGUARD, c]] as Array<[string, string]>));
+    okLines.forEach((c, i) => {
+      expect(got[2 * i], `harness: ${c}`).toBe(0);
+      expect(got[2 * i + 1], `run: ${c}`).toBe(0);
+    });
+  }, 120_000);
+});
