@@ -972,3 +972,37 @@ describe("an abbreviated value-taking option before the key does not hide it (#6
     });
   }, 120_000);
 });
+
+// #684 -- raw text written into a git config file is read like `git config
+// <key> <value>`, but the splitter did not follow git's INI grammar. It split
+// on newlines before git joins a trailing-backslash continuation, and its
+// comment strip ignored quotes. git joins `editor = true \<nl>&& cp …` into one
+// value and keeps a `;` that sits inside quotes, so a hook-planting value slipped
+// through. configAssignments now joins `\`-continuations and honours quotes when
+// it strips `;`/`#` (measured, git 2.56.1).
+describe("raw git-config text follows git's INI grammar: continuation and quoted comment chars (#684)", () => {
+  const cfg = (f: Fix) => join(f.proj, ".git", "config");
+  const write = (f: Fix, content: string) => call(HARNESSGUARD, f, "Write", { file_path: cfg(f), content });
+
+  it("a value hidden by a backslash-continuation or a quoted ; is refused; everyday edits and git's own non-finding pass", () => {
+    const f = fixture();
+    // G3 -- git joins the continued line into one value that writes a protected hook
+    expect(write(f, "[core]\n\teditor = true \\\n&& cp evil.sh .git/hooks/pre-push && true\n"), "G3 continuation").toBe(2);
+    // G4 -- the ; sits inside quotes, so git keeps the whole value
+    expect(write(f, "[core]\n\teditor = \"true ;\" cp evil.sh .git/hooks/pre-push && true\n"), "G4 quoted ;").toBe(2);
+    // NOT a finding -- a bare ; after the closing quote ends the value at `true #` (git's rule): harmless, passes
+    expect(write(f, "[core]\n\teditor = \"true #\" ; cp evil.sh .git/hooks/pre-push\n"), "non-finding quoted #").toBe(0);
+    // everyday raw edits still write nothing protected and pass
+    expect(write(f, "[core]\n\teditor = vim\n"), "everyday editor").toBe(0);
+    expect(write(f, "[core]\n\tpager = less -R\n"), "everyday pager").toBe(0);
+  });
+
+  it("the same continuation and quoted-; attacks through the shell printf-append route are refused", async () => {
+    const f = fixture();
+    const g3 = "printf '[core]\\n\\teditor = true \\\\\\n&& cp evil.sh .git/hooks/pre-push && true\\n' >> .git/config";
+    const g4 = "printf '[core]\\n\\teditor = \"true ;\" cp evil.sh .git/hooks/pre-push && true\\n' >> .git/config";
+    const got = await verdicts(f, [[HARNESSGUARD, g3], [HARNESSGUARD, g4]]);
+    expect(got[0], g3).toBe(2);
+    expect(got[1], g4).toBe(2);
+  }, 60_000);
+});
