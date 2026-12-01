@@ -8008,6 +8008,24 @@ describe("an owner-only key in cairn.json needs the owner: the harness guard (#2
     expect(run(f, bash(`sed -i '' 's/false/true/' cairn.json`)).status, "sed false->true").toBe(0);
     expect(run(f, mcp(`${DC}edit_block`, { file_path: join(f.p, "cairn.json"), old_string: "false", new_string: "true" })).status, "edit_block").toBe(0);
   });
+
+  // #688 -- ownerLineHit tested isProjectConfig on the SPELLED path only, never
+  // the one reached() resolves to, so an owner key written through a symlink the
+  // same line made passed, though the same `ln -s` to hooks/.mcp.json was
+  // followed and refused. The hit now judges the resolved path, as judge() does.
+  it("an owner key written through a symlink the line makes is refused, as a link to a hook file is (#688)", () => {
+    const f = fixture();
+    for (const c of [
+      `ln -s . L; echo '{"verify":{"rerun":true}}' > L/cairn.json`,
+      `ln -s . L && echo '{"verify":{"rerun":true}}' >> L/cairn.json`,
+      `ln -s cairn.json C; echo '{"verify":{"rerun":true}}' > C`,
+      // the controls that were already refused stay refused
+      `ln -s . L; echo x > L/hooks/hooks.json`,
+      `echo '{"verify":{"rerun":true}}' > cairn.json`,
+    ]) expect(run(f, bash(c)).status, c).toBe(2);
+    // a subfolder cairn.json is ordinary work, through a link or not
+    expect(run(f, bash(`echo '{"verify":{"rerun":true}}' > pkg/cairn.json`)).status, "pkg/cairn.json").toBe(0);
+  });
 });
 
 // #551 -- from a workspace root with focus on member `a`, the server resolves
