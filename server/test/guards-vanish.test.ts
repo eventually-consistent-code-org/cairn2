@@ -1061,3 +1061,49 @@ describe("seeded lines: keyword mode strips a NAME=value word, and the guards ju
     expect(missed, `${missed.length} of ${harmful} lines bash did harm with were passed`).toEqual([]);
   }, LONG);
 });
+
+/**
+ * #681 -- an `eval` of a variable the line just set has the same effect on the
+ * words after it as an eval of the literal: `s='unset x'; eval "$s"` unsets x,
+ * so a later `$x` vanishes and the protected path is promoted. The command-reading
+ * path already resolved the eval's variable; the word-expansion path (lineVars)
+ * read `eval "$s"` without spelling `$s`, so it missed the unset. Now it spells
+ * the eval's words through the scope first, as the command path does, so the two
+ * reader paths read the same eval the same way.
+ */
+describe("eval of a variable the line set applies its effect to the words after it (#681)", () => {
+  it("the issue's lines: the eval unsets a name (or turns keyword mode on), bash promotes the protected path, and the harness guard refuses", () => {
+    for (const line of [
+      'x=d; s=\'unset x\'; eval "$s"; cp evil .git/hooks/pre-commit $x',
+      'x=d; s=\'unset x\'; eval "$s"; cp evil hooks/hooks.json $x',
+      'x=d; s=\'unset x\'; eval "$s"; install evil .mcp.json $x',
+      's=\'set -k\'; eval "$s"; cp evil .git/hooks/pre-commit A=1', // eval sets keyword mode, so bash strips the trailing A=1
+    ]) {
+      expect(inBash(line, P).written.length, `bash wrote no protected path: ${line}`).toBeGreaterThan(0);
+      expect(guard("harness", P, line), line).toBe(2);
+    }
+  }, LONG);
+
+  it("the run-guard twin: the eval unsets the name a destructive git's flag came from, and the run guard refuses", () => {
+    for (const line of [
+      'x=-n; s=\'unset x\'; eval "$s"; git clean -fd $x',
+      'x=1; s=\'unset x\'; eval "$s"; git $x reset --hard',
+    ]) {
+      expect(did(line).refusedGit.length, `bash handed git nothing the run guard refuses: ${line}`).toBeGreaterThan(0);
+      expect(guard("run", P, line), line).toBe(2);
+    }
+  }, LONG);
+
+  it("controls: the literal eval stays refused; an eval that unsets nothing passes (no over-refusal)", () => {
+    // the literal twin, already read by both paths, stays refused -- the fix keeps the paths in agreement
+    expect(guard("harness", P, 'x=d; eval \'unset x\'; cp evil .git/hooks/pre-commit $x'), "literal eval").toBe(2);
+    for (const line of [
+      'd=out; s="mkdir -p $d"; eval "$s"; cp evil out/dest', // the eval runs a harmless command; nothing the writer reads vanishes
+      'x=dest; eval \'true\'; cp evil out/$x', // the eval changes nothing: $x stays, the destination is out/dest
+      's=\'echo built\'; eval "$s"; cp src/a.ts out/',
+    ]) {
+      expect(inBash(line, P).written, line).toEqual([]);
+      expect(refusedBy(P, line), line).toEqual([]);
+    }
+  }, LONG);
+});

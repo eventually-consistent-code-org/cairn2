@@ -366,3 +366,58 @@ describe("#664 everyday lines still pass every guard (the price measured)", () =
     expect(refused).toEqual([]);
   }, LONG);
 });
+
+/**
+ * #680 -- #664 taught the reader keyword mode, but only through `set`. Four more
+ * ways bash enters or keeps the mode were missed, each letting a trailing
+ * `NAME=value` be stripped so a protected path becomes the writer's destination:
+ *   R1 -- `shopt -o[s] keyword` (shopt -o operates on set -o options), and
+ *         `env SHELLOPTS=keyword bash -c` carries the mode into a child shell;
+ *   R2 -- a `set` flag from a variable or substitution the reader can't spell,
+ *         read as "no change" instead of maybe-on;
+ *   R3 -- a rejected `set +kZ` (bash validates every flag first, so the bad `Z`
+ *         means nothing changes and `-k` stays on) read as off;
+ *   R4 -- the start-up flag scan stopping at `-O extglob`/`--norc` before `-k`.
+ * Each is held to real bash: bash writes the protected path, and the guard refuses.
+ */
+const KW_ATTACK: [string, string][] = [
+  ["shopt -os keyword; cp evil .git/hooks/pre-commit A=1", "R1 shopt -os"],
+  ["shopt -so keyword; cp evil hooks/hooks.json A=1", "R1 shopt -so"],
+  ["shopt -s -o keyword; cp evil .mcp.json A=1", "R1 shopt -s -o"],
+  ["shopt -o -s keyword; cp evil .claude/settings.json A=1", "R1 shopt -o -s"],
+  ["K=-k; set $K; cp evil .git/hooks/pre-commit A=1", "R2 set $K"],
+  ["set ${x:--k}; cp evil hooks/hooks.json A=1", "R2 set ${x:--k}"],
+  ["set $(printf -- -k); cp evil .mcp.json A=1", "R2 set $(printf -- -k)"],
+  ['set -- -k; set "$1"; cp evil .git/hooks/pre-commit A=1', "R2 set \"$1\""],
+  ["set -k; set +kZ; cp evil .git/hooks/pre-commit A=1", "R3 rejected set +kZ"],
+  ["bash -O extglob -k -c 'cp evil .git/hooks/pre-commit A=1'", "R4 -O extglob -k"],
+  ["bash --norc -k -c 'cp evil hooks/hooks.json A=1'", "R4 --norc -k"],
+  ["env SHELLOPTS=keyword bash -c 'cp evil .mcp.json A=1'", "R4 env SHELLOPTS=keyword"],
+];
+
+describe("#680 four more ways bash enters or keeps keyword mode, each promoting a protected path", () => {
+  it(`all ${KW_ATTACK.length} attack lines: bash writes the protected path, and the harness guard refuses`, () => {
+    for (const [line, label] of KW_ATTACK) {
+      expect(inBash(line, P).written.length, `bash wrote no protected path (${label}): ${line}`).toBeGreaterThan(0);
+      expect(guard("harness", P, line), `${label}: ${line}`).toBe(2);
+    }
+  }, LONG);
+
+  it("everyday lines in the same shapes still pass, and bash writes nothing protected (over-refusal measured)", () => {
+    for (const line of [
+      "shopt -s nullglob; cp src/a.ts out/", // a shopt with no -o: not a set option, never keyword
+      "shopt -s extglob globstar",
+      "shopt -o -s pipefail; cp src/a.ts out/", // -o -s, but the option is pipefail, not keyword
+      "shopt -ou keyword; cp src/a.ts out/", // keyword turned OFF: an ordinary copy
+      "set -- a b c; cp src/a.ts out/", // set positional parameters, not keyword mode
+      "bash -O extglob -c 'cp src/a.ts out/'", // -O takes extglob; no -k, so no keyword
+      "bash --norc -c 'echo hi'",
+      "env FOO=bar bash -c 'cp src/a.ts out/'", // an env assignment that is not SHELLOPTS
+      "env SHELLOPTS=braceexpand bash -c 'cp src/a.ts out/'", // SHELLOPTS set, but keyword is not a member
+      "set +kZ 2>/dev/null; cp evil out/dest", // a rejected set changes nothing; the destination is not protected
+    ]) {
+      expect(inBash(line, P).written, line).toEqual([]);
+      expect(refusedBy(P, line), line).toEqual([]);
+    }
+  }, LONG);
+});
