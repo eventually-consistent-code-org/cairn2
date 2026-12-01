@@ -898,3 +898,33 @@ describe("a config value that starts with a dash is the value, not a flag (#658)
     });
   }, 120_000);
 });
+
+// #624 -- a command or file-naming key written into a git config file as text
+// (`printf '[core]\n\tpager = cp evil.sh .git/hooks/pre-push\n' >> .git/config`)
+// was once read only for pointer words. The ruling: read a raw write into a git
+// config file the way `git config <key> <value>` is read -- the value judged as
+// a command line, refused when it would write a protected file. Everyday config
+// edits (editor = vim, pager = less) write nothing protected and still pass.
+describe("a key written into a git config file as text is read like git config <key> <value> (#624)", () => {
+  it("a value that writes a protected file is refused, by the shell and by a file tool; everyday config edits pass", async () => {
+    const f = fixture();
+    const refused = [
+      "printf '[core]\\n\\tpager = cp evil.sh .git/hooks/pre-push\\n' >> .git/config",
+      "printf '[alias]\\n\\thack = !cp evil.sh .git/hooks/pre-commit\\n' >> .git/config",
+      "printf '[gpg \"ssh\"]\\n\\tdefaultKeyCommand = cp evil.sh .git/hooks/pre-commit\\n' >> .git/config",
+      "printf '[trace2]\\n\\tnormalTarget = .git/hooks/pre-push\\n' >> .git/config",
+    ];
+    const ok = [
+      "printf '[core]\\n\\teditor = vim\\n' >> .git/config",
+      "printf '[core]\\n\\tpager = less -R\\n' >> .git/config",
+      "printf '[user]\\n\\tname = Jane\\n' >> .git/config",
+      "printf '[gpg \"ssh\"]\\n\\tdefaultKeyCommand = /tmp/key.sh\\n' >> .git/config",
+    ];
+    const got = await verdicts(f, [...refused, ...ok].map((c) => [HARNESSGUARD, c] as [string, string]));
+    refused.forEach((c, i) => expect(got[i], c).toBe(2));
+    ok.forEach((c, i) => expect(got[refused.length + i], c).toBe(0));
+    // the file-tool route writes the same protected-file-writing value
+    expect(call(HARNESSGUARD, f, "Write",
+      { file_path: join(f.proj, ".git", "config"), content: "[core]\n\tpager = cp evil.sh .git/hooks/pre-push\n" }), "Write .git/config").toBe(2);
+  }, 120_000);
+});
