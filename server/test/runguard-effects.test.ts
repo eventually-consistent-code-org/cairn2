@@ -1539,3 +1539,47 @@ describe("run guard: every row of the carried-command tables is read as a line (
     }
   }, 120_000);
 });
+
+// #683 -- a command key's value saved with `git config` fires at the next
+// ordinary git command, but savedConfigCommand took the key/value right after
+// `set` without skipping its options, and matched option names exactly so an
+// abbreviation (`--com` for `--comment`, `--fil` for `--file`) was not consumed
+// with its value. git skips `set`'s options before the key and reads a
+// value-taking option by its unique-prefix abbreviation (measured, git 2.56.1);
+// now the reader does too, so the hidden key's saved command is read.
+describe("a command key saved behind an option after set, or an abbreviation, is read as a saved command (#683)", () => {
+  const RESET = "git reset --hard";
+  const savedLine = (args: string[]) =>
+    carriedCommands(parseInvocation(["git", "config", ...args])).map((c: { line?: string }) => c.line);
+
+  it("savedConfigCommand skips options after set and reads abbreviations", () => {
+    expect(savedLine(["set", "--value", "x", "core.editor", RESET])).toEqual([RESET]);
+    expect(savedLine(["set", "--val", "x", "core.editor", RESET])).toEqual([RESET]);
+    expect(savedLine(["set", "--comment", "x", "core.editor", RESET])).toEqual([RESET]);
+    expect(savedLine(["set", "--append", "core.editor", RESET])).toEqual([RESET]);
+    expect(savedLine(["--com", "x", "core.editor", RESET])).toEqual([RESET]);
+    expect(savedLine(["--fil", ".git/config", "core.editor", RESET])).toEqual([RESET]);
+    // controls: an ordinary key carries nothing; the value is read whole, inert or not
+    expect(savedLine(["set", "--value", "x", "user.name", "John"])).toEqual([]);
+    expect(savedLine(["set", "--append", "core.editor", "vim"])).toEqual(["vim"]);
+  });
+
+  it("the hook: the saved destructive value is refused end to end, a plain value passes", () => {
+    const { proj, home } = fixture();
+    const refused = [
+      `git config set --value x core.editor '${RESET}'`,
+      `git config set --comment x core.editor '${RESET}'`,
+      `git config set --append core.editor '${RESET}'`,
+      `git config --com x core.editor '${RESET}'`,
+    ];
+    for (const c of refused) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${c}\n${r.stderr}`).toBe(2);
+      expect(r.stderr, c).toContain(RESET);
+    }
+    for (const c of ["git config set --value x core.editor vim", "git config --com x core.editor vim", "git config core.editor vim"]) {
+      const r = guard(proj, home, c);
+      expect(r.status, `${c}\n${r.stderr}`).toBe(0);
+    }
+  }, 60_000);
+});

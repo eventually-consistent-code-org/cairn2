@@ -928,3 +928,47 @@ describe("a key written into a git config file as text is read like git config <
       { file_path: join(f.proj, ".git", "config"), content: "[core]\n\tpager = cp evil.sh .git/hooks/pre-push\n" }), "Write .git/config").toBe(2);
   }, 120_000);
 });
+
+// #683 -- git reads a value-taking option by its unique-prefix abbreviation
+// (`--com` is `--comment`, `--comm`/`--comme`/`--commen` too: measured, git
+// 2.56.1) and stops reading options at the key (parse-options STOP_AT_NON_OPTION),
+// so an abbreviated option before the key takes the next word as its value and
+// the real key follows. The option reader expanded abbreviations of `--file`
+// only, so `git config --com x core.hooksPath /tmp/h` was read as key `x` and
+// passed while git saved core.hooksPath. Now every value-taking git-config
+// option's abbreviation is expanded, so the true key is seen.
+describe("an abbreviated value-taking option before the key does not hide it (#683)", () => {
+  it("a pointer, include, command or alias saved behind an abbreviated option is refused, in the legacy, set and --add forms", async () => {
+    const f = fixture();
+    const refused = [
+      "git config --com x core.hooksPath /tmp/h",
+      "git config --comm x core.hooksPath /tmp/h",
+      "git config --comme x core.hooksPath /tmp/h",
+      "git config --commen x core.hooksPath /tmp/h",
+      "git config --add --com x core.hooksPath /tmp/h",
+      "git config set --com x core.hooksPath /tmp/h",
+      "git config --com x include.path /tmp/evil.inc",
+      "git config --comm x core.editor 'cp evil.sh .git/hooks/pre-push && true'",
+      "git config --com x alias.st '!cp evil.sh .git/hooks/pre-commit'",
+    ];
+    const got = await verdicts(f, refused.map((c) => [HARNESSGUARD, c] as [string, string]));
+    refused.forEach((c, i) => expect(got[i], c).toBe(2));
+  }, 120_000);
+
+  it("the abbreviation does not over-refuse an everyday config line, on either guard", async () => {
+    const f = fixture();
+    const ok = [
+      "git config user.name John",
+      "git config core.pager less",
+      "git config --local core.pager less",
+      "git config --global init.defaultBranch main",
+      "git config --comment setup user.name John",
+      "git config --com setup core.pager less",
+    ];
+    const got = await verdicts(f, ok.flatMap((c) => [[HARNESSGUARD, c], [RUNGUARD, c]] as Array<[string, string]>));
+    ok.forEach((c, i) => {
+      expect(got[2 * i], `harness: ${c}`).toBe(0);
+      expect(got[2 * i + 1], `run: ${c}`).toBe(0);
+    });
+  }, 120_000);
+});
