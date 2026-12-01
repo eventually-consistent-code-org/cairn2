@@ -1320,6 +1320,17 @@ const HOOKS_POINTER_WORDS = /hookspath|include/;
 const WORK_TREE_KEY = "core.worktree";
 const WORK_TREE_WHAT = "the folder git writes its working tree into (core.worktree)";
 const WORK_TREE_WORDS = /core\.worktree|worktree\s*=/;
+// #627 -- the keys that name a program git runs for a tool, by path: difftool,
+// mergetool, browser and man each run the executable their <tool>.path names.
+// The value is a program, not a command line the guard can read as inert, so
+// setting one is refused (the inversion: only unset/empty is proven safe).
+const PROGRAM_PATH_KEY = /^(?:difftool|mergetool|browser|man)\..+\.path$/i;
+const PROGRAM_PATH_WHAT = "a program git runs for a tool (difftool/mergetool/browser/man.<tool>.path)";
+// #626 -- remote.<name>.vcs makes git run git-remote-<value> from PATH; a value
+// naming a helper that runs a program (ext, or any git does not ship) is refused,
+// the same inversion remoteAddresses draws for a <helper>:: address.
+const VCS_KEY = /^remote\..+\.vcs$/i;
+const VCS_WHAT = "the helper program git runs for a remote (remote.<name>.vcs names git-remote-<value>)";
 // #596 -- the variable that names the folder git finds its own programs in
 // (`--exec-path=DIR` is the option), what a refusal calls it, and the one
 // value the shell computes that the guard can still vouch for: the installed
@@ -4363,6 +4374,14 @@ function gitConfigTargets(rest, seg, ctx, add, out) {
   }
   // #657 -- and a section renamed onto `help` carries the switch under its new name
   if (onto !== null && could(onto, "help")) out.push({ raw: `${key} (a git config key)`, what: AUTOCORRECT_WHAT });
+  // #626, #627 -- a key that names a program git runs, where the value is the
+  // program itself and not a command line (a tool's .path, remote.<name>.vcs):
+  // the guard cannot confirm the program is inert, so any value set refuses.
+  // Taking it away (an unset, a section removed) restores git's own default.
+  if (!section && !unsets && value !== undefined && value !== "") {
+    if (PROGRAM_PATH_KEY.test(key)) { out.push({ raw: `${key} (a git config key)`, what: PROGRAM_PATH_WHAT }); return; }
+    if (VCS_KEY.test(key) && helperRuns(value)) { out.push({ raw: `${key} (a git config key)`, what: VCS_WHAT }); return; }
+  }
   // #617 -- any key of the hook section, set, unset, removed or renamed: a
   // hook git runs from its config is defined there, so it is the hooks'
   // configuration whatever the value. Reading it passed above.
