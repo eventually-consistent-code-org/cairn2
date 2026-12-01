@@ -4432,7 +4432,13 @@ function degitTargets(words, add) {
  * the guard can't see (Not seen).
  */
 function gitConfigTargets(rest, seg, ctx, add, out) {
-  const words = fullNames(ctx.positional ? rest.map((a) => a.replace(POSITIONAL, ctx.positional)) : rest, ["--file"]);
+  // #683 -- expand the unique-prefix abbreviation of EVERY value-taking git
+  // config option, not --file alone: git reads `--com x core.hooksPath /tmp/h`
+  // as `--comment x` then key core.hooksPath (measured, git 2.56.1), so an
+  // abbreviated option before the key swallows the next word and the real key
+  // follows. With only --file expanded, `--com` was a bare flag and `x` was read
+  // as the key. GIT_CONFIG.long is that value-taking set.
+  const words = fullNames(ctx.positional ? rest.map((a) => a.replace(POSITIONAL, ctx.positional)) : rest, GIT_CONFIG.long);
   const { opts, operands } = parseOpts(words, GIT_CONFIG);
   const names = opts.map((o) => o.name);
   const sub = fold(operands[0] ?? "");
