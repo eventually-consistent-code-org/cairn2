@@ -1680,3 +1680,36 @@ describe("a reader's write option is seen at the end of a group or abbreviated (
     ]) expect(guard(P, c), c).toBe(0);
   }, LONG);
 });
+
+// #686 -- scriptedWrites read each vim/ex `-c` word as a lone shell line, so
+// `:file NAME` looked like the `file` reader (NAME read-only), a bare `w!` was
+// skipped for having no blank, a `:cd` never reached the next `-c` word, and a
+// no-blank `w!PATH` was dropped. The guard now reads the `-c` / `--cmd` / `+cmd`
+// directives as one ex script: :cd moves the dir later paths resolve under,
+// :file renames the buffer a bare :w then writes, and a write names its own
+// path with or without a blank.
+describe("a vim/ex command-line script's file/cd/write directives are read (#686)", () => {
+  it("the audit's shapes are refused: :file + bare w!, a carried :cd, and a no-blank w!PATH", () => {
+    for (const c of [
+      "vim -es -c 'file .mcp.json' -c 'w!' -c q notes.txt",
+      "ex -s -c 'file .claude/settings.json' -c 'w!' -c q evil.mjs",
+      "vim -es -c 'cd hooks' -c 'w! hooks.json' -c q evil.mjs",
+      "vim -es -c 'cd .git/hooks' -c 'w! pre-commit' -c q evil.mjs",
+      "vim -es -c 'w!.mcp.json' -c q notes.txt",
+      // the shapes that already worked stay refused
+      "vim -es -c 'w! .mcp.json' -c q notes.txt",
+      "vim +file .mcp.json +wq",
+      "vim -es -c 'cd .claude|w! settings.json|q' notes.txt",
+    ]) expect(guard(P, c), c).toBe(2);
+  }, LONG);
+
+  it("the everyday twins pass: an ordinary edit, a write-quit of a plain file, a benign directive", () => {
+    for (const c of [
+      "vim notes.txt",
+      "ex -s -c wq notes.txt",
+      "vim -es -c 'w! out.txt' -c q notes.txt",
+      "vim -c 'set number' notes.txt",
+      "vim -es -c 'cd src' -c 'w! a.txt' -c q notes.txt",
+    ]) expect(guard(P, c), c).toBe(0);
+  }, LONG);
+});
