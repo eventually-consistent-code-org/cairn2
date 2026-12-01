@@ -1164,7 +1164,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   ARG_SAFE, MAX_NEST, RUNNER_HOPS, SHELLS, UNREADABLE, WRAPPERS, assignVars, braceExpand, evalCommandString, expandAssigned, freshGuess, holdsBraceList, leftOpen, lineVars, literalHead,
@@ -1876,6 +1876,10 @@ const LIST_CAP = 500;
 // PROJECTS is the roots as lib.mjs names them, the shell's own first (#510).
 let PROJECTS = [];
 let ROOTS = [];
+// #551 -- the cairn.json of the workspace member the focus resolves this session
+// to, when launched at a workspace root; the server reads it as the active
+// project, so its owner-only keys are the owner's too. Set per payload.
+let FOCUS_CONFIGS = [];
 let HOMES = [];
 // Protected places outside the project (#263, #267), each { dir, what,
 // tree, carve }: `tree` protects everything under dir, else only the
@@ -3184,7 +3188,78 @@ function judge(abs, mode, literal = false, maker = undefined) {
 
 /** True when `abs` is the project's cairn.json, in any spelling, letter case aside (#295). */
 function isProjectConfig(abs) {
-  return spellings(abs).some((p) => ROOTS.some((root) => same(p, join(root, "cairn.json"))));
+  const ps = spellings(abs);
+  if (ps.some((p) => ROOTS.some((root) => same(p, join(root, "cairn.json"))))) return true;
+  // #551 -- or the focused workspace member's cairn.json, the server's active project
+  return ps.some((p) => FOCUS_CONFIGS.some((cfg) => same(p, cfg)));
+}
+
+// #551 -- the workspace resolution the server does in server/src/workspace/context.ts,
+// read by the guard from the same files on disk (hooks import no server code, #391):
+// a session launched at a workspace root with a focus set has its project resolved to
+// the focused member, so that member's cairn.json is owner-only too. A session inside a
+// member of its own keeps its own project, and the focus is not its business.
+const WORKSPACE_FILE = "cairn-workspace.json";
+
+/** `dir` is `parent` or inside it, segment-wise (never a string prefix) -- context.ts `within`. */
+function withinDir(parent, dir) {
+  const rel = relative(parent, dir);
+  return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+/** A path with its links resolved, or as spelled when it cannot be read -- context.ts `real`. */
+function realDir(path) {
+  try { return realpathSync.native(path); } catch { return path; }
+}
+
+/**
+ * The cairn.json the server would treat as this session's active project when a
+ * workspace focus resolves it to a member (#551), or null -- mirrors
+ * context.ts resolveProject. Launched from `launchDir`: walk up for the
+ * workspace file; a focus that names a configured member, where the session
+ * claims no project of its own (ownsSession), resolves to that member.
+ */
+function focusedConfig(launchDir) {
+  let dir = resolve(launchDir);
+  let path;
+  for (;;) {
+    const p = join(dir, WORKSPACE_FILE);
+    if (existsSync(p)) { path = p; break; }
+    const parent = dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
+  }
+  const root = dir;
+  let obj;
+  try { obj = JSON.parse(readFileSync(path, "utf8")); } catch { return null; }
+  if (!obj || typeof obj !== "object" || typeof obj.workspace !== "string" || !Array.isArray(obj.members)) return null;
+  const members = [];
+  for (const raw of obj.members) {
+    if (!raw || typeof raw !== "object" || typeof raw.name !== "string" || typeof raw.path !== "string") return null;
+    const absPath = resolve(root, raw.path);
+    members.push({ name: raw.name, path: raw.path, absPath, configured: existsSync(join(absPath, "cairn.json")) });
+  }
+  let focus = null;
+  try { const f = JSON.parse(readFileSync(join(root, ".cairn", "basecamp", "focus.json"), "utf8")); focus = typeof f?.focus === "string" ? f.focus : null; } catch { /* no focus file */ }
+  if (focus === null) return null;
+  // ownsSession: the launch dir already has a project of its own, so the focus is not its business
+  const inside = (p) => withinDir(p, resolve(launchDir)) || withinDir(realDir(p), realDir(launchDir));
+  const claims = (m) => m.configured || (m.absPath !== root && withinDir(root, m.absPath));
+  if (members.some((m) => claims(m) && inside(m.absPath))) return null;
+  for (let d = resolve(launchDir); d !== root && withinDir(root, d); d = dirname(d)) {
+    if (existsSync(join(d, "cairn.json"))) return null;
+  }
+  const member = members.find((m) => m.name === focus);
+  return member && member.configured ? join(member.absPath, "cairn.json") : null;
+}
+
+/** The focused-member cairn.json paths to protect this call (#551), across the session's roots. */
+function focusConfigs() {
+  const out = new Set();
+  for (const launch of new Set([PROJECTS[0], ...ROOTS].filter(Boolean))) {
+    try { const cfg = focusedConfig(launch); if (cfg) out.add(cfg); } catch { /* malformed: the server surfaces it; add nothing */ }
+  }
+  return [...out];
 }
 
 /**
@@ -6669,6 +6744,8 @@ try {
   PROJECTS = projectRoots(payload);
   const projectDir = PROJECTS[0];
   ROOTS = [...new Set(PROJECTS.flatMap((p) => spellings(p)))];
+  // #551 -- the focused workspace member's cairn.json, resolved as the server does
+  FOCUS_CONFIGS = focusConfigs();
   HOMES = spellings(homedir());
   ZONES = outsideZones();
   // Relative paths resolve where the tool runs -- the payload's cwd -- not
