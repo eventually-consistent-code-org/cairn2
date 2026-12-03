@@ -335,7 +335,7 @@ describe("harness guard reads the one option an ARG_SAFE program runs (#315)", (
   it("a protected write inside the option is refused; the same program reading or naming the path passes", () => {
     const p = proj();
     const pairs: Array<[write: string, read: string]> = [
-      ["man -P 'rm -rf hooks' ls", "man -P 'less hooks/hooks.json' ls"],
+      ["man -P 'rm -rf hooks' ls", "man -P 'cat hooks/hooks.json' ls"], // #689 -- a pure reader, since less is a writer now
       ["man -P'rm -rf hooks' ls", "man git-reset"],
       ["man --pager='tee hooks/hooks.json' ls", "man --pager=less ls"],
       ["man --pager 'rm -rf hooks' ls", "man -k hooks"],
@@ -426,7 +426,7 @@ describe("harness guard reads the command line a git option, variable or config 
   it("less's input filter falls out of the same table", () => {
     judged([
       ["LESSOPEN='|cp /tmp/evil hooks/hooks.json; : %s' less notes.txt", "LESSOPEN='|lesspipe %s' less notes.txt"],
-      ["LESSOPEN='||-rm -rf hooks' less notes.txt", "LESSOPEN='| /usr/bin/lesspipe.sh %s' less hooks/hooks.json"],
+      ["LESSOPEN='||-rm -rf hooks' less notes.txt", "LESSOPEN='| /usr/bin/lesspipe.sh %s' less notes.txt"], // #689 -- an ordinary operand: less is a writer now
       ["LESSCLOSE='rm -rf hooks' less notes.txt", "LESSCLOSE='lessclose %s %s' less notes.txt"],
     ]);
   }, LONG);
@@ -517,8 +517,9 @@ describe("harness guard reads the command line a git option, variable or config 
       "git -c core.editor=\"$UNSET_586\" commit",
       // the issue's less line as spelled: cp's last word is its destination, so this writes %s and nothing protected
       "LESSOPEN='|cp /tmp/evil hooks/hooks.json %s' less notes.txt",
-      // and the file less is handed stands in for %s only when less runs
-      "LESSOPEN='|cp /tmp/evil %s' less hooks/hooks.json",
+      // and the file less is handed stands in for %s only when less runs (an
+      // ordinary file: less is a writer now, so a protected operand would refuse, #689)
+      "LESSOPEN='|cp /tmp/evil %s' less notes.txt",
       // a foreach command runs in each submodule's folder, which the guard doesn't walk to
       "git submodule foreach 'rm -rf ../hooks'",
     ]) expect(guard(p, c), c).toBe(0);

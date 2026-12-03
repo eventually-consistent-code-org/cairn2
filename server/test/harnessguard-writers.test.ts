@@ -93,7 +93,6 @@ describe("a program off the reader list writes the protected path it names (#556
       "base64 -i evil.mjs -o hooks/hooks.json",
       "xxd -r evil.mjs hooks/hooks.json",
       "iconv -o hooks/hooks.json evil.mjs",
-      "jq --output-file hooks/hooks.json . evil.mjs",
       "yq -i '.a=1' .claude/settings.json",
       "uniq evil.mjs .mcp.json",
       "uniq evil.mjs .claude/settings.json",
@@ -145,14 +144,13 @@ describe("a program off the reader list writes the protected path it names (#556
     ]) expect(guard(P, c), c).toBe(0);
   }, LONG);
 
-  it("the harmless twins pass: the same tools on an ordinary file, and a reader on the protected one", () => {
+  it("the harmless twins pass: the same tools on an ordinary file, and a PURE reader on the protected one", () => {
     for (const c of [
       "uniq notes.txt out.txt",
-      "uniq hooks/hooks.json",
-      "uniq -c hooks/hooks.json out.txt",
       "sort -o out.txt notes.txt",
-      "sort hooks/hooks.json",
-      "sort -o out.txt hooks/hooks.json",
+      // a pure-reader reads a protected path; jq cannot write a named file, so #619's
+      // phantom --output-file is a read now too (#689)
+      "jq --output-file hooks/hooks.json . evil.mjs",
       "split -b 1k notes.txt part",
       "ed notes.txt",
       "sed -n '1,5p' hooks/hooks.json",
@@ -183,8 +181,6 @@ describe("a program off the reader list writes the protected path it names (#556
       "export HOOKS_DIR=hooks",
       "echo hooks/hooks.json",
       "printf '%s\\n' hooks/hooks.json",
-      "less hooks/hooks.json",
-      "tree hooks",
       "bash hooks/scripts/x.sh",
       "source hooks/scripts/x.sh",
       "node hooks/scripts/x.mjs",
@@ -210,16 +206,33 @@ describe("a program off the reader list writes the protected path it names (#556
     ]) expect(guard(P, c), c).toBe(0);
   }, LONG);
 
+  it("the accepted over-refusal (#689): a writer that only READS a protected path now refuses", () => {
+    // the owner's rule of 2026-12-02: a write-capable reader (sort/uniq/less/tree,
+    // each has a -o or a second-operand write) naming a protected path is refused
+    // whether that path is its output or a plain read -- the per-option grammar
+    // that once told the two apart is gone, and a writer has no business touching a
+    // harness file. These lines passed before the pure-reader/writer split.
+    for (const c of [
+      "uniq hooks/hooks.json",
+      "uniq -c hooks/hooks.json out.txt",
+      "sort hooks/hooks.json",
+      "sort -o out.txt hooks/hooks.json",
+      "less hooks/hooks.json",
+      "tree hooks",
+    ]) expect(guard(P, c), c).toBe(2);
+  }, LONG);
+
   it("from a nested cwd the refusal and the twin both hold", () => {
     for (const c of [
       "uniq ../../evil.mjs ../../hooks/hooks.json",
       "sort -o ../../.mcp.json ../../evil.mjs",
       "mytool --out=../../.claude/settings.json",
       "cd ../.. && uniq evil.mjs hooks/hooks.json",
+      // #689 -- a writer reading a protected path refuses, from a nested cwd too
+      "sort ../../hooks/hooks.json",
     ]) expect(guard(P, c, "pkg/lib"), c).toBe(2);
     for (const c of [
       "uniq ../../notes.txt out.txt",
-      "sort ../../hooks/hooks.json",
       "mytool hooks/hooks.json", // pkg/lib/hooks is nobody's hook directory
     ]) expect(guard(P, c, "pkg/lib"), c).toBe(0);
   }, LONG);
