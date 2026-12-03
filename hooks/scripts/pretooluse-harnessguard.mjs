@@ -1534,15 +1534,23 @@ const CHANGES = new Set(["tee", "truncate"]);
 // 000 on the cairn home leaves the run guard reading nothing.
 const PERMS = new Set(["chmod", "chown", "chgrp", "chflags", "chattr", "setfacl", "setfattr"]);
 
-// Readers, not writers (#556). A program on this list only reads the paths it
-// is handed, so a protected path among its words is ordinary work. A row names
-// what it does write: `opts`, the options whose value is a file it writes, and
-// `out`, the operand it writes (uniq's second, xxd's second). Any program off
-// this list, and off the legs with a reading of their own (rm, cp, tar, git
-// ...), writes every path its words spell: the guard knows what reads, never
-// everything that writes. A wrapper (command, exec, env, time ...) is peeled
-// by the reader before this is asked, so none belongs here; sed and awk have a
-// leg of their own, since what they write sits in their script.
+// Tools the guard classifies, each a pure-reader or a writer (#689). A row's
+// value is `null` for a PURE-READER -- one that CANNOT write or create a named
+// file by ANY option or directive (grep, cat, jq, stat, ls ...). Its operands
+// are reads, so a protected path among its words is ordinary work and passes,
+// and its options are never parsed. A value of "write" marks a WRITER -- one
+// that CAN write a named file (sort -o, base64 -o, less -o, uniq's and xxd's
+// second operand ...). A writer is judged exactly like a program the guard
+// never heard of (namedTargets -> writerTargets): every path it is handed is a
+// write, so a protected one refuses in ANY option spelling. This collapses the
+// per-option spelling matrix (sort -uo, -uoFILE, --outp, base64 -Do) into one
+// rule, at the owner's cost (2026-12-02) of refusing a writer that only reads a
+// protected path (sort hooks/hooks.json) -- a path a writer has no business
+// touching. When unsure, a tool is a writer (conservative). Any program off this
+// list, and off the legs with a reading of their own (rm, cp, tar, git ...), is a
+// writer too. A wrapper (command, exec, env, time ...) is peeled by the reader
+// before this is asked, so none belongs here; sed and awk have a leg of their
+// own, since what they write sits in their script.
 const READERS = new Map([
   // the shell's own words: builtins that take no file to write. Its reserved
   // words (if, for, do ...) are peeled by the reader and never stand here: one
@@ -1561,17 +1569,18 @@ const READERS = new Map([
     "sum", "grep", "egrep", "fgrep", "rg", "ag", "ack", "ack-grep", "man", "column", "fold", "expand",
     "unexpand", "rev", "tac", "paste", "join", "fmt", "pr", "look", "zcat", "gzcat", "bzcat", "xzcat",
     "shellcheck"].map((n) => [n, null]),
-  // readers with a file of their own to write
-  ["sort", { opts: ["-o", "--output"] }],
-  ["uniq", { out: 1 }],
-  ["xxd", { out: 1 }],
-  ["less", { opts: ["-o", "-O", "--log-file", "--LOG-FILE"] }],
-  ["more", null],
-  ["tree", { opts: ["-o"] }],
-  ["jq", { opts: ["--output-file"] }],
-  ["base64", { opts: ["-o", "--output"] }],
-  ["iconv", { opts: ["-o", "--output"] }],
-  ["gh", { opts: ["-D", "--dir", "-O", "--output"] }],
+  // pure-readers that only print, `more` among them, and jq, which cannot write
+  // a named file (jq 1.7: no file-output option, so #619's phantom --output-file
+  // is gone). gh is pure too: it is a dispatcher whose path operands belong to its
+  // subcommands (`gh extension exec evil -- cat hooks/hooks.json` reads), and the
+  // one option that runs a program is read by the runner leg (#315), not here;
+  // treating it as a writer would refuse every gh line that hands a reader a
+  // protected path. A protected path handed to any of them is a read (#689).
+  ...["more", "jq", "gh"].map((n) => [n, null]),
+  // writers: a file of their own to write (#689). Each is judged like a program
+  // the guard never heard of -- every path it is handed a write, so a protected
+  // one refuses in any option spelling, with no per-option grammar.
+  ...["sort", "uniq", "xxd", "less", "tree", "base64", "iconv"].map((n) => [n, "write"]),
 ]);
 // awk and its kin: a reader whose script may write (`print > "file"`).
 const AWKS = new Set(["awk", "gawk", "mawk", "nawk"]);
@@ -6153,33 +6162,53 @@ function awkTargets(args, out, add) {
 }
 
 /**
- * Readers, not writers (#556): what a program with no leg of its own
- * writes. One on the reader list writes only what its row names. Any other
- * writes every path its words spell -- the whole word, the part after a
- * cluster's first letter (-oFILE), and each part of a word that carries
- * more than one (--out=F, src:dest, a,b) -- past the script an interpreter
- * reads. Only what a word spells is judged: one the guard can't place is
- * not seen here, as a variable the line never assigned is not (#291), and a
- * URL is no path. A runner's guess at its later words is no command the
- * guard knows was run, so the program that was handed them is judged, not
- * the guess.
+ * Every spelling of a path a writer is handed (#689): a writer on the reader
+ * list, judged like a program the guard never heard of, so a protected one
+ * refuses whatever option carried it. wordTargets judges a bare operand, the
+ * value after `--opt=`, the next word after a spaced option, and the tail of a
+ * two-character cluster (`-oFILE`). A value glued deeper into a short cluster
+ * (`sort -uo FILE` / `-uoFILE`, `base64 -Do FILE`) is reached here by spelling
+ * every later start of the cluster -- which letter takes the value is the
+ * grammar the shrink dropped, so any suffix that resolves to a protected path
+ * is a write. No option name is known; nothing is parsed.
+ */
+function writerTargets(args, out, add) {
+  wordTargets(args, out, add, false);
+  let past = false;
+  for (const a of args) {
+    if (a === "--") { past = true; continue; }
+    // a short-option cluster only: a long option's value is an operand or after `=`, both already judged
+    if (past || a.startsWith("--") || !/^-[A-Za-z]/.test(a) || a.length < 4) continue;
+    for (let k = 3; k < a.length; k++) spelled(a.slice(k), out, add, true);
+  }
+}
+
+/**
+ * What a program with no leg of its own writes (#556, #689). A pure-reader
+ * (READERS value null) writes nothing it is handed: its operands are reads. A
+ * writer on the list and a program the guard never heard of are one and the same
+ * here -- each writes every path its words spell. A writer goes through
+ * writerTargets (every option spelling of a handed path); any other through
+ * wordTargets -- the whole word, the part after a cluster's first letter
+ * (-oFILE), and each part of a word that carries more than one (--out=F,
+ * src:dest, a,b), past the script an interpreter reads. The per-option grammar
+ * that once told a reader's output option from its input is gone (#689): a writer
+ * naming a protected path is refused in any spelling. Only what a word spells is
+ * judged: one the guard can't place is not seen here, as a variable the line
+ * never assigned is not (#291), and a URL is no path. A runner's guess at its
+ * later words is no command the guard knows was run, so the program that was
+ * handed them is judged, not the guess.
  */
 function namedTargets(cmd, typed, args, ctx, out, add) {
-  if (READERS.has(cmd)) {
-    const row = READERS.get(cmd);
-    if (!row) return;
-    for (const v of optionValues(args, row.opts ?? [])) add(v);
-    // from that operand on: an option's value counted as an operand must not push the written one out of reach
-    // (`-` is an operand here: stdin stands where a file would)
-    if (row.out !== undefined) {
-      const k = args.indexOf("--");
-      const operands = (k < 0 ? args : args.slice(0, k)).filter((a) => a === "-" || !a.startsWith("-"))
-        .concat(k < 0 ? [] : args.slice(k + 1));
-      for (const written of operands.slice(row.out)) if (written !== "-") add(written);
-    }
-    return;
-  }
-  // a program that isn't the one its name says had every word judged already (writeTargets)
+  // a pure-reader (#689): its operands are reads, so a protected path among them
+  // is ordinary work -- nothing it is handed is a write, and its options are moot
+  if (READERS.get(cmd) === null) return;
+  // a writer on the list: every option spelling of a handed path is a write (#689),
+  // judged even under a runner's guess, as the reader row it replaces was -- so
+  // `op run -- sort -ohooks/hooks.json` and `$((uniq ... hooks/hooks.json))` refuse
+  if (READERS.get(cmd) === "write") { writerTargets(typed, out, add); return; }
+  // a program the guard never heard of: its words were judged already when the name
+  // was known (writeTargets); a runner's guess at them is no command it ran
   if (ctx.guess || !ctx.known) return;
   wordTargets(typed, out, add, INTERPRETERS.test(cmd) || RUNNERS.has(cmd));
 }
